@@ -845,9 +845,14 @@ class CustomerDAO:
             if ledger_id:
                 # Update existing ledger
                 ledger_name = f"Customer - {customer_name}"
+                ob_val = float(opening_balance or 0.0)
+                ob_type = "Debit" if ob_val >= 0 else "Credit"
+                ob_amount = abs(ob_val)
                 cur.execute(
                     """UPDATE account_ledgers SET
                         ledger_name = ?,
+                        opening_balance = ?,
+                        opening_balance_type = ?,
                         credit_limit = ?,
                         credit_period = ?,
                         address = ?,
@@ -857,7 +862,8 @@ class CustomerDAO:
                         contact_no = ?
                     WHERE id = ?""",
                     (
-                        ledger_name, credit_limit, credit_period,
+                        ledger_name, ob_amount, ob_type,
+                        credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
                         ledger_id,
                     ),

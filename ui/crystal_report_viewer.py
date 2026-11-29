@@ -1553,7 +1553,7 @@ class BasePurchaseReportWindow(QWidget):
         root.addWidget(main_splitter, 1)
 
     def _init_default_dates(self):
-        active_fy = financial_year.get_active_financial_year() or financial_year.ensure_default_financial_year()
+        active_fy = financial_year.get_active_financial_year() or financial_year.ensure_default_financial_year(auto_rollover=False)
         if active_fy and active_fy.get("start_date"):
             start_parts = active_fy["start_date"].split("-")
             start_year = int(start_parts[0])

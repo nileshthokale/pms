@@ -45,6 +45,7 @@ from database.document_printing import DocumentPrintError, generate_purchase_inv
 from screens.item_master import _ItemDialog
 
 from ui.components import ConstrainedComboBox, SearchableComboBox
+from ui.fy_view import confirm_transaction_date, resolve_voucher_no_for_new_date, subscribe_active_fy
 from ui.theme import combo_subcontrols, date_subcontrols, palette, _drop_arrow_path
 _p = palette()
 _DARK_BG = _p["bg"]
@@ -1672,6 +1673,11 @@ class _InvoiceDialog(QDialog):
 
         if invoice:
             self._populate_invoice(invoice)
+        subscribe_active_fy(self, self.refresh_active_financial_year)
+
+    def refresh_active_financial_year(self, fy: dict | None = None):
+        if not getattr(self, "_invoice", None):
+            self._set_voucher_no()
 
     # ------------------------------------------------------------------
     # Header Strip (Cyan #00c0fe)
@@ -2750,10 +2756,9 @@ class _InvoiceDialog(QDialog):
         return lbl
 
     def _on_save(self):
-        try:
-            financial_year.validate_transaction_date(self.voucher_date.date().toString("yyyy-MM-dd"))
-        except financial_year.FinancialYearError as exc:
-            QMessageBox.warning(self, "Financial Year", str(exc)); return
+        v_date_str = self.voucher_date.date().toString("yyyy-MM-dd")
+        if not confirm_transaction_date(self, v_date_str, action="purchase invoice"):
+            return
         sid = self.supplier_combo.currentData()
         if not sid:
             QMessageBox.warning(self, "Validation", "Please select a valid supplier from the list.")
@@ -2836,6 +2841,7 @@ class _InvoiceDialog(QDialog):
                     settlements=self._debit_note_settlements,
                 )
             else:
+                voucher_no = resolve_voucher_no_for_new_date(voucher_no, voucher_date)
                 PurchaseDAO.insert_invoice(
                     voucher_no=voucher_no, voucher_date=voucher_date,
                     voucher_time=voucher_time, purchase_type=purchase_type,
@@ -2933,6 +2939,12 @@ class PurchaseInvoicePage(QWidget):
         self._editing_invoice_id: int | None = None
         self._init_filter_dates()
         self._refresh_history()
+        subscribe_active_fy(self, self.refresh_active_financial_year)
+
+    def refresh_active_financial_year(self, fy: dict | None = None):
+        if not getattr(self, "_history_financial_year", None):
+            self._init_filter_dates()
+            self._refresh_history()
 
     # ------------------------------------------------------------------
     # History page
@@ -2975,8 +2987,9 @@ class PurchaseInvoicePage(QWidget):
             fy_end = fy["end_date"]
             self._current_fy_id = fy["id"]
         else:
-            fy_start = financial_year.DEFAULT_START
-            fy_end = financial_year.DEFAULT_END
+            fallback_fy = financial_year.financial_year_for_date()
+            fy_start = fallback_fy["start_date"]
+            fy_end = fallback_fy["end_date"]
             self._current_fy_id = None
         q_start = QDate.fromString(fy_start, "yyyy-MM-dd")
         if q_start.isValid():

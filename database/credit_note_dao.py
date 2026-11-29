@@ -15,49 +15,38 @@ class CreditNoteDAO:
 
     # ── helpers ────────────────────────────────────────────────────────
     @staticmethod
-    def generate_next_voucher_no(conn: sqlite3.Connection | None = None) -> str:
+    def generate_next_voucher_no(
+        conn: sqlite3.Connection | sqlite3.Cursor | None = None,
+        transaction_date: str | None = None,
+    ) -> str:
         should_close = False
         if conn is None:
             conn = get_connection()
             should_close = True
         try:
             from database import financial_year
-            fy = financial_year.get_active_financial_year()
-            fy_name = fy["name"] if fy else None
 
+            fy_name = financial_year.resolve_fy_name(
+                conn, transaction_date=transaction_date
+            )
             if fy_name:
-                prefix = f"{fy_name}-CreditNote-"
-                cur = conn.execute(
-                    "SELECT voucher_no FROM credit_notes WHERE voucher_no LIKE ? ORDER BY id DESC",
-                    (f"{prefix}%",),
+                return financial_year.next_fy_sequence_number(
+                    conn,
+                    "credit_notes",
+                    "voucher_no",
+                    f"{fy_name}-CreditNote-",
+                    width=3,
+                    allow_collision_suffix=True,
                 )
-                rows = cur.fetchall()
-                max_num = 0
-                for r in rows:
-                    vno = r["voucher_no"]
-                    tail = vno.rsplit("-", 1)[-1].strip()
-                    if "#" in tail:
-                        tail = tail.split("#")[0]
-                    if tail.isdigit():
-                        max_num = max(max_num, int(tail))
-                if max_num > 0:
-                    return f"{prefix}{max_num + 1}"
-                return f"{prefix}1"
 
             # Fallback when no active financial year is configured
-            cur = conn.execute(
-                "SELECT voucher_no FROM credit_notes ORDER BY id DESC"
+            return financial_year.next_fy_sequence_number(
+                conn,
+                "credit_notes",
+                "voucher_no",
+                "CN-",
+                width=4,
             )
-            rows = cur.fetchall()
-            max_num = 0
-            for r in rows:
-                vno = r["voucher_no"]
-                tail = vno.rsplit("-", 1)[-1].strip()
-                if tail.isdigit():
-                    max_num = max(max_num, int(tail))
-            if max_num > 0:
-                return f"CN-{max_num + 1:04d}"
-            return "CN-0001"
         finally:
             if should_close:
                 conn.close()
@@ -214,14 +203,12 @@ class CreditNoteDAO:
     # ── write (single transaction) ─────────────────────────────────────
     @staticmethod
     def insert_credit_note(header: dict, items: list[dict]) -> int:
+        from database import financial_year
+
         conn = get_connection()
         try:
             cur = conn.cursor()
-            cur.execute("BEGIN")
-
-            voucher_no = header.get("voucher_no")
-            if not voucher_no:
-                voucher_no = CreditNoteDAO.generate_next_voucher_no(conn)
+            cur.execute("BEGIN IMMEDIATE")
 
             if "add_to_ledger" in header:
                 add_to_ledger = bool(header["add_to_ledger"])
@@ -236,30 +223,40 @@ class CreditNoteDAO:
             discount_pct = float(header.get("discount_pct", 0.0))
             less_amount = round(float(header.get("less_amount", 0.0)), 2)
 
-            cur.execute(
-                """
-                INSERT INTO credit_notes
-                    (voucher_no, voucher_date, voucher_time, cn_date, cn_type,
-                     customer_id, total_amount, ledger_amount, remarks, added_to_ledger,
-                     discount_pct, less_amount)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    voucher_no,
-                    header["voucher_date"],
-                    header.get("voucher_time", ""),
-                    header.get("cn_date", ""),
-                    header.get("cn_type", "Customer"),
-                    header["customer_id"],
-                    total_amount,
-                    ledger_amount,
-                    header.get("remarks", ""),
-                    added_to_ledger,
-                    discount_pct,
-                    less_amount,
+            def _do_insert(cand_vno: str) -> int:
+                cur.execute(
+                    """
+                    INSERT INTO credit_notes
+                        (voucher_no, voucher_date, voucher_time, cn_date, cn_type,
+                         customer_id, total_amount, ledger_amount, remarks, added_to_ledger,
+                         discount_pct, less_amount)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cand_vno,
+                        header["voucher_date"],
+                        header.get("voucher_time", ""),
+                        header.get("cn_date", ""),
+                        header.get("cn_type", "Customer"),
+                        header["customer_id"],
+                        total_amount,
+                        ledger_amount,
+                        header.get("remarks", ""),
+                        added_to_ledger,
+                        discount_pct,
+                        less_amount,
+                    ),
+                )
+                return cur.lastrowid
+
+            voucher_no, cn_id = financial_year.insert_with_number_retry(
+                initial_number=header.get("voucher_no"),
+                generate_fn=lambda: CreditNoteDAO.generate_next_voucher_no(
+                    cur, transaction_date=header.get("voucher_date")
                 ),
+                insert_fn=_do_insert,
+                column_name="voucher_no",
             )
-            cn_id = cur.lastrowid
 
             for item in items:
                 stock_batch_id = item["stock_batch_id"]

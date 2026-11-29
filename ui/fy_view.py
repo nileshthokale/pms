@@ -93,10 +93,48 @@ def confirm_transaction_date(parent, value: str, *, action: str = "record") -> b
     answer = QMessageBox.question(
         parent,
         "Historical Financial Year",
-        f"{value} falls in financial year {target['name']}, which is not the "
-        f"active year ({active['name']}).\n\n"
-        f"Save this {action} in {target['name']}?",
+        f"This date belongs to FY {target['name']}. The change will post in that year. Continue?",
         QMessageBox.Yes | QMessageBox.No,
         QMessageBox.No,
     )
     return answer == QMessageBox.Yes
+
+
+def resolve_voucher_no_for_new_date(provisional_no: str, date_str: str) -> str:
+    """Clear an active-FY provisional number when saving a new entry into another FY."""
+    vno = str(provisional_no or "").strip()
+    if not vno:
+        return ""
+    try:
+        active = financial_year.get_active_financial_year()
+        target = financial_year.get_financial_year_for_date(date_str)
+    except Exception:
+        return vno
+    if active and target and target["id"] != active["id"]:
+        if vno.startswith(f"{active['name']}-"):
+            return ""
+    return vno
+
+
+def subscribe_active_fy(widget, callback) -> None:
+    """Subscribe a Qt widget to live active financial-year updates.
+
+    Automatically unregisters when ``widget`` is destroyed and ignores calls
+    if the C++ wrapper has already been deleted.
+    """
+    def _safe_cb(fy: dict) -> None:
+        try:
+            if hasattr(widget, "isVisible"):
+                _ = widget.isVisible()
+            callback(fy)
+        except RuntimeError:
+            financial_year.unregister_active_fy_listener(_safe_cb)
+
+    financial_year.register_active_fy_listener(_safe_cb)
+    if hasattr(widget, "destroyed"):
+        try:
+            widget.destroyed.connect(
+                lambda *_: financial_year.unregister_active_fy_listener(_safe_cb)
+            )
+        except Exception:
+            pass

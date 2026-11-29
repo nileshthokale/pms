@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from core.doc_formatter import format_document_number
 from database import auth, financial_year
+from ui.fy_view import confirm_transaction_date, subscribe_active_fy
 from database.connection import get_connection
 from database.document_printing import DocumentPrintError, generate_supplier_payment
 from database.ledger_dao import LedgerDAO
@@ -114,6 +115,11 @@ class _SupplierPaymentEntryDialog(QDialog):
             self._populate_payment(payment)
         else:
             self._on_supplier_changed(-1)
+        subscribe_active_fy(self, self.refresh_active_financial_year)
+
+    def refresh_active_financial_year(self, fy: dict | None = None):
+        if not getattr(self, "_payment", None):
+            self._set_voucher_no()
 
     def _build_ui(self):
         p = palette()
@@ -564,10 +570,7 @@ class _SupplierPaymentEntryDialog(QDialog):
         self._save_btn.setEnabled(False)
         try:
             date_str = self.payment_date.date().toString("yyyy-MM-dd")
-            try:
-                financial_year.validate_transaction_date(date_str)
-            except financial_year.FinancialYearError as exc:
-                QMessageBox.warning(self, "Financial Year", str(exc))
+            if not confirm_transaction_date(self, date_str, action="payment"):
                 return
 
             sid = self.supplier_selector.selected_id

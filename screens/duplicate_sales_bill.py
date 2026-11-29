@@ -1320,7 +1320,7 @@ class DuplicateSalesBillListPage(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._build_ui()
-        active_fy = financial_year.get_active_financial_year() or financial_year.ensure_default_financial_year()
+        active_fy = financial_year.get_active_financial_year() or financial_year.ensure_default_financial_year(auto_rollover=False)
         if active_fy and active_fy.get("start_date") and active_fy.get("end_date"):
             s_qd = QDate.fromString(active_fy["start_date"], "yyyy-MM-dd")
             e_qd = QDate.fromString(active_fy["end_date"], "yyyy-MM-dd")

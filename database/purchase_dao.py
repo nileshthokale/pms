@@ -66,55 +66,46 @@ class PurchaseDAO:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def generate_next_voucher_no(purchase_type: str = "Credit") -> str:
-        conn = get_connection()
+    def generate_next_voucher_no(
+        purchase_type: str = "Credit",
+        cur: sqlite3.Cursor | sqlite3.Connection | None = None,
+        transaction_date: str | None = None,
+    ) -> str:
+        should_close = False
+        if cur is None:
+            conn = get_connection()
+            should_close = True
+            cur_or_conn = conn
+        else:
+            cur_or_conn = cur
         try:
             ptype = (purchase_type or "Credit").strip()
             from database import financial_year
-            fy = financial_year.get_active_financial_year()
-            fy_name = fy["name"] if fy else None
 
+            fy_name = financial_year.resolve_fy_name(
+                cur_or_conn, transaction_date=transaction_date
+            )
             if fy_name:
-                prefix = f"{fy_name}-{ptype}-"
-                cur = conn.execute(
-                    "SELECT voucher_no FROM purchase_invoices WHERE voucher_no LIKE ? ORDER BY id DESC",
-                    (f"{prefix}%",)
+                return financial_year.next_fy_sequence_number(
+                    cur_or_conn,
+                    "purchase_invoices",
+                    "voucher_no",
+                    f"{fy_name}-{ptype}-",
+                    width=3,
+                    allow_collision_suffix=True,
                 )
-                rows = cur.fetchall()
-                max_num = 0
-                for r in rows:
-                    vno = r["voucher_no"]
-                    tail = vno.rsplit("-", 1)[-1].strip()
-                    if "#" in tail:
-                        tail = tail.split("#")[0]
-                    if tail.isdigit():
-                        max_num = max(max_num, int(tail))
-                if max_num > 0:
-                    return f"{prefix}{max_num + 1}"
-                return f"{prefix}1"
 
             # Fallback when no active financial year is configured
-            cur = conn.execute(
-                "SELECT voucher_no FROM purchase_invoices ORDER BY id DESC LIMIT 1"
+            return financial_year.next_fy_sequence_number(
+                cur_or_conn,
+                "purchase_invoices",
+                "voucher_no",
+                "PV-",
+                width=1,
             )
-            row = cur.fetchone()
-            if row is None:
-                return "PV-1"
-            last = row["voucher_no"]
-            idx = last.rfind("-")
-            if idx >= 0:
-                prefix = last[: idx + 1]
-                num_part = last[idx + 1 :]
-            else:
-                prefix = "PV-"
-                num_part = last
-            try:
-                num = int(num_part) + 1
-            except ValueError:
-                num = 1
-            return f"{prefix}{num}"
         finally:
-            conn.close()
+            if should_close:
+                conn.close()
 
     # ------------------------------------------------------------------
     # Invoice CRUD
@@ -202,29 +193,42 @@ class PurchaseDAO:
         purchase_rate, net_rate, pp, pack_size, expiry, gst_amount.
         Returns the new invoice id.
         """
+        from database import financial_year
+
         conn = get_connection()
         try:
             cur = conn.cursor()
-            cur.execute("BEGIN")
-            cur.execute(
-                """
-                INSERT INTO purchase_invoices (
-                    voucher_no, voucher_date, voucher_time, purchase_type,
-                    supplier_id, invoice_no, invoice_date, invoice_net_amount,
-                    bill_discount, due_date, total_amount, gst_amount,
-                    debit_note_amount, other_amount, paid_amount, round_off,
-                    net_amount, remarks
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    voucher_no, voucher_date, voucher_time, purchase_type,
-                    supplier_id, invoice_no, invoice_date, invoice_net_amount,
-                    bill_discount, due_date, total_amount, gst_amount,
-                    debit_note_amount, other_amount, paid_amount, round_off,
-                    net_amount, remarks,
+            cur.execute("BEGIN IMMEDIATE")
+
+            def _do_insert(cand_vno: str) -> int:
+                cur.execute(
+                    """
+                    INSERT INTO purchase_invoices (
+                        voucher_no, voucher_date, voucher_time, purchase_type,
+                        supplier_id, invoice_no, invoice_date, invoice_net_amount,
+                        bill_discount, due_date, total_amount, gst_amount,
+                        debit_note_amount, other_amount, paid_amount, round_off,
+                        net_amount, remarks
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cand_vno, voucher_date, voucher_time, purchase_type,
+                        supplier_id, invoice_no, invoice_date, invoice_net_amount,
+                        bill_discount, due_date, total_amount, gst_amount,
+                        debit_note_amount, other_amount, paid_amount, round_off,
+                        net_amount, remarks,
+                    ),
+                )
+                return cur.lastrowid
+
+            voucher_no, invoice_id = financial_year.insert_with_number_retry(
+                initial_number=voucher_no,
+                generate_fn=lambda: PurchaseDAO.generate_next_voucher_no(
+                    purchase_type=purchase_type, cur=cur, transaction_date=voucher_date
                 ),
+                insert_fn=_do_insert,
+                column_name="voucher_no",
             )
-            invoice_id = cur.lastrowid
 
             for item in items:
                 cur.execute(

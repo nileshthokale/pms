@@ -14,15 +14,31 @@ class SupplierPaymentDAO:
 
     # ── helpers ────────────────────────────────────────────────────────
     @staticmethod
-    def generate_next_voucher_no(conn: sqlite3.Connection) -> str:
-        cur = conn.execute(
-            "SELECT voucher_no FROM supplier_payments ORDER BY id DESC LIMIT 1"
-        )
-        row = cur.fetchone()
-        if row is None:
-            return "SP-0001"
-        last_num = int(row[0].split("-")[1])
-        return f"SP-{last_num + 1:04d}"
+    def generate_next_voucher_no(
+        conn: sqlite3.Connection | sqlite3.Cursor | None = None,
+        transaction_date: str | None = None,
+    ) -> str:
+        should_close = False
+        if conn is None:
+            conn = get_connection()
+            should_close = True
+        try:
+            from database import financial_year
+
+            fy_name = financial_year.resolve_fy_name(
+                conn, transaction_date=transaction_date
+            )
+            prefix = f"{fy_name}-SP-" if fy_name else "SP-"
+            return financial_year.next_fy_sequence_number(
+                conn,
+                "supplier_payments",
+                "voucher_no",
+                prefix,
+                width=4,
+            )
+        finally:
+            if should_close:
+                conn.close()
 
     # ── read ───────────────────────────────────────────────────────────
     @staticmethod
@@ -300,33 +316,44 @@ class SupplierPaymentDAO:
     # ── write (single transaction: source + accounting posting + allocations) ────────
     @staticmethod
     def insert_payment(header: dict, allocations: Optional[List[dict]] = None) -> int:
+        from database import financial_year
+
         conn = get_connection()
         try:
             cur = conn.cursor()
-            cur.execute("BEGIN")
+            cur.execute("BEGIN IMMEDIATE")
 
-            voucher_no = SupplierPaymentDAO.generate_next_voucher_no(conn)
             amount = float(header.get("amount", 0.0) or 0.0)
 
-            cur.execute(
-                """
-                INSERT INTO supplier_payments
-                    (voucher_no, payment_date, payment_time, supplier_id,
-                     payment_mode, amount, reference_no, remarks)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    voucher_no,
-                    header["payment_date"],
-                    header.get("payment_time", ""),
-                    header["supplier_id"],
-                    header.get("payment_mode", "Cash"),
-                    amount,
-                    header.get("reference_no", ""),
-                    header.get("remarks", ""),
+            def _do_insert(cand_vno: str) -> int:
+                cur.execute(
+                    """
+                    INSERT INTO supplier_payments
+                        (voucher_no, payment_date, payment_time, supplier_id,
+                         payment_mode, amount, reference_no, remarks)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cand_vno,
+                        header["payment_date"],
+                        header.get("payment_time", ""),
+                        header["supplier_id"],
+                        header.get("payment_mode", "Cash"),
+                        amount,
+                        header.get("reference_no", ""),
+                        header.get("remarks", ""),
+                    ),
+                )
+                return cur.lastrowid
+
+            voucher_no, payment_id = financial_year.insert_with_number_retry(
+                initial_number=header.get("voucher_no"),
+                generate_fn=lambda: SupplierPaymentDAO.generate_next_voucher_no(
+                    cur, transaction_date=header.get("payment_date")
                 ),
+                insert_fn=_do_insert,
+                column_name="voucher_no",
             )
-            payment_id = cur.lastrowid
 
             # If allocations not provided explicitly, auto-allocate FIFO if invoices exist
             effective_allocs = allocations

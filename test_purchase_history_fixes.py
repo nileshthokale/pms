@@ -91,14 +91,14 @@ class TestPurchaseHistoryFixes(unittest.TestCase):
         self.assertEqual(next_credit, "2026-2027-Credit-252")
         self.assertEqual(_display_voucher_no(next_credit), "252")
 
-        # For Cash in 2026-2027: none exists yet, so start at 1
+        # For Cash in 2026-2027: none exists yet, so start at 001
         next_cash = PurchaseDAO.generate_next_voucher_no("Cash")
-        self.assertEqual(next_cash, "2026-2027-Cash-1")
+        self.assertEqual(next_cash, "2026-2027-Cash-001")
         self.assertEqual(_display_voucher_no(next_cash), "1")
 
-        # For Credit Card in 2026-2027: none exists yet, so start at 1
+        # For Credit Card in 2026-2027: none exists yet, so start at 001
         next_cc = PurchaseDAO.generate_next_voucher_no("Credit Card")
-        self.assertEqual(next_cc, "2026-2027-Credit Card-1")
+        self.assertEqual(next_cc, "2026-2027-Credit Card-001")
         self.assertEqual(_display_voucher_no(next_cc), "1")
 
     def test_04_new_dialog_voucher_display_and_type_change(self):
@@ -113,7 +113,7 @@ class TestPurchaseHistoryFixes(unittest.TestCase):
             # Change to Cash -> 1
             dlg.purchase_type_combo.setCurrentText("Cash")
             self.assertEqual(dlg.voucher_no_edit.text(), "1")
-            self.assertEqual(dlg._full_voucher_no, "2026-2027-Cash-1")
+            self.assertEqual(dlg._full_voucher_no, "2026-2027-Cash-001")
 
             # Change back to Credit -> 252
             dlg.purchase_type_combo.setCurrentText("Credit")

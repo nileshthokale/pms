@@ -14,15 +14,31 @@ class CustomerReceiptDAO:
 
     # ── helpers ────────────────────────────────────────────────────────
     @staticmethod
-    def generate_next_voucher_no(conn: sqlite3.Connection) -> str:
-        cur = conn.execute(
-            "SELECT voucher_no FROM customer_receipts ORDER BY id DESC LIMIT 1"
-        )
-        row = cur.fetchone()
-        if row is None:
-            return "CR-0001"
-        last_num = int(row[0].split("-")[1])
-        return f"CR-{last_num + 1:04d}"
+    def generate_next_voucher_no(
+        conn: sqlite3.Connection | sqlite3.Cursor | None = None,
+        transaction_date: str | None = None,
+    ) -> str:
+        should_close = False
+        if conn is None:
+            conn = get_connection()
+            should_close = True
+        try:
+            from database import financial_year
+
+            fy_name = financial_year.resolve_fy_name(
+                conn, transaction_date=transaction_date
+            )
+            prefix = f"{fy_name}-CR-" if fy_name else "CR-"
+            return financial_year.next_fy_sequence_number(
+                conn,
+                "customer_receipts",
+                "voucher_no",
+                prefix,
+                width=4,
+            )
+        finally:
+            if should_close:
+                conn.close()
 
     # ── read ───────────────────────────────────────────────────────────
     @staticmethod
@@ -296,35 +312,45 @@ class CustomerReceiptDAO:
     # ── write (single transaction: source + accounting posting + allocations) ────────
     @staticmethod
     def insert_receipt(header: dict, allocations: Optional[List[dict]] = None) -> int:
+        from database import financial_year
+
         amount = float(header.get("amount", 0.0) or 0.0)
         if amount <= 0:
             raise ValueError("Amount must be greater than 0.")
         conn = get_connection()
         try:
             cur = conn.cursor()
-            cur.execute("BEGIN")
+            cur.execute("BEGIN IMMEDIATE")
 
-            voucher_no = CustomerReceiptDAO.generate_next_voucher_no(conn)
+            def _do_insert(cand_vno: str) -> int:
+                cur.execute(
+                    """
+                    INSERT INTO customer_receipts
+                        (voucher_no, receipt_date, receipt_time, customer_id,
+                         receipt_mode, amount, reference_no, remarks)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cand_vno,
+                        header["receipt_date"],
+                        header.get("receipt_time", ""),
+                        header["customer_id"],
+                        header.get("receipt_mode", "Cash"),
+                        amount,
+                        header.get("reference_no", ""),
+                        header.get("remarks", ""),
+                    ),
+                )
+                return cur.lastrowid
 
-            cur.execute(
-                """
-                INSERT INTO customer_receipts
-                    (voucher_no, receipt_date, receipt_time, customer_id,
-                     receipt_mode, amount, reference_no, remarks)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    voucher_no,
-                    header["receipt_date"],
-                    header.get("receipt_time", ""),
-                    header["customer_id"],
-                    header.get("receipt_mode", "Cash"),
-                    amount,
-                    header.get("reference_no", ""),
-                    header.get("remarks", ""),
+            voucher_no, receipt_id = financial_year.insert_with_number_retry(
+                initial_number=header.get("voucher_no"),
+                generate_fn=lambda: CustomerReceiptDAO.generate_next_voucher_no(
+                    cur, transaction_date=header.get("receipt_date")
                 ),
+                insert_fn=_do_insert,
+                column_name="voucher_no",
             )
-            receipt_id = cur.lastrowid
 
             # If allocations not provided explicitly, auto-allocate FIFO if bills exist
             effective_allocs = allocations

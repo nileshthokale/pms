@@ -33,134 +33,36 @@ class SalesDAO:
         return format_document_number(bill_no)
 
     @staticmethod
-    def generate_next_bill_no(cur: sqlite3.Cursor | None = None) -> str:
+    def generate_next_bill_no(
+        cur: sqlite3.Cursor | None = None,
+        transaction_date: str | None = None,
+    ) -> str:
         should_close = False
         if cur is None:
             conn = get_connection()
             cur = conn.cursor()
             should_close = True
         try:
-            # New bills use the simple sequential number without the
-            # financial-year prefix (e.g. "1911" instead of
-            # "2026-2027-1911").  The sequence continues from the highest
-            # numeric suffix already used in the ACTIVE financial year plus
-            # any plain numbers already saved, so 2026-2027-1910 -> 1911.
-            # Historical rows are never rewritten; uniqueness is enforced by
-            # the UNIQUE(bill_no) constraint plus the guard loop below.
-            active_name = ""
-            try:
-                cur.execute("SELECT name FROM financial_years WHERE is_active = 1 LIMIT 1")
-                fy_row = cur.fetchone()
-                if fy_row:
-                    active_name = fy_row[0] if isinstance(fy_row, (tuple, list)) else fy_row["name"]
-            except Exception:
-                try:
-                    from database import financial_year as _fy
-                    _active = _fy.get_active_financial_year()
-                    active_name = (_active.get("name") if _active else "") or ""
-                except Exception:
-                    active_name = ""
-            active_name = (active_name or "").strip()
-            max_num: int | None = None
-            if active_name:
-                prefix = active_name + "-"
-                prefix_end = active_name + "."  # chr(ord('-') + 1) -> uses bill_no index range
-                try:
-                    cur.execute(
-                        "SELECT bill_no FROM sales_invoices "
-                        "WHERE bill_no <> '' AND bill_no >= ? AND bill_no < ?",
-                        (prefix, prefix_end),
-                    )
-                    for r in cur.fetchall():
-                        last = r["bill_no"] or ""
-                        if last.startswith(prefix):
-                            suffix = last[len(prefix) :]
-                            if suffix.isdigit():
-                                val = int(suffix)
-                                max_num = val if max_num is None else max(max_num, val)
-                except Exception:
-                    pass
-                try:
-                    cur.execute(
-                        "SELECT bill_no FROM sales_invoices "
-                        "WHERE bill_no <> '' AND bill_no >= '0' AND bill_no < ':' "
-                        "AND bill_no NOT GLOB '*[^0-9]*'"
-                    )
-                    for r in cur.fetchall():
-                        last = (r["bill_no"] or "").strip()
-                        if last.isdigit():
-                            val = int(last)
-                            max_num = val if max_num is None else max(max_num, val)
-                except Exception:
-                    pass
-                if max_num is not None:
-                    next_num = max_num + 1
-                    candidate = f"{active_name}-{next_num}"
-                    cur.execute(
-                        "SELECT 1 FROM sales_invoices WHERE bill_no = ? LIMIT 1",
-                        (candidate,),
-                    )
-                    guard = 0
-                    while cur.fetchone() is not None and guard < 10000:
-                        next_num += 1
-                        candidate = f"{active_name}-{next_num}"
-                        cur.execute(
-                            "SELECT 1 FROM sales_invoices WHERE bill_no = ? LIMIT 1",
-                            (candidate,),
-                        )
-                        guard += 1
-                    return candidate
-            # Fallback: legacy convention (CS-0001 style) for databases with
-            # no active-FY numeric history (fresh installs, isolated tests).
-            # Blank business bill numbers carry no sequence information and
-            # must never become the prefix/width source.
-            cur.execute(
-                "SELECT bill_no FROM sales_invoices "
-                "WHERE bill_no IS NOT NULL AND TRIM(bill_no) <> '' "
-                "ORDER BY id DESC LIMIT 50"
+            from database import financial_year
+
+            fy_name = financial_year.resolve_fy_name(cur, transaction_date=transaction_date)
+            if fy_name:
+                return financial_year.next_fy_sequence_number(
+                    cur,
+                    "sales_invoices",
+                    "bill_no",
+                    f"{fy_name}-",
+                    width=3,
+                    allow_collision_suffix=True,
+                )
+            # Isolated fallback only when no active financial year is configured
+            return financial_year.next_fy_sequence_number(
+                cur,
+                "sales_invoices",
+                "bill_no",
+                "CS-",
+                width=4,
             )
-            rows = cur.fetchall()
-            if not rows:
-                return "CS-0001"
-            prefix = "CS-"
-            num = None
-            width = 4
-            for r in rows:
-                last = r["bill_no"] or ""
-                idx = last.rfind("-")
-                if idx >= 0:
-                    cand_prefix = last[: idx + 1]
-                    num_part = last[idx + 1 :]
-                    if num_part.isdigit():
-                        prefix = cand_prefix
-                        num = int(num_part)
-                        width = max(4, len(num_part))
-                        break
-            if num is None:
-                last = rows[0]["bill_no"] or ""
-                idx = last.rfind("-")
-                if idx >= 0:
-                    prefix = last[: idx + 1]
-                    num_part = last[idx + 1 :]
-                else:
-                    prefix = "CS-"
-                    num_part = last
-                try:
-                    num = int(num_part)
-                    width = max(4, len(num_part))
-                except ValueError:
-                    num = 0
-                    width = 4
-            next_num = num + 1
-            candidate = f"{prefix}{next_num:0{width}d}"
-            cur.execute("SELECT 1 FROM sales_invoices WHERE bill_no = ? LIMIT 1", (candidate,))
-            guard = 0
-            while cur.fetchone() is not None and guard < 10000:
-                next_num += 1
-                candidate = f"{prefix}{next_num:0{width}d}"
-                cur.execute("SELECT 1 FROM sales_invoices WHERE bill_no = ? LIMIT 1", (candidate,))
-                guard += 1
-            return candidate
         finally:
             if should_close:
                 cur.connection.close()
@@ -424,63 +326,53 @@ class SalesDAO:
             from database.customer_dao import CustomerDAO
             customer_id = CustomerDAO.get_or_create_walkin()
 
-        # Resolve active financial year name for prefix scoping before transaction
-        try:
-            from database import financial_year as _fy
-            _active = _fy.get_active_financial_year()
-            active_name = (_active.get("name") if _active else "") or ""
-        except Exception:
-            active_name = ""
-        active_name = (active_name or "").strip()
+        from database import financial_year as _fy
 
-        bno = "" if bill_no is None else str(bill_no).strip()
-        if bill_no is None and not patient_was_empty:
-            # Only a named sale is allowed to consume a generated bill
-            # number.  Calling with bill_no="" is an explicit request to keep
-            # a genuinely blank business Bill No (used by unnamed walk-ins);
-            # it is never silently replaced by a generated number.
-            bno = SalesDAO.generate_next_bill_no()
-        if bno and active_name and bno.isdigit():
-            bno = f"{active_name}-{bno}"
-        bill_no = bno
+        raw_bno = None if bill_no is None else str(bill_no).strip()
+        explicit_blank = (raw_bno == "") or (bill_no is None and patient_was_empty)
 
         conn = get_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
 
-            # Transactional uniqueness check: if bill_no already exists,
-            # advance to the next sequential free bill_no within this transaction.
-            # Blank numbers are intentionally shared by unnamed sales and are
-            # excluded from the partial unique index, so they need no check.
-            guard = 0
-            while bill_no and guard < 10000:
-                cur.execute("SELECT 1 FROM sales_invoices WHERE bill_no = ? LIMIT 1", (bill_no,))
-                if cur.fetchone() is None:
-                    break
-                bill_no = SalesDAO.generate_next_bill_no(cur=cur)
-                guard += 1
+            initial_bno = "" if explicit_blank else raw_bno
+            if initial_bno and initial_bno.isdigit():
+                fy_name = _fy.resolve_fy_name(cur, transaction_date=sale_date)
+                if fy_name:
+                    initial_bno = f"{fy_name}-{initial_bno}"
 
-            # Insert invoice header
-            cur.execute(
-                """
-                INSERT INTO sales_invoices (
-                    bill_no, sale_date, sale_time, sale_type,
-                    customer_id, patient_name, doctor_id,
-                    discount, paid_amount, total_amount, round_off,
-                    cn_amount, dr_amount,
-                    net_amount, remarks
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    bill_no, sale_date, sale_time, sale_type,
-                    customer_id, patient_name, doctor_id,
-                    discount, paid_amount, total_amount, round_off,
-                    cn_amount, dr_amount,
-                    net_amount, remarks,
+            def _do_insert(cand_bno: str) -> int:
+                cur.execute(
+                    """
+                    INSERT INTO sales_invoices (
+                        bill_no, sale_date, sale_time, sale_type,
+                        customer_id, patient_name, doctor_id,
+                        discount, paid_amount, total_amount, round_off,
+                        cn_amount, dr_amount,
+                        net_amount, remarks
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cand_bno, sale_date, sale_time, sale_type,
+                        customer_id, patient_name, doctor_id,
+                        discount, paid_amount, total_amount, round_off,
+                        cn_amount, dr_amount,
+                        net_amount, remarks,
+                    ),
+                )
+                return cur.lastrowid
+
+            bill_no, invoice_id = _fy.insert_with_number_retry(
+                initial_number=initial_bno,
+                generate_fn=lambda: SalesDAO.generate_next_bill_no(
+                    cur=cur, transaction_date=sale_date
                 ),
+                insert_fn=_do_insert,
+                column_name="bill_no",
+                index_name="ux_sales_invoices_bill_no_nonblank",
+                allow_blank=explicit_blank,
             )
-            invoice_id = cur.lastrowid
 
             # Require valid medicine items before saving
             if not items:

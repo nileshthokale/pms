@@ -5,6 +5,7 @@ from PySide6.QtCore import QDate
 
 from database import auth, financial_year
 from ui import components as ui
+from ui.fy_view import subscribe_active_fy
 
 
 class _NewFinancialYearDialog(QDialog):
@@ -30,12 +31,14 @@ class FinancialYearPage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._table = QTableWidget(0, 4); self._table.setHorizontalHeaderLabels(["Financial Year", "Start Date", "End Date", "Active"])
+        self._table = QTableWidget(0, 5); self._table.setHorizontalHeaderLabels(["Financial Year", "Start Date", "End Date", "Active", "Closed"])
         self._new = ui.ActionButton("New Financial Year", "primary"); self._new.clicked.connect(self._create)
         self._activate = ui.ActionButton("Set Active", "secondary"); self._activate.clicked.connect(self._activate_selected)
+        self._close_fy = ui.ActionButton("Close Financial Year", "secondary"); self._close_fy.clicked.connect(self._close_selected)
+        self._reopen_fy = ui.ActionButton("Reverse Closing", "secondary"); self._reopen_fy.clicked.connect(self._reopen_selected)
         refresh = ui.ActionButton("Refresh", "secondary"); refresh.clicked.connect(self._refresh)
         actions = ui.FilterBar()
-        actions.add_widget(self._new); actions.add_widget(self._activate); actions.add_widget(refresh); actions.add_stretch()
+        actions.add_widget(self._new); actions.add_widget(self._activate); actions.add_widget(self._close_fy); actions.add_widget(self._reopen_fy); actions.add_widget(refresh); actions.add_stretch()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
         layout.addWidget(ui.PageHeader("Master / Financial Year"))
@@ -43,15 +46,24 @@ class FinancialYearPage(QWidget):
         ui.style_data_table(self._table, stretch_columns=(0,))
         layout.addWidget(self._table, 1)
         self._refresh()
+        subscribe_active_fy(self, lambda _fy: self._refresh())
 
     def _is_admin(self):
         if auth.session.has_permission(auth.PERM_FINANCIAL_YEAR_MANAGEMENT): return True
-        QMessageBox.warning(self, "Permission denied", "Only ADMIN can change the active financial year."); return False
+        QMessageBox.warning(self, "Permission denied", "Only ADMIN can manage financial years."); return False
 
     def _refresh(self):
-        rows = financial_year.get_financial_years(); self._table.setRowCount(len(rows))
+        rows = financial_year.get_financial_years()
+        closing_map = financial_year.get_closing_entries_by_fy()
+        self._table.setRowCount(len(rows))
         for index, row in enumerate(rows):
-            for column, value in enumerate((row["name"], row["start_date"], row["end_date"], "Yes" if row["is_active"] else "No")):
+            closing = closing_map.get(row["id"])
+            closed_text = (
+                f"Yes ({closing['voucher_no']})"
+                if closing
+                else "No"
+            )
+            for column, value in enumerate((row["name"], row["start_date"], row["end_date"], "Yes" if row["is_active"] else "No", closed_text)):
                 self._table.setItem(index, column, QTableWidgetItem(str(value)))
             self._table.item(index, 0).setData(32, row["id"])
 
@@ -74,3 +86,62 @@ class FinancialYearPage(QWidget):
         if QMessageBox.question(self, "Confirm", "Switch the active financial year?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes: return
         try: financial_year.set_active_financial_year(year_id, actor=auth.session.user); self._refresh()
         except (financial_year.FinancialYearError, auth.AuthenticationError) as exc: QMessageBox.warning(self, "Financial Year", str(exc))
+
+    def _close_selected(self):
+        if not self._is_admin(): return
+        year_id = self._selected_id()
+        if year_id is None:
+            QMessageBox.information(self, "Close Financial Year", "Please select a financial year to close.")
+            return
+        fy = financial_year.get_financial_year_by_id(year_id)
+        if fy is None:
+            return
+        if QMessageBox.question(
+            self,
+            "Close Financial Year",
+            f"Close Financial Year {fy['name']}?\n\n"
+            f"This posts a reversible Year-End Closing Journal dated {fy['end_date']} "
+            f"transferring Net Profit/Loss to Equity / Retained Earnings.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        try:
+            res = financial_year.close_financial_year(year_id, actor=auth.session.user)
+            self._refresh()
+            QMessageBox.information(
+                self,
+                "Financial Year Closed",
+                f"Financial Year {fy['name']} closed cleanly.\n"
+                f"Closing Journal: {res['voucher_no']}\n"
+                f"Transferred to {res['equity_ledger_name']}: {res['net_profit']:.2f}",
+            )
+        except (financial_year.FinancialYearError, auth.AuthenticationError, Exception) as exc:
+            QMessageBox.warning(self, "Close Financial Year", str(exc))
+
+    def _reopen_selected(self):
+        if not self._is_admin(): return
+        year_id = self._selected_id()
+        if year_id is None:
+            return
+        fy = financial_year.get_financial_year_by_id(year_id)
+        if fy is None:
+            return
+        if QMessageBox.question(
+            self,
+            "Reverse Closing Entry",
+            f"Reverse the closing journal entry for Financial Year {fy['name']}?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        try:
+            financial_year.reopen_financial_year(year_id, actor=auth.session.user)
+            self._refresh()
+            QMessageBox.information(
+                self,
+                "Closing Reversed",
+                f"Closing journal entry for FY {fy['name']} was reversed cleanly.",
+            )
+        except (financial_year.FinancialYearError, auth.AuthenticationError, Exception) as exc:
+            QMessageBox.warning(self, "Reverse Closing Entry", str(exc))

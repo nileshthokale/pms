@@ -50,6 +50,7 @@ from ui.theme import TYPE_FORM_LABEL, TYPE_HINT, TYPE_TABLE_DATA
 from version import APP_TITLE
 from database import auth
 from database import financial_year
+from ui.fy_view import subscribe_active_fy
 
 # The brand strip shows the application title, so it uses the page-title
 # weight of the shared type scale (a touch below the 20 px in-page title so
@@ -263,8 +264,10 @@ class NavigationBar(QWidget):
 
         root.addWidget(menu_bar)
 
+        self._viewing_year: dict | None = None
         theme.theme_manager.on_changed(self._apply_theme)
         self._apply_theme()
+        subscribe_active_fy(self, self.refresh_active_financial_year)
 
     @property
     def shortcut_actions(self) -> list:
@@ -284,7 +287,7 @@ class NavigationBar(QWidget):
         the active FY visible as a secondary fact.
         """
         self._viewing_year = dict(year) if year else None
-        active = financial_year.get_active_financial_year() or financial_year.ensure_default_financial_year()
+        active = financial_year.get_active_financial_year() or financial_year.ensure_default_financial_year(auto_rollover=False)
         viewed = self._viewing_year or active
         if not viewed:
             self.fy_button.setText("Viewing FY")
@@ -305,11 +308,17 @@ class NavigationBar(QWidget):
             )
 
     def refresh_financial_year(self):
-        active = financial_year.ensure_default_financial_year()
+        active = financial_year.ensure_default_financial_year(auto_rollover=False)
         if self._viewing_year is not None:
             self.set_viewing_financial_year(self._viewing_year)
         else:
             self.set_viewing_financial_year(active)
+
+    def refresh_active_financial_year(self, fy: dict | None = None):
+        """Synchronize navbar indicator and tooltip immediately on active FY switch."""
+        active = fy or financial_year.ensure_default_financial_year(auto_rollover=False)
+        self._viewing_year = None
+        self.set_viewing_financial_year(active)
 
     def _on_financial_year_clicked(self):
         """Open the small financial-year picker and report the choice.

@@ -216,7 +216,7 @@ class _BaseDoctorReportPage(QWidget):
     def _init_default_dates(self):
         active_fy = (
             financial_year.get_active_financial_year()
-            or financial_year.ensure_default_financial_year()
+            or financial_year.ensure_default_financial_year(auto_rollover=False)
         )
         if active_fy and active_fy.get("start_date"):
             parts = [int(p) for p in active_fy["start_date"].split("-")]

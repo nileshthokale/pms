@@ -613,7 +613,9 @@ def init_database():
                 voucher_no      TEXT    NOT NULL UNIQUE,
                 entry_date      TEXT    NOT NULL,
                 entry_time      TEXT    DEFAULT '',
-                narration       TEXT    DEFAULT ''
+                narration       TEXT    DEFAULT '',
+                is_closing      INTEGER NOT NULL DEFAULT 0,
+                closing_fy_id   INTEGER
             )
             """
         )
@@ -975,6 +977,18 @@ def init_database():
             "CREATE INDEX IF NOT EXISTS idx_dn_settlements_pi "
             "ON debit_note_settlements(purchase_invoice_id)"
         )
+
+        # ── Closing-journal metadata columns (idempotent) ──
+        cur.execute("PRAGMA table_info(journal_entries)")
+        je_cols = {row[1] for row in cur.fetchall()}
+        if "is_closing" not in je_cols:
+            cur.execute(
+                "ALTER TABLE journal_entries ADD COLUMN is_closing INTEGER NOT NULL DEFAULT 0"
+            )
+        if "closing_fy_id" not in je_cols:
+            cur.execute(
+                "ALTER TABLE journal_entries ADD COLUMN closing_fy_id INTEGER"
+            )
 
         # ── Performance Optimization Indexes (Debit/Credit Notes, Invoices, Ledgers) ──
         conn.execute(

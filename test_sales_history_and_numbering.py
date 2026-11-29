@@ -153,9 +153,9 @@ class SalesHistoryAndNumberingTests(unittest.TestCase):
         self._pump()
         self.addCleanup(lambda: (page.hide(), page.deleteLater()))
 
-        # Initially next sequential bill is CS-0001
+        # Initially next sequential bill is 2026-2027-001
         initial_next = SalesDAO.generate_next_bill_no()
-        self.assertEqual(initial_next, "CS-0001")
+        self.assertEqual(initial_next, "2026-2027-001")
 
         # Open a new draft (+ Add Bill)
         page._on_add_bill()
@@ -189,10 +189,10 @@ class SalesHistoryAndNumberingTests(unittest.TestCase):
         panel._commit_sale()
         self._pump()
 
-        # The saved bill took CS-0001 without any gap!
+        # The saved bill took 2026-2027-001 without any gap!
         saved_bills = SalesDAO.get_all()
         self.assertEqual(len(saved_bills), 1)
-        self.assertEqual(saved_bills[0]["bill_no"], "CS-0001")
+        self.assertEqual(saved_bills[0]["bill_no"], "2026-2027-001")
 
     # ------------------------------------------------------------------
     # Criterion 2: Creating multiple drafts does not reserve permanent
@@ -219,8 +219,8 @@ class SalesHistoryAndNumberingTests(unittest.TestCase):
             conn.close()
         self.assertEqual(cnt, 0)
 
-        # Next permanent number in DB is still CS-0001
-        self.assertEqual(SalesDAO.generate_next_bill_no(), "CS-0001")
+        # Next permanent number in DB is still 2026-2027-001
+        self.assertEqual(SalesDAO.generate_next_bill_no(), "2026-2027-001")
 
     # ------------------------------------------------------------------
     # Criterion 3: Saving multiple bills produces unique, sequential
@@ -254,7 +254,7 @@ class SalesHistoryAndNumberingTests(unittest.TestCase):
 
         saved = sorted([r["bill_no"] for r in SalesDAO.get_all()])
         self.assertEqual(len(saved), 3)
-        self.assertEqual(saved, ["CS-0001", "CS-0002", "CS-0003"])
+        self.assertEqual(saved, ["2026-2027-001", "2026-2027-002", "2026-2027-003"])
 
     # ------------------------------------------------------------------
     # Criterion 4: Sales → Sales History navigates to the dedicated

@@ -91,6 +91,14 @@ class ProfitLossDAO:
                     ON t.ledger_id = l.id
                    AND (:from_date IS NULL OR t.transaction_date >= :from_date)
                    AND (:to_date   IS NULL OR t.transaction_date <= :to_date)
+                   AND NOT (
+                       COALESCE(t.reference_type, '') = 'JOURNAL_ENTRY'
+                       AND EXISTS (
+                           SELECT 1 FROM journal_entries je
+                           WHERE je.id = t.reference_id
+                             AND COALESCE(je.is_closing, 0) = 1
+                       )
+                   )
                 GROUP BY
                     l.id, l.ledger_name, l.account_group,
                     g.statement_type

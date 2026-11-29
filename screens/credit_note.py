@@ -35,6 +35,7 @@ from database.customer_dao import CustomerDAO
 from core.doc_formatter import format_document_number
 
 from ui.components import ConstrainedComboBox, SearchableComboBox, TableComboBox
+from ui.fy_view import confirm_transaction_date, resolve_voucher_no_for_new_date, subscribe_active_fy
 from ui.input_rules import attach_uppercase
 from ui.theme import combo_subcontrols, date_subcontrols, palette
 
@@ -605,6 +606,19 @@ class _CreditNoteEntryDialog(QDialog):
         finally:
             self._populating = False
         self._recalc_totals()
+        subscribe_active_fy(self, self.refresh_active_financial_year)
+
+    def refresh_active_financial_year(self, fy: dict | None = None):
+        if not getattr(self, "_cn", None):
+            self._refresh_voucher_no()
+
+    def _refresh_voucher_no(self):
+        from core.doc_formatter import format_document_number
+
+        full_vno = CreditNoteDAO.generate_next_voucher_no()
+        self._full_voucher_no = full_vno
+        self.voucher_no_lbl.setText(format_document_number(full_vno))
+        self.voucher_no_lbl.setToolTip(f"Full Voucher: {full_vno}")
 
     def _build_top_banner(self, parent_layout: QVBoxLayout, title_text: str):
         p = _get_palette()
@@ -833,10 +847,7 @@ class _CreditNoteEntryDialog(QDialog):
         self.banner_date_lbl.setText(now.strftime("%d-%m-%Y"))
         self.banner_time_lbl.setText(now.strftime("%I:%M %p"))
 
-        full_vno = CreditNoteDAO.generate_next_voucher_no()
-        self._full_voucher_no = full_vno
-        self.voucher_no_lbl.setText(format_document_number(full_vno))
-        self.voucher_no_lbl.setToolTip(f"Full Voucher: {full_vno}")
+        self._refresh_voucher_no()
 
         # Ledger posting is checked by default for active accounting flow
         self.add_to_ledger_cb.setChecked(True)
@@ -1057,10 +1068,8 @@ class _CreditNoteEntryDialog(QDialog):
         self.total_amount_val.setText(f"{total_amount:.2f}")
 
     def _on_save(self):
-        try:
-            financial_year.validate_transaction_date(self.date_edit.date().toString("yyyy-MM-dd"))
-        except financial_year.FinancialYearError as exc:
-            QMessageBox.warning(self, "Financial Year", str(exc))
+        v_date_str = self.date_edit.date().toString("yyyy-MM-dd")
+        if not confirm_transaction_date(self, v_date_str, action="credit note"):
             return
 
         cid = self.customer_combo.currentData()
@@ -1083,7 +1092,11 @@ class _CreditNoteEntryDialog(QDialog):
         cn_date = voucher_date
 
         header = {
-            "voucher_no": getattr(self, "_full_voucher_no", ""),
+            "voucher_no": (
+                getattr(self, "_full_voucher_no", "")
+                if self._cn
+                else resolve_voucher_no_for_new_date(getattr(self, "_full_voucher_no", ""), voucher_date)
+            ),
             "voucher_date": voucher_date,
             "voucher_time": voucher_time,
             "cn_date": cn_date,

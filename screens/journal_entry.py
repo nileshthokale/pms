@@ -28,6 +28,7 @@ from database.journal_dao import JournalDAO
 from database import financial_year
 
 from ui.components import _ButtonEnterFilter, _EnterNavigationFilter
+from ui.fy_view import confirm_transaction_date, subscribe_active_fy
 from ui.theme import combo_subcontrols, date_subcontrols, palette
 _p = palette()
 _DARK_BG = _p["bg"]
@@ -212,6 +213,11 @@ class _JournalEntryDialog(QDialog):
 
         if entry and items:
             self._populate(entry, items)
+        subscribe_active_fy(self, self.refresh_active_financial_year)
+
+    def refresh_active_financial_year(self, fy: dict | None = None):
+        if not getattr(self, "_entry", None):
+            self._set_voucher_no()
 
     # ------------------------------------------------------------------
     # Header
@@ -562,10 +568,9 @@ class _JournalEntryDialog(QDialog):
         return items
 
     def _on_save(self):
-        try:
-            financial_year.validate_transaction_date(self.entry_date.date().toString("yyyy-MM-dd"))
-        except financial_year.FinancialYearError as exc:
-            QMessageBox.warning(self, "Financial Year", str(exc)); return
+        date_str = self.entry_date.date().toString("yyyy-MM-dd")
+        if not confirm_transaction_date(self, date_str, action="journal entry"):
+            return
         items = self._collect_items()
 
         entry = {

@@ -14,15 +14,31 @@ class JournalDAO:
 
     # ── helpers ────────────────────────────────────────────────────────
     @staticmethod
-    def generate_next_voucher_no(conn: sqlite3.Connection) -> str:
-        cur = conn.execute(
-            "SELECT voucher_no FROM journal_entries ORDER BY id DESC LIMIT 1"
-        )
-        row = cur.fetchone()
-        if row is None:
-            return "JV-0001"
-        last_num = int(row[0].split("-")[1])
-        return f"JV-{last_num + 1:04d}"
+    def generate_next_voucher_no(
+        conn: sqlite3.Connection | sqlite3.Cursor | None = None,
+        transaction_date: str | None = None,
+    ) -> str:
+        should_close = False
+        if conn is None:
+            conn = get_connection()
+            should_close = True
+        try:
+            from database import financial_year
+
+            fy_name = financial_year.resolve_fy_name(
+                conn, transaction_date=transaction_date
+            )
+            prefix = f"{fy_name}-JV-" if fy_name else "JV-"
+            return financial_year.next_fy_sequence_number(
+                conn,
+                "journal_entries",
+                "voucher_no",
+                prefix,
+                width=4,
+            )
+        finally:
+            if should_close:
+                conn.close()
 
     # ── read ───────────────────────────────────────────────────────────
     @staticmethod
@@ -153,26 +169,36 @@ class JournalDAO:
                 f"Difference: {abs(total_debit - total_credit):.2f}"
             )
 
+        from database import financial_year
+
         conn = get_connection()
         try:
             cur = conn.cursor()
-            cur.execute("BEGIN")
+            cur.execute("BEGIN IMMEDIATE")
 
-            voucher_no = JournalDAO.generate_next_voucher_no(conn)
+            def _do_insert(cand_vno: str) -> int:
+                cur.execute(
+                    """
+                    INSERT INTO journal_entries (voucher_no, entry_date, entry_time, narration)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        cand_vno,
+                        header["entry_date"],
+                        header.get("entry_time", ""),
+                        header.get("narration", ""),
+                    ),
+                )
+                return cur.lastrowid
 
-            cur.execute(
-                """
-                INSERT INTO journal_entries (voucher_no, entry_date, entry_time, narration)
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    voucher_no,
-                    header["entry_date"],
-                    header.get("entry_time", ""),
-                    header.get("narration", ""),
+            voucher_no, entry_id = financial_year.insert_with_number_retry(
+                initial_number=header.get("voucher_no"),
+                generate_fn=lambda: JournalDAO.generate_next_voucher_no(
+                    cur, transaction_date=header.get("entry_date")
                 ),
+                insert_fn=_do_insert,
+                column_name="voucher_no",
             )
-            entry_id = cur.lastrowid
 
             for it in items:
                 cur.execute(

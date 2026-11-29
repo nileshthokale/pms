@@ -253,7 +253,7 @@ class TestSalesDAO(_DBBase):
         self.assertFalse(SalesDAO.is_expired(""))
 
     def test_12_bill_no(self):
-        self.assertTrue(SalesDAO.generate_next_bill_no().startswith("CS-"))
+        self.assertRegex(SalesDAO.generate_next_bill_no(), r"^\d{4}-\d{4}-\d{3}$")
 
     def test_13_insert_get(self):
         inv_id = SalesDAO.insert_invoice(

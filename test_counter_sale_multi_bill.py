@@ -752,7 +752,7 @@ class TestThemeWithDrafts(MultiBillBase):
 
     def test_18_bill_number_convention_kept(self):
         from database.sales_dao import SalesDAO
-        self.assertRegex(SalesDAO.generate_next_bill_no(), r"^CS-\d{4}$")
+        self.assertRegex(SalesDAO.generate_next_bill_no(), r"^\d{4}-\d{4}-\d{3}$")
 
 
 @unittest.skipUnless(HAS_PYSIDE6, _PYSIDE_SKIP_REASON)
@@ -828,7 +828,7 @@ class TestCombinedSummary(MultiBillBase):
         # Saved bill took a permanent number; the rest kept their previews.
         saved = [r["bill_no"] for r in SalesDAO.get_all()]
         self.assertEqual(len(saved), 1)
-        self.assertRegex(saved[0], r"^CS-\d{4}$")
+        self.assertRegex(saved[0], r"^\d{4}-\d{4}-\d{3}$")
         for did, state in page._open_bills.items():
             self.assertEqual(state["bill_no"], kept[did])
         line1 = panel._combined_line1.text()

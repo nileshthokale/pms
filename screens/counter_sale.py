@@ -7543,6 +7543,15 @@ class CounterSalePage(QWidget):
         QShortcut(QKeySequence("Ctrl+I"), self).activated.connect(self._open_pur_invoice)
         QShortcut(QKeySequence("Ctrl+A"), self).activated.connect(self._on_ctrl_a_pressed)
         QShortcut(QKeySequence("Ctrl+O"), self).activated.connect(self._open_debit_note)
+        fy_view.subscribe_active_fy(self, self.refresh_active_financial_year)
+
+    def refresh_active_financial_year(self, fy: dict | None = None) -> None:
+        """Update provisional bill number and active-FY history when FY switches."""
+        if getattr(self, "_editing_invoice_id", None) is None:
+            self._sync_provisional_bill_numbers()
+        if getattr(self, "_history_financial_year", None) is None:
+            self._refresh_history()
+        self._refresh_status_bar()
 
     def _on_ctrl_a_pressed(self) -> None:
         if hasattr(self, "_sale_panel"):

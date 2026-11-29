@@ -1,8 +1,9 @@
-from PySide6.QtCore import Qt, QEvent, QObject
+from PySide6.QtCore import Qt, QEvent, QObject, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -15,6 +16,7 @@ from database import auth
 from database import financial_year
 import version
 from ui import theme
+from ui.fy_view import subscribe_active_fy
 from ui.input_rules import install_uppercase_input, ensure_caps_lock_on
 
 
@@ -137,6 +139,8 @@ class MainWindowShortcutFilter(QObject):
 
 
 class PharmacyMainWindow(QMainWindow):
+    active_financial_year_changed = Signal(dict)
+
     def __init__(self, initialize_database: bool = True):
         super().__init__()
         install_uppercase_input(QApplication.instance())
@@ -176,6 +180,14 @@ class PharmacyMainWindow(QMainWindow):
         QApplication.instance().installEventFilter(self._shortcut_filter)
         theme.theme_manager.on_changed(self._on_theme_changed)
         self._apply_theme()
+        subscribe_active_fy(self, self._on_active_financial_year_changed)
+        self._show_pending_fy_notifications()
+
+    def _show_pending_fy_notifications(self):
+        for err in financial_year.consume_rollover_errors():
+            QMessageBox.critical(self, "Financial Year Rollover Aborted", err)
+        for msg in financial_year.consume_rollover_notifications():
+            QMessageBox.information(self, "New Financial Year", msg)
 
     def _open_counter_sale(self):
         self._on_menu_action("Sales", "New Bill")
@@ -622,6 +634,21 @@ class PharmacyMainWindow(QMainWindow):
             if callable(apply_view):
                 apply_view(self._viewing_financial_year)
         self._nav.set_viewing_financial_year(year)
+
+    def _on_active_financial_year_changed(self, fy: dict):
+        """Propagate an active-FY change to the navbar, open pages, and listeners."""
+        self._viewing_financial_year = None
+        if hasattr(self, "_nav"):
+            self._nav.refresh_active_financial_year(fy)
+        for page in self._page_instances.values():
+            refresh_active = getattr(page, "refresh_active_financial_year", None)
+            if callable(refresh_active):
+                refresh_active(fy)
+                continue
+            apply_view = getattr(page, "set_history_financial_year", None)
+            if callable(apply_view):
+                apply_view(None)
+        self.active_financial_year_changed.emit(dict(fy) if fy else {})
 
     # ── logout ───────────────────────────────────────────────────────
     def _on_logout(self):
