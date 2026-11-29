@@ -1699,6 +1699,7 @@ class TableComboBox(SearchableComboBox):
         self.setCompleter(None)
 
         self._allow_free_text = allow_free_text
+        self._suppress_auto_popup = False
         self._min_popup_width = min_popup_width
         self._max_popup_height = max_popup_height
         self._min_popup_height = 90
@@ -1766,15 +1767,23 @@ class TableComboBox(SearchableComboBox):
         """Compatibility hook with CounterSale combo interface."""
         self.showPopup()
 
+    def _clear_suppress_auto_popup(self):
+        self._suppress_auto_popup = False
+
     def _show_popup_if_still_closed(self):
-        """Show popup only if it is not already visible.
+        """Show popup only if it is not already visible and combo still has focus.
 
         Called via QTimer.singleShot from the FocusIn handler to avoid
         resetting the highlighted row when showPopup() was already called
-        explicitly (e.g. from _focus_batch) before the timer fires.
+        explicitly (e.g. from _focus_batch) or reopening after a batch commit
+        already transferred focus to Qty.
         """
+        if getattr(self, "_suppress_auto_popup", False):
+            return
         popup = getattr(self, "_popup_frame", None)
-        if popup is not None and not popup.isVisible() and self.count() > 0:
+        line = self.lineEdit()
+        has_focus = self.hasFocus() or (line is not None and line.hasFocus())
+        if popup is not None and not popup.isVisible() and self.count() > 0 and has_focus:
             self.showPopup()
 
     def close_popup(self):
@@ -2246,8 +2255,10 @@ class TableComboBox(SearchableComboBox):
         if not index.isValid():
             return
         row = index.row()
-        self._commit_row(row, emit_completion=True)
+        self._suppress_auto_popup = True
         self.hidePopup()
+        self._commit_row(row, emit_completion=True)
+        QTimer.singleShot(50, self._clear_suppress_auto_popup)
 
     def _update_empty_state(self):
         total = self._table_model.rowCount()
@@ -2471,10 +2482,19 @@ class TableComboBox(SearchableComboBox):
             return False
 
         if obj == line or obj == self:
-            if event.type() in (QEvent.MouseButtonPress, QEvent.FocusIn):
+            if event.type() == QEvent.MouseButtonPress:
+                self._suppress_auto_popup = False
                 if popup is not None and not popup.isVisible() and self.count() > 0:
+                    QTimer.singleShot(0, self._show_popup_if_still_closed)
+            elif event.type() == QEvent.FocusIn:
+                if (
+                    not getattr(self, "_suppress_auto_popup", False)
+                    and popup is not None
+                    and not popup.isVisible()
+                    and self.count() > 0
+                ):
                     # Only queue showPopup via timer if the popup is not already open
-                    # and no explicit showPopup is in flight (avoid resetting row selection).
+                    # and no explicit showPopup or batch commit is in flight.
                     QTimer.singleShot(0, self._show_popup_if_still_closed)
 
         if event.type() == QEvent.KeyPress and obj in (self, line, popup, table):
@@ -2523,13 +2543,15 @@ class TableComboBox(SearchableComboBox):
                             if not self.table_view.isRowHidden(r):
                                 idx = self._table_model.index(r, 0)
                                 break
+                    self._suppress_auto_popup = True
+                    self.hidePopup()
                     if idx.isValid() and not self.table_view.isRowHidden(idx.row()):
                         self._commit_row(idx.row(), emit_completion=True)
                     else:
                         if getattr(self, "_allow_free_text", False):
                             self._resolve_current_text()
                             self.completionAccepted.emit()
-                    self.hidePopup()
+                    QTimer.singleShot(50, self._clear_suppress_auto_popup)
                     self.returnPressed.emit()
                     return True
                 else:
@@ -2540,7 +2562,9 @@ class TableComboBox(SearchableComboBox):
                     return True
             elif key == Qt.Key_Backtab:
                 if popup is not None and popup.isVisible():
+                    self._suppress_auto_popup = True
                     self.hidePopup()
+                    QTimer.singleShot(50, self._clear_suppress_auto_popup)
                     cur = self.currentIndex()
                     if cur >= 0 and self.itemData(cur) is not None:
                         raw = self.itemData(cur, Qt.UserRole + 1)
@@ -2553,6 +2577,7 @@ class TableComboBox(SearchableComboBox):
                     self._update_footer()
                 return False
             elif key == Qt.Key_Tab:
+                focus_before = QApplication.focusWidget()
                 if popup is not None and popup.isVisible():
                     idx = self.table_view.currentIndex()
                     if getattr(self, "_allow_free_text", False):
@@ -2570,24 +2595,29 @@ class TableComboBox(SearchableComboBox):
                             if not self.table_view.isRowHidden(r):
                                 idx = self._table_model.index(r, 0)
                                 break
+                    self._suppress_auto_popup = True
+                    self.hidePopup()
                     if idx.isValid() and not self.table_view.isRowHidden(idx.row()):
                         self._commit_row(idx.row(), emit_completion=True)
                     else:
                         if getattr(self, "_allow_free_text", False):
                             self._resolve_current_text()
                             self.completionAccepted.emit()
-                    self.hidePopup()
+                    QTimer.singleShot(50, self._clear_suppress_auto_popup)
                 else:
                     if getattr(self, "_allow_free_text", False):
                         self._resolve_current_text()
                     self.completionAccepted.emit()
 
-                if self.hasFocus() or (line is not None and line.hasFocus()) or (table is not None and table.hasFocus()):
-                    self.focusNextChild()
-                return True
+                focus_after = QApplication.focusWidget()
+                if focus_after is not None and focus_after is not focus_before and focus_after not in (self, line, popup, table):
+                    return True
+                return False
             elif key == Qt.Key_Escape:
                 if popup is not None and popup.isVisible():
+                    self._suppress_auto_popup = True
                     self.hidePopup()
+                    QTimer.singleShot(50, self._clear_suppress_auto_popup)
                     for r in range(self._table_model.rowCount()):
                         self.table_view.setRowHidden(r, False)
                     self._update_empty_state()

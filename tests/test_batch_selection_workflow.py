@@ -165,8 +165,8 @@ class TestBatchSelectionWorkflow(unittest.TestCase):
         self.assertEqual(bar.mrp_edit.text(), "341.34")
         self.assertEqual(bar.expiry_edit.text(), "2028-07-31")
 
-        # Focus should advance to pack_edit
-        self.assertEqual(app.focusWidget(), bar.pack_edit)
+        # Focus should advance directly to qty_edit
+        self.assertEqual(app.focusWidget(), bar.qty_edit)
         bar.close()
 
 

@@ -515,9 +515,9 @@ class TestSalesBillBatchDropdown(unittest.TestCase):
             self.assertTrue(len(self.bar.stock_edit.text()) > 0,
                             f"Medicine {step+1}: available stock should be populated")
 
-            # 5. Focus moved to pack_edit
-            self.assertTrue(self.bar.pack_edit.hasFocus(),
-                            f"Medicine {step+1}: pack_edit must receive focus after Tab")
+            # 5. Focus moved directly to qty_edit
+            self.assertTrue(self.bar.qty_edit.hasFocus(),
+                            f"Medicine {step+1}: qty_edit must receive focus after Tab batch confirm")
 
             # 6. Complete remaining fields and add
             self.bar.qty_edit.setText("1")

@@ -2163,6 +2163,7 @@ class _ItemEntryBar(QWidget):
 
         # Hist. button — opens purchase history dialog for selected item matching Pharma-WINNER
         self.hist_btn = QPushButton("Hist.")
+        self.hist_btn.setAutoDefault(False)
         self.hist_btn.setFixedSize(38, _ENTRY_BAR_HEIGHT - 8)
         self.hist_btn.setToolTip("View item purchase history")
         self.hist_btn.setFocusPolicy(Qt.NoFocus)
@@ -2251,7 +2252,7 @@ class _ItemEntryBar(QWidget):
         layout.addWidget(self._lbl("Qty"))
         self.qty_edit = _make_edit("1")
         self.qty_edit.setToolTip("Sale quantity")
-        self._focus_quantity_timer.timeout.connect(self.qty_edit.setFocus)
+        self._focus_quantity_timer.timeout.connect(self._ensure_quantity_focus)
         self._fit(self.qty_edit, _ENTRY_FLOOR_WIDTHS["qty_edit"],
                   _ENTRY_PREFERRED_WIDTHS["qty_edit"])
         self.qty_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -2284,6 +2285,7 @@ class _ItemEntryBar(QWidget):
 
         # Add button â€” compact, same box height as the entry controls.
         self.add_btn = QPushButton("+ Add")
+        self.add_btn.setAutoDefault(False)
         self.add_btn.setStyleSheet(_BTN_GREEN_SM)
         self.add_btn.setFixedWidth(_ENTRY_ADD_WIDTH)
         self.add_btn.setMinimumHeight(_ENTRY_BAR_HEIGHT - 8)
@@ -2303,9 +2305,10 @@ class _ItemEntryBar(QWidget):
                        self.mrp_edit, self.stock_edit, self.qty_edit,
                        self.discount_edit, self.amount_edit):
             widget.setFocusPolicy(Qt.StrongFocus)
+            widget.installEventFilter(self)
 
         self.item_combo.completionAccepted.connect(self._focus_batch)
-        self.batch_combo.completionAccepted.connect(self._focus_pack)
+        self.batch_combo.completionAccepted.connect(self._focus_quantity)
         for w in (self.pack_edit, self.location_edit, self.expiry_edit,
                   self.mrp_edit, self.stock_edit):
             w.returnPressed.connect(self.focusNextChild)
@@ -2713,6 +2716,20 @@ class _ItemEntryBar(QWidget):
                 elif event.type() == QEvent.KeyPress:
                     if event.key() == Qt.Key.Key_Tab and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                         return self._on_item_field_tab_pressed()
+        if watched in (
+            getattr(self, "pack_edit", None),
+            getattr(self, "location_edit", None),
+            getattr(self, "expiry_edit", None),
+            getattr(self, "mrp_edit", None),
+            getattr(self, "stock_edit", None),
+            getattr(self, "qty_edit", None),
+            getattr(self, "discount_edit", None),
+            getattr(self, "amount_edit", None),
+        ):
+            if event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                if not event.isAutoRepeat():
+                    watched.returnPressed.emit()
+                return True
         return super().eventFilter(watched, event)
 
     def _on_item_field_tab_pressed(self) -> bool:
@@ -2973,6 +2990,8 @@ class _ItemEntryBar(QWidget):
             self._focus_batch_timer.start(0)
 
     def _focus_batch(self):
+        if hasattr(self, "_focus_batch_timer"):
+            self._focus_batch_timer.stop()
         self.batch_combo.lineEdit().setFocus()
         if self.batch_combo.count() >= 1:
             self.batch_combo._show_completion_popup()
@@ -2982,8 +3001,16 @@ class _ItemEntryBar(QWidget):
         self.pack_edit.selectAll()
 
     def _focus_quantity(self):
+        if hasattr(self, "_focus_batch_timer"):
+            self._focus_batch_timer.stop()
+        self.qty_edit.setFocus()
         self.qty_edit.selectAll()
         self._focus_quantity_timer.start(0)
+
+    def _ensure_quantity_focus(self):
+        if not self.qty_edit.hasFocus():
+            self.qty_edit.setFocus()
+            self.qty_edit.selectAll()
 
     def _activate_add(self):
         self.add_btn.click()
@@ -6891,6 +6918,7 @@ class SalesBillReviewDialog(QDialog):
         cn_box_layout.addWidget(self._cn_amt_edit)
 
         self._credit_note_btn = QPushButton("Credit Note")
+        self._credit_note_btn.setAutoDefault(False)
         self._credit_note_btn.setToolTip("Select or issue customer credit notes (Ctrl+C)")
         self._credit_note_btn.setFixedHeight(24)
         self._credit_note_btn.setStyleSheet(
