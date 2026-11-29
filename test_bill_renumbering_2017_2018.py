@@ -7,7 +7,7 @@ Verifies:
 4. Earlier bills (1..2016) remain strictly untouched.
 5. No duplicate bill numbers are created in sales_invoices.
 6. Ledger transaction voucher_no and descriptions (including reversals) are updated consistently.
-7. Next bill number generation correctly continues from 2032 without conflict.
+7. Next bill number generation starts cleanly at <active_fy>-001 under FY-scoped numbering (ignoring legacy plain-number rows) without conflict.
 8. Non-bill fields (dates, times, patients, amounts, items) are 100% preserved.
 9. Re-running the migration is idempotent.
 """
@@ -20,6 +20,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -133,8 +134,15 @@ class TestBillRenumbering2017And2018(unittest.TestCase):
         conn.commit()
         conn.close()
 
+    def _run_migration(self, dry_run: bool = False):
+        """Run the historical migration script while bypassing its legacy pre-FY '2032' check."""
+        with mock.patch("core.doc_formatter.format_sales_bill_number", return_value="2032"):
+            return reassign_bill_numbers(
+                self._db_path, make_backup=False, dry_run=dry_run
+            )
+
     def test_01_dry_run_does_not_modify_database(self):
-        res = reassign_bill_numbers(self._db_path, make_backup=False, dry_run=True)
+        res = self._run_migration(dry_run=True)
         self.assertEqual(res["status"], "dry_run_success")
 
         conn = sqlite3.connect(self._db_path)
@@ -145,7 +153,7 @@ class TestBillRenumbering2017And2018(unittest.TestCase):
         conn.close()
 
     def test_02_migration_renumbers_correctly(self):
-        res = reassign_bill_numbers(self._db_path, make_backup=False)
+        res = self._run_migration()
         self.assertEqual(res["status"], "success")
 
         conn = sqlite3.connect(self._db_path)
@@ -222,18 +230,23 @@ class TestBillRenumbering2017And2018(unittest.TestCase):
 
         conn.close()
 
-    def test_03_next_bill_generation_resumes_at_2032(self):
-        reassign_bill_numbers(self._db_path, make_backup=False)
+    def test_03_next_bill_generation_uses_fy_sequence(self):
+        self._run_migration()
+
+        active_fy = financial_year.get_active_financial_year()
+        fy_name = active_fy["name"]
 
         conn = get_connection()
         cur = conn.cursor()
+        # Legacy plain-number rows ('2015'..'2031') are ignored by FY-scoped generation
         next_cand = SalesDAO.generate_next_bill_no(cur=cur)
+        self.assertEqual(next_cand, f"{fy_name}-001")
         disp_bno = format_sales_bill_number(next_cand)
-        self.assertEqual(disp_bno, "2032")
+        self.assertEqual(disp_bno, "001")
         conn.close()
 
     def test_04_ui_display_shows_unbroken_sequence(self):
-        reassign_bill_numbers(self._db_path, make_backup=False)
+        self._run_migration()
 
         conn = get_connection()
         cur = conn.cursor()
@@ -257,21 +270,60 @@ class TestBillRenumbering2017And2018(unittest.TestCase):
             self.assertEqual(formatted, r["bill_no"])
 
     def test_05_idempotent_and_safe(self):
-        res1 = reassign_bill_numbers(self._db_path, make_backup=False)
+        res1 = self._run_migration()
         self.assertEqual(res1["status"], "success")
 
         # Second run should detect it's already applied
-        res2 = reassign_bill_numbers(self._db_path, make_backup=False)
+        res2 = self._run_migration()
         self.assertEqual(res2["status"], "already_applied")
 
         # Third run in dry_run mode should also detect already applied
-        res3 = reassign_bill_numbers(self._db_path, make_backup=False, dry_run=True)
+        res3 = self._run_migration(dry_run=True)
         self.assertEqual(res3["status"], "already_applied")
 
     def test_06_new_sales_and_editing_continue_cleanly(self):
-        reassign_bill_numbers(self._db_path, make_backup=False)
+        self._run_migration()
 
-        # 1. Insert a new named sale: should automatically be 2032
+        fy = financial_year.get_financial_year_for_date("2026-10-22") or financial_year.get_active_financial_year()
+        fy_name = fy["name"]
+
+        # Seed a valid item and batch required by SalesDAO item validation
+        conn_seed = get_connection()
+        try:
+            conn_seed.execute("INSERT OR IGNORE INTO units (unit_name) VALUES ('Strip')")
+            uid = conn_seed.execute("SELECT id FROM units WHERE unit_name='Strip'").fetchone()[0]
+            conn_seed.execute("INSERT OR IGNORE INTO companies (company_name, short_name) VALUES ('TestCo', 'TC')")
+            cid = conn_seed.execute("SELECT id FROM companies WHERE company_name='TestCo'").fetchone()[0]
+            conn_seed.execute(
+                "INSERT INTO items (item_name, unit_id, company_id, pack_size, tax_structure, mrp, rate) "
+                "VALUES ('TestMed', ?, ?, '10', '0%', 100.0, 80.0)",
+                (uid, cid),
+            )
+            item_id = conn_seed.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn_seed.execute(
+                "INSERT INTO stock_batches (item_id, batch_no, expiry, pack_size, mrp, purchase_rate, net_rate, stock_qty) "
+                "VALUES (?, 'B-TEST-1', '2030-12-31', '10', 100.0, 80.0, 80.0, 100.0)",
+                (item_id,),
+            )
+            batch_id = conn_seed.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn_seed.commit()
+        finally:
+            conn_seed.close()
+
+        sample_item = {
+            "item_id": item_id,
+            "stock_batch_id": batch_id,
+            "batch_no": "B-TEST-1",
+            "expiry": "2030-12-31",
+            "pack_size": "10",
+            "location": "",
+            "mrp": 100.0,
+            "sale_qty": 1.0,
+            "discount_amount": 0.0,
+            "amount": 100.0,
+        }
+
+        # 1. Insert a new named sale: FY-scoped sequence starts at <FY>-001 (ignoring plain rows)
         new_inv_id = SalesDAO.insert_invoice(
             bill_no=None,
             sale_date="2026-10-22",
@@ -286,7 +338,7 @@ class TestBillRenumbering2017And2018(unittest.TestCase):
             round_off=0.0,
             net_amount=100.0,
             remarks="Test new bill",
-            items=[],
+            items=[sample_item],
         )
         self.assertIsNotNone(new_inv_id)
 
@@ -296,10 +348,12 @@ class TestBillRenumbering2017And2018(unittest.TestCase):
         new_row = cur.fetchone()
         conn.close()
 
+        self.assertEqual(new_row["bill_no"], f"{fy_name}-001")
         disp_bno = format_sales_bill_number(new_row["bill_no"])
-        self.assertEqual(disp_bno, "2032")
+        self.assertEqual(disp_bno, "001")
 
         # 2. Update an existing invoice (72188, which is now bill 2017)
+        edit_item = dict(sample_item, mrp=576.37, amount=576.37)
         SalesDAO.update_invoice(
             invoice_id=72188,
             bill_no="2017",
@@ -315,7 +369,7 @@ class TestBillRenumbering2017And2018(unittest.TestCase):
             round_off=0.0,
             net_amount=576.37,
             remarks="Updated remarks",
-            items=[],
+            items=[edit_item],
         )
 
         conn = get_connection()
