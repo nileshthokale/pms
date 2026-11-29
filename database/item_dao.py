@@ -152,20 +152,31 @@ class ItemDAO:
             conn.close()
 
     @staticmethod
-    def find_by_name(name: str) -> dict | None:
-        """Find an existing item by name (case-insensitive, trimmed).
+    def parse_name_and_unit(name: str) -> tuple[str, str]:
+        """Split 'ITEM NAME (UNIT)' into ('ITEM NAME', 'UNIT'), or (name, '')."""
+        clean = (name or "").strip()
+        if clean.endswith(")") and "(" in clean:
+            lp = clean.rfind("(")
+            base = clean[:lp].strip()
+            unit_part = clean[lp + 1 : -1].strip()
+            if base and unit_part:
+                return base, unit_part
+        return clean, ""
 
-        Returns the item dictionary if found, or None.
-        If multiple items share the same name under different units,
-        returns the first matching item.
+    @staticmethod
+    def find_all_by_name(name: str) -> list[dict]:
+        """Find all existing items matching a display 'NAME (UNIT)' or base 'NAME'.
+
+        If 'name' matches exact 'ITEM_NAME (UNIT_NAME)', returns only exact display
+        match(es). Otherwise returns all items sharing that base item_name
+        (across units/formulations), ordered by i.id ASC.
         """
         clean_name = (name or "").strip()
         if not clean_name:
-            return None
+            return []
         conn = get_connection()
         try:
-            row = conn.execute(
-                """SELECT
+            select_sql = """SELECT
                     i.id,
                     i.item_name,
                     i.unit_id,
@@ -188,15 +199,44 @@ class ItemDAO:
                 FROM items i
                 LEFT JOIN units u ON i.unit_id = u.id
                 LEFT JOIN companies c ON i.company_id = c.id
-                LEFT JOIN categories cat ON i.category_id = cat.id
+                LEFT JOIN categories cat ON i.category_id = cat.id"""
+
+            exact_rows = conn.execute(
+                select_sql
+                + """
+                WHERE TRIM(COALESCE(u.unit_name, '')) <> ''
+                  AND (TRIM(i.item_name) || ' (' || TRIM(u.unit_name) || ')') = ? COLLATE NOCASE
+                ORDER BY i.id ASC""",
+                (clean_name,),
+            ).fetchall()
+            if exact_rows:
+                return [dict(r) for r in exact_rows]
+
+            base_rows = conn.execute(
+                select_sql
+                + """
                 WHERE TRIM(i.item_name) = ? COLLATE NOCASE
-                   OR (TRIM(i.item_name) || ' (' || TRIM(COALESCE(u.unit_name, '')) || ')') = ? COLLATE NOCASE
-                ORDER BY ((TRIM(i.item_name) || ' (' || TRIM(COALESCE(u.unit_name, '')) || ')') = ? COLLATE NOCASE) DESC, i.id ASC LIMIT 1""",
-                (clean_name, clean_name, clean_name),
-            ).fetchone()
-            return dict(row) if row else None
+                ORDER BY i.id ASC""",
+                (clean_name,),
+            ).fetchall()
+            return [dict(r) for r in base_rows]
         finally:
             conn.close()
+
+    @staticmethod
+    def find_by_name(name: str, *, allow_ambiguous: bool = False) -> dict | None:
+        """Find a single unambiguous existing item by name or 'NAME (UNIT)'.
+
+        Returns the matching item dict if uniquely identified, or None when no
+        match exists or when multiple formulations share the same bare name and
+        allow_ambiguous is False.
+        """
+        matches = ItemDAO.find_all_by_name(name)
+        if not matches:
+            return None
+        if len(matches) == 1 or allow_ambiguous:
+            return matches[0]
+        return None
 
     @staticmethod
     def get_version_key() -> tuple:

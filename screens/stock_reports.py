@@ -847,9 +847,12 @@ class ItemListPage(_BaseStockReportPage):
         for idx, r in enumerate(rows, start=1):
             bal = float(r.get("bal_qty", 0.0))
             total_bal += bal
+            base_nm = r.get("item_name", "")
+            unit_nm = (r.get("unit_name") or "").strip()
+            disp_nm = f"{base_nm} ({unit_nm})" if unit_nm else base_nm
             cells = [
                 str(idx),
-                r.get("item_name", ""),
+                disp_nm,
                 f"{r.get('rate', 0.0):.2f}",
                 f"{r.get('mrp', 0.0):.2f}",
                 fmt_qty(bal),

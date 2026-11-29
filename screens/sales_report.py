@@ -440,10 +440,17 @@ class SalesReportPage(QWidget):
 
     def _load_filter_options(self):
         options = SalesReportDAO.get_filter_options()
+        items_display = [
+            {
+                **r,
+                "display_name": f"{r['item_name']} ({r['unit_name']})" if r.get("unit_name") else r["item_name"],
+            }
+            for r in options.get("items", [])
+        ]
         for edit, rows, id_key, name_key in (
             (self.customer_edit, options.get("customers", []), "id", "customer_name"),
             (self.company_edit, options.get("companies", []), "id", "company_name"),
-            (self.item_edit, options.get("items", []), "id", "item_name"),
+            (self.item_edit, items_display, "id", "display_name"),
         ):
             edit.set_options(rows, id_key, name_key)
 

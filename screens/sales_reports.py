@@ -522,7 +522,9 @@ class DailyItemwiseSalesPage(_BaseSalesReportPage):
                 raw_bill = str(r.get("bill_no") or "")
                 bill_no = format_sales_bill_number(raw_bill, patient_name=r.get("patient_name"))
                 v_type = str(r.get("voucher_type") or "Cash")
-                item = str(r.get("item_name") or "")
+                base_item = str(r.get("item_name") or "")
+                unit_name = str(r.get("unit_name") or "").strip()
+                item = f"{base_item} ({unit_name})" if unit_name else base_item
                 mrp_val = f"{float(r.get('mrp') or 0.0):,.2f}"
                 qty_val = fmt_qty(r.get("quantity") or 0.0)
                 amt_val = f"{float(r.get('amount') or 0.0):,.2f}"

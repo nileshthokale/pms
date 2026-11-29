@@ -1138,9 +1138,13 @@ class DuplicateSalesBillDialog(QDialog):
         line_amt = round((qty * mrp) - disc_amt, 2)
 
         sale_date = self._date_edit.date().toString("dd-MM-yyyy")
+        unit_text = self._entry_unit.text().strip()
+        stored_item_name = item_name
+        if unit_text and item_name.casefold().endswith(f" ({unit_text})".casefold()):
+            stored_item_name = item_name[: -(len(unit_text) + 3)].strip() or item_name
 
         row_dict = {
-            "item_name": item_name,
+            "item_name": stored_item_name,
             "pack_size": self._entry_pack.text().strip(),
             "location": "",
             "batch_no": self._entry_batch.text().strip(),

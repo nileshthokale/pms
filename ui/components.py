@@ -945,6 +945,7 @@ class SearchableComboBox(ConstrainedComboBox):
         self._min_popup_width: int = min_width if min_width is not None else 320
         self._items_data: list[tuple[str, Any, str, int]] = []
         self._item_map: dict[str, int] = {}
+        self._ambiguous_keys: set[str] = set()
         self._id_to_index: dict[Any, int] = {}
         self._block_filter: bool = False
 
@@ -1039,6 +1040,8 @@ class SearchableComboBox(ConstrainedComboBox):
             super().clear()
             self._items_data.clear()
             self._item_map.clear()
+            if hasattr(self, "_ambiguous_keys"):
+                self._ambiguous_keys.clear()
             self._id_to_index.clear()
             self._completer_model.clear()
             line = self.lineEdit()
@@ -1058,12 +1061,25 @@ class SearchableComboBox(ConstrainedComboBox):
         super().addItem(text_str, data)
         self.setItemData(idx, raw_str, Qt.UserRole + 1)
 
+        ambiguous = getattr(self, "_ambiguous_keys", None)
+        if ambiguous is None:
+            ambiguous = set()
+            self._ambiguous_keys = ambiguous
+
         t_key = text_str.strip().casefold()
         if t_key:
-            self._item_map[t_key] = idx
+            if t_key in self._item_map and self._item_map[t_key] != idx:
+                ambiguous.add(t_key)
+                self._item_map.pop(t_key, None)
+            elif t_key not in ambiguous:
+                self._item_map[t_key] = idx
         r_key = raw_str.strip().casefold()
         if r_key:
-            self._item_map[r_key] = idx
+            if r_key in self._item_map and self._item_map[r_key] != idx:
+                ambiguous.add(r_key)
+                self._item_map.pop(r_key, None)
+            elif r_key not in ambiguous:
+                self._item_map[r_key] = idx
         if data is not None:
             try:
                 self._id_to_index[data] = idx
@@ -1341,18 +1357,46 @@ class SearchableComboBox(ConstrainedComboBox):
         folded = text.strip().casefold()
         if not folded:
             return -1
+        if folded in getattr(self, "_ambiguous_keys", ()):
+            return -1
         if hasattr(self, "_item_map") and folded in self._item_map:
             return self._item_map[folded]
-        idx = self.findText(text.strip(), Qt.MatchFixedString)
-        if idx >= 0:
-            return idx
+        exact_matches: list[int] = []
+        raw_matches: list[int] = []
         for i in range(self.count()):
             if self.itemText(i).strip().casefold() == folded:
-                return i
+                exact_matches.append(i)
             raw = self.itemData(i, Qt.UserRole + 1)
             if raw and str(raw).strip().casefold() == folded:
-                return i
+                raw_matches.append(i)
+        if len(exact_matches) == 1:
+            return exact_matches[0]
+        if not exact_matches and len(raw_matches) == 1:
+            return raw_matches[0]
         return -1
+
+    def _is_ambiguous_text(self, text: str) -> bool:
+        folded = (text or "").strip().casefold()
+        if not folded:
+            return False
+        if folded in getattr(self, "_ambiguous_keys", ()):
+            return True
+        raw_hits = 0
+        base_hits = 0
+        for it in getattr(self, "_items_data", ()):
+            if it[1] is None and str(it[0]).startswith("--"):
+                continue
+            t_fold = str(it[0]).strip().casefold()
+            r_fold = str(it[2]).strip().casefold()
+            if r_fold == folded or t_fold == folded:
+                raw_hits += 1
+            if "(" in t_fold:
+                base = t_fold.split("(", 1)[0].strip()
+                if base == folded:
+                    base_hits += 1
+            if raw_hits > 1 or base_hits > 1:
+                return True
+        return False
 
     def _on_completer_index_activated(self, index: QModelIndex):
         """Handle selection of an item from the completer popup."""
@@ -1452,15 +1496,17 @@ class SearchableComboBox(ConstrainedComboBox):
         typed = line.text().strip() if line is not None else ""
         if not typed or typed == getattr(self, "_placeholder", ""):
             return None
+        typed_fold = typed.casefold()
+        is_ambig = self._is_ambiguous_text(typed)
         idx = self.currentIndex()
         if idx >= 0:
             item_txt = self.itemText(idx).strip()
-            if typed.casefold() == item_txt.casefold():
+            if typed_fold == item_txt.casefold() and not is_ambig:
                 return super().currentData(role)
             raw_name = self.itemData(idx, Qt.UserRole + 1)
-            if raw_name and typed.casefold() == str(raw_name).strip().casefold():
+            if raw_name and typed_fold == str(raw_name).strip().casefold() and not is_ambig:
                 return super().currentData(role)
-        # Attempt exact match with master record names or display names
+        # Attempt exact unambiguous match with master record names or display names
         match_idx = self._find_matching_index(typed)
         if match_idx >= 0 and super().itemData(match_idx, role) is not None:
             return super().itemData(match_idx, role)
@@ -1503,6 +1549,8 @@ class SearchableComboBox(ConstrainedComboBox):
                     if popup and popup.isVisible():
                         idx = popup.currentIndex()
                         if not idx.isValid():
+                            if self._is_ambiguous_text(line.text()):
+                                return True
                             for r in range(self._completer_model.rowCount()):
                                 cand = self._completer_model.index(r, 0)
                                 cand_item = self._completer_model.item(r)
@@ -1519,6 +1567,9 @@ class SearchableComboBox(ConstrainedComboBox):
                             self._resolve_current_text()
                         popup.hide()
                     else:
+                        if self._is_ambiguous_text(line.text()):
+                            self._on_text_edited(line.text())
+                            return True
                         self._resolve_current_text()
                     self.completionAccepted.emit()
                     self.returnPressed.emit()
@@ -1537,6 +1588,8 @@ class SearchableComboBox(ConstrainedComboBox):
                     if popup and popup.isVisible():
                         idx = popup.currentIndex()
                         if not idx.isValid():
+                            if self._is_ambiguous_text(line.text()):
+                                return True
                             for r in range(self._completer_model.rowCount()):
                                 cand = self._completer_model.index(r, 0)
                                 cand_item = self._completer_model.item(r)
@@ -1553,6 +1606,9 @@ class SearchableComboBox(ConstrainedComboBox):
                             self._resolve_current_text()
                         popup.hide()
                     else:
+                        if self._is_ambiguous_text(line.text()):
+                            self._on_text_edited(line.text())
+                            return True
                         self._resolve_current_text()
                     self.completionAccepted.emit()
                     return False

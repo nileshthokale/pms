@@ -303,10 +303,12 @@ class StockReportsDAO:
                 SELECT
                     i.id,
                     i.item_name,
+                    COALESCE(u.unit_name, '') as unit_name,
                     COALESCE(NULLIF(i.rate, 0), sb_rate.purchase_rate, 0.0) as rate,
                     COALESCE(NULLIF(i.mrp, 0), sb_rate.mrp, 0.0) as mrp,
                     COALESCE(sb_totals.total_stock, 0.0) as bal_qty
                 FROM items i
+                LEFT JOIN units u ON u.id = i.unit_id
                 LEFT JOIN (
                     SELECT item_id, SUM(stock_qty) as total_stock
                     FROM stock_batches

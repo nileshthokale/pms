@@ -354,29 +354,76 @@ class DuplicateSalesDAO:
             conn.close()
 
     @staticmethod
+    def _resolve_item_id_for_display(conn, item_text: str) -> tuple[int | None, bool]:
+        """Resolve 'ITEM_NAME (UNIT)' or unambiguous 'ITEM_NAME' to (item_id, is_ambiguous).
+
+        Never collapses distinct formulations sharing the same base name when
+        bare text matches multiple rows in items.
+        """
+        clean = (item_text or "").strip()
+        if not clean:
+            return (None, False)
+        exact = conn.execute(
+            """
+            SELECT i.id
+            FROM items i
+            LEFT JOIN units u ON u.id = i.unit_id
+            WHERE TRIM(COALESCE(u.unit_name, '')) <> ''
+              AND (TRIM(i.item_name) || ' (' || TRIM(u.unit_name) || ')') = ? COLLATE NOCASE
+            ORDER BY i.id ASC
+            """,
+            (clean,),
+        ).fetchall()
+        if len(exact) == 1:
+            return (exact[0][0], False)
+        if len(exact) > 1:
+            return (None, True)
+
+        base = conn.execute(
+            """
+            SELECT i.id
+            FROM items i
+            WHERE UPPER(TRIM(i.item_name)) = UPPER(TRIM(?))
+            ORDER BY i.id ASC
+            """,
+            (clean,),
+        ).fetchall()
+        if len(base) == 1:
+            return (base[0][0], False)
+        if len(base) > 1:
+            return (None, True)
+        return (None, False)
+
+    @staticmethod
     def get_item_name_suggestions(query: str = "", limit: int = 5000) -> list[str]:
-        """Read-only autocomplete suggestions from items table for convenient typing."""
+        """Read-only unit-disambiguated autocomplete suggestions from items table."""
         conn = get_connection()
         try:
+            sql = """
+                SELECT i.item_name, COALESCE(u.unit_name, '') AS unit_name
+                FROM items i
+                LEFT JOIN units u ON u.id = i.unit_id
+                WHERE i.item_name IS NOT NULL AND TRIM(i.item_name) != ''
+            """
+            params: list[Any] = []
             if query and query.strip():
-                cur = conn.execute(
-                    """
-                    SELECT DISTINCT item_name FROM items
-                    WHERE item_name LIKE ? AND item_name IS NOT NULL AND item_name != ''
-                    ORDER BY item_name ASC LIMIT ?
-                    """,
-                    (f"{query.strip()}%", limit),
-                )
-            else:
-                cur = conn.execute(
-                    """
-                    SELECT DISTINCT item_name FROM items
-                    WHERE item_name IS NOT NULL AND item_name != ''
-                    ORDER BY item_name ASC LIMIT ?
-                    """,
-                    (limit,),
-                )
-            return [r[0] for r in cur.fetchall() if r[0]]
+                sql += " AND (i.item_name LIKE ? OR (TRIM(i.item_name) || ' (' || TRIM(COALESCE(u.unit_name, '')) || ')') LIKE ?)"
+                q_pat = f"{query.strip()}%"
+                params.extend([q_pat, q_pat])
+            sql += " ORDER BY i.item_name ASC, unit_name ASC LIMIT ?"
+            params.append(limit)
+            cur = conn.execute(sql, params)
+            seen: set[str] = set()
+            out: list[str] = []
+            for r in cur.fetchall():
+                name = str(r[0] or "").strip()
+                unit = str(r[1] or "").strip()
+                disp = f"{name} ({unit})" if unit else name
+                key = disp.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    out.append(disp)
+            return out
         except Exception:
             return []
         finally:
@@ -384,10 +431,11 @@ class DuplicateSalesDAO:
 
     @staticmethod
     def get_item_batch_suggestions(item_name: str) -> list[dict[str, Any]]:
-        """Return available batch info (batch_no, expiry, mrp, pack_size) for an item name.
+        """Return available batch info (batch_no, expiry, mrp, pack_size) for an item.
 
         Strictly read-only query: purely for autocomplete/autofill in duplicate sales bill.
-        Does NOT alter stock, batches, or any transaction tables.
+        Resolves unit-disambiguated names ('NAME (UNIT)') strictly by item_id so
+        different formulations sharing the same item_name never mix batches.
         """
         clean = (item_name or "").strip()
         if not clean:
@@ -395,7 +443,61 @@ class DuplicateSalesDAO:
 
         conn = get_connection()
         try:
-            # 1. Try exact match on stock_batches joined with items
+            item_id, is_ambig = DuplicateSalesDAO._resolve_item_id_for_display(conn, clean)
+            if is_ambig:
+                return []
+
+            if item_id is not None:
+                cur = conn.execute(
+                    """
+                    SELECT sb.batch_no, sb.expiry, sb.mrp,
+                           COALESCE(NULLIF(sb.pack_size, ''), i.pack_size, '') AS pack_size,
+                           sb.stock_qty, i.item_name,
+                           COALESCE(u.unit_name, '') AS unit,
+                           COALESCE(NULLIF(c.short_name, ''), c.company_name, '') AS comp
+                    FROM stock_batches sb
+                    JOIN items i ON i.id = sb.item_id
+                    LEFT JOIN units u ON u.id = i.unit_id
+                    LEFT JOIN companies c ON c.id = i.company_id
+                    WHERE i.id = ?
+                    ORDER BY (sb.stock_qty > 0) DESC, sb.expiry DESC, sb.id DESC
+                    """,
+                    (item_id,),
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+                if not rows:
+                    r2 = conn.execute(
+                        """
+                        SELECT '' AS batch_no, '' AS expiry, i.mrp, i.pack_size, 0.0 AS stock_qty, i.item_name,
+                               COALESCE(u.unit_name, '') AS unit,
+                               COALESCE(NULLIF(c.short_name, ''), c.company_name, '') AS comp
+                        FROM items i
+                        LEFT JOIN units u ON u.id = i.unit_id
+                        LEFT JOIN companies c ON c.id = i.company_id
+                        WHERE i.id = ?
+                        LIMIT 1
+                        """,
+                        (item_id,),
+                    ).fetchone()
+                    if r2:
+                        rows = [dict(r2)]
+                return rows
+
+            # Prefix fallback only when there is a single unambiguous item match
+            prefix_items = conn.execute(
+                """
+                SELECT i.id
+                FROM items i
+                LEFT JOIN units u ON u.id = i.unit_id
+                WHERE UPPER(TRIM(i.item_name)) LIKE UPPER(TRIM(?)) || '%'
+                   OR UPPER(TRIM(i.item_name) || ' (' || TRIM(COALESCE(u.unit_name, '')) || ')') LIKE UPPER(TRIM(?)) || '%'
+                LIMIT 2
+                """,
+                (clean, clean),
+            ).fetchall()
+            if len(prefix_items) != 1:
+                return []
+            only_id = prefix_items[0][0]
             cur = conn.execute(
                 """
                 SELECT sb.batch_no, sb.expiry, sb.mrp,
@@ -407,33 +509,14 @@ class DuplicateSalesDAO:
                 JOIN items i ON i.id = sb.item_id
                 LEFT JOIN units u ON u.id = i.unit_id
                 LEFT JOIN companies c ON c.id = i.company_id
-                WHERE UPPER(TRIM(i.item_name)) = UPPER(TRIM(?))
+                WHERE i.id = ?
                 ORDER BY (sb.stock_qty > 0) DESC, sb.expiry DESC, sb.id DESC
                 """,
-                (clean,),
+                (only_id,),
             )
             rows = [dict(r) for r in cur.fetchall()]
-
-            # 2. If no exact match, try prefix match
             if not rows:
-                cur = conn.execute(
-                    """
-                    SELECT sb.batch_no, sb.expiry, sb.mrp,
-                           COALESCE(NULLIF(sb.pack_size, ''), i.pack_size, '') AS pack_size,
-                           sb.stock_qty, i.item_name
-                    FROM stock_batches sb
-                    JOIN items i ON i.id = sb.item_id
-                    WHERE UPPER(TRIM(i.item_name)) LIKE UPPER(TRIM(?)) || '%'
-                    ORDER BY (sb.stock_qty > 0) DESC, sb.expiry DESC, sb.id DESC
-                    LIMIT 20
-                    """,
-                    (clean,),
-                )
-                rows = [dict(r) for r in cur.fetchall()]
-
-            # 3. If still no batches found, fallback to default item master info
-            if not rows:
-                cur = conn.execute(
+                r2 = conn.execute(
                     """
                     SELECT '' AS batch_no, '' AS expiry, i.mrp, i.pack_size, 0.0 AS stock_qty, i.item_name,
                            COALESCE(u.unit_name, '') AS unit,
@@ -441,16 +524,13 @@ class DuplicateSalesDAO:
                     FROM items i
                     LEFT JOIN units u ON u.id = i.unit_id
                     LEFT JOIN companies c ON c.id = i.company_id
-                    WHERE UPPER(TRIM(i.item_name)) = UPPER(TRIM(?))
-                       OR UPPER(TRIM(i.item_name)) LIKE UPPER(TRIM(?)) || '%'
+                    WHERE i.id = ?
                     LIMIT 1
                     """,
-                    (clean, clean),
-                )
-                r2 = cur.fetchone()
+                    (only_id,),
+                ).fetchone()
                 if r2:
                     rows = [dict(r2)]
-
             return rows
         except Exception:
             return []
@@ -467,6 +547,9 @@ class DuplicateSalesDAO:
 
         conn = get_connection()
         try:
+            item_id, is_ambig = DuplicateSalesDAO._resolve_item_id_for_display(conn, clean_item)
+            if is_ambig or item_id is None:
+                return None
             cur = conn.execute(
                 """
                 SELECT sb.batch_no, sb.expiry, sb.mrp,
@@ -477,11 +560,11 @@ class DuplicateSalesDAO:
                 JOIN items i ON i.id = sb.item_id
                 LEFT JOIN units u ON u.id = i.unit_id
                 LEFT JOIN companies c ON c.id = i.company_id
-                WHERE UPPER(TRIM(i.item_name)) = UPPER(TRIM(?))
+                WHERE i.id = ?
                   AND UPPER(TRIM(sb.batch_no)) = UPPER(TRIM(?))
                 LIMIT 1
                 """,
-                (clean_item, clean_batch),
+                (item_id, clean_batch),
             )
             row = cur.fetchone()
             return dict(row) if row else None
@@ -498,33 +581,23 @@ class DuplicateSalesDAO:
             return ("", "")
         conn = get_connection()
         try:
-            cur = conn.execute(
-                """
-                SELECT u.unit_name, COALESCE(NULLIF(c.short_name, ''), c.company_name, '')
-                FROM items i
-                LEFT JOIN units u ON u.id = i.unit_id
-                LEFT JOIN companies c ON c.id = i.company_id
-                WHERE UPPER(TRIM(i.item_name)) = UPPER(TRIM(?))
-                LIMIT 1
-                """,
-                (clean,),
-            )
-            row = cur.fetchone()
-            if not row:
-                cur = conn.execute(
+            item_id, is_ambig = DuplicateSalesDAO._resolve_item_id_for_display(conn, clean)
+            if is_ambig:
+                return ("", "")
+            if item_id is not None:
+                row = conn.execute(
                     """
                     SELECT u.unit_name, COALESCE(NULLIF(c.short_name, ''), c.company_name, '')
                     FROM items i
                     LEFT JOIN units u ON u.id = i.unit_id
                     LEFT JOIN companies c ON c.id = i.company_id
-                    WHERE UPPER(TRIM(i.item_name)) LIKE UPPER(TRIM(?)) || '%'
+                    WHERE i.id = ?
                     LIMIT 1
                     """,
-                    (clean,),
-                )
-                row = cur.fetchone()
-            if row:
-                return (str(row[0] or "").strip(), str(row[1] or "").strip())
+                    (item_id,),
+                ).fetchone()
+                if row:
+                    return (str(row[0] or "").strip(), str(row[1] or "").strip())
             return ("", "")
         except Exception:
             return ("", "")

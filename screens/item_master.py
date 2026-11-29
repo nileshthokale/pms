@@ -531,6 +531,7 @@ class _ItemDialog(QDialog):
         *,
         item: dict | None = None,
         initial_name: str = "",
+        initial_unit: str = "",
     ):
         super().__init__(parent)
         self._item = item
@@ -604,6 +605,28 @@ class _ItemDialog(QDialog):
         self._unit_combo = QComboBox()
         self._unit_combo.setStyleSheet(combo_style)
         self._load_units()
+
+        if not item and (initial_name or initial_unit):
+            unit_hint = (initial_unit or "").strip()
+            base_name = (initial_name or "").strip()
+            if not unit_hint and base_name:
+                parsed_base, parsed_unit = ItemDAO.parse_name_and_unit(base_name)
+                if parsed_unit:
+                    for u_idx in range(self._unit_combo.count()):
+                        if self._unit_combo.itemData(u_idx) is not None and self._unit_combo.itemText(u_idx).strip().casefold() == parsed_unit.casefold():
+                            base_name = parsed_base
+                            unit_hint = parsed_unit
+                            break
+            elif unit_hint and base_name:
+                parsed_base, parsed_unit = ItemDAO.parse_name_and_unit(base_name)
+                if parsed_unit.casefold() == unit_hint.casefold():
+                    base_name = parsed_base
+            self._item_name_edit.setText(base_name)
+            if unit_hint:
+                for u_idx in range(self._unit_combo.count()):
+                    if self._unit_combo.itemData(u_idx) is not None and self._unit_combo.itemText(u_idx).strip().casefold() == unit_hint.casefold():
+                        self._unit_combo.setCurrentIndex(u_idx)
+                        break
 
         name_unit_row = QHBoxLayout()
         name_unit_row.setContentsMargins(0, 0, 0, 0)

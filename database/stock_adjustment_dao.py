@@ -422,10 +422,12 @@ class StockAdjustmentDAO:
                 """
                 SELECT DISTINCT
                     i.id,
-                    i.item_name
+                    i.item_name,
+                    COALESCE(u.unit_name, '') AS unit_name
                 FROM stock_adjustments sa
                 JOIN items i ON i.id = sa.item_id
-                ORDER BY i.item_name COLLATE NOCASE ASC
+                LEFT JOIN units u ON u.id = i.unit_id
+                ORDER BY i.item_name COLLATE NOCASE ASC, u.unit_name COLLATE NOCASE ASC
                 """
             )
             return [dict(r) for r in cur.fetchall()]

@@ -1274,15 +1274,22 @@ class _ItemEntryBar(QWidget):
             if curr_text.casefold() == text.casefold():
                 return _commit_existing(curr_id)
 
-        # 3. Check if text matches an existing item in item_combo
+        # 3. Check if text matches an unambiguous existing item in item_combo
         match_idx = self.item_combo._find_matching_index(text)
         if match_idx >= 0 and self.item_combo.itemData(match_idx) is not None:
             return _commit_existing(self.item_combo.itemData(match_idx))
 
-        # 4. Check if text matches an item in database
-        existing = ItemDAO.find_by_name(text)
-        if existing is not None:
-            return _commit_existing(existing["id"])
+        if self.item_combo._is_ambiguous_text(text):
+            self.item_combo._on_text_edited(text)
+            return True
+
+        # 4. Check if text matches item(s) in database
+        db_matches = ItemDAO.find_all_by_name(text)
+        if len(db_matches) == 1:
+            return _commit_existing(db_matches[0]["id"])
+        if len(db_matches) > 1:
+            self.item_combo._on_text_edited(text)
+            return True
 
         # 5. Check if text unambiguously matches exactly one item in items_data
         clean_text = text.casefold()
@@ -1302,6 +1309,8 @@ class _ItemEntryBar(QWidget):
             cand_idx = matches[0][3] if len(matches[0]) >= 4 else self.item_combo._find_matching_index(matches[0][0])
             if cand_idx >= 0 and self.item_combo.itemData(cand_idx) is not None:
                 return _commit_existing(self.item_combo.itemData(cand_idx))
+        if len(matches) > 1 and popup and popup.isVisible():
+            return True
 
         # 6. Item does NOT exist in Item Master: open New Item popup
         if popup and popup.isVisible():
@@ -1315,7 +1324,8 @@ class _ItemEntryBar(QWidget):
         self.item_combo._block_filter = True
         try:
             parent_window = self.window() if self.window() is not None else self
-            dlg = _ItemDialog(parent_window, initial_name=item_name)
+            _base_name, unit_hint = ItemDAO.parse_name_and_unit(item_name)
+            dlg = _ItemDialog(parent_window, initial_name=item_name, initial_unit=unit_hint)
             self._last_new_item_dialog = dlg
             dlg.exec()
 

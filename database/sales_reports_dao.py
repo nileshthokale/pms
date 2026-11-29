@@ -123,7 +123,9 @@ class SalesReportsDAO:
                     si.bill_no,
                     si.patient_name AS patient_name,
                     COALESCE(si.sale_type, 'Cash') AS voucher_type,
+                    COALESCE(sii.item_id, 0) AS item_id,
                     COALESCE(i.item_name, 'Unknown Item') AS item_name,
+                    COALESCE(u.unit_name, '') AS unit_name,
                     COALESCE(sii.mrp, 0.0) AS mrp,
                     COALESCE(sii.sale_qty, 0.0) AS quantity,
                     COALESCE(sii.amount, 0.0) AS amount,
@@ -134,6 +136,7 @@ class SalesReportsDAO:
                 FROM sales_invoices si
                 JOIN sales_invoice_items sii ON sii.sales_invoice_id = si.id
                 LEFT JOIN items i ON i.id = sii.item_id
+                LEFT JOIN units u ON u.id = i.unit_id
                 WHERE si.sale_date = ?
                 ORDER BY si.id ASC, sii.id ASC
                 """,

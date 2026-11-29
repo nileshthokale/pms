@@ -197,13 +197,21 @@ class SearchableFilterEdit(QLineEdit):
         needle = str(text or "").strip().casefold()
         if not needle:
             return None
-        for text_val, id_val in getattr(self, "_all_options", []):
-            if text_val.strip().casefold() == needle:
-                return id_val
+        opt_hits = [
+            id_val for text_val, id_val in getattr(self, "_all_options", [])
+            if text_val.strip().casefold() == needle
+        ]
+        if len(opt_hits) == 1:
+            return opt_hits[0]
+        if len(opt_hits) > 1:
+            return None
+        model_hits = []
         for row in range(self._model.rowCount()):
             index = self._model.index(row, 0)
             if str(index.data(Qt.DisplayRole) or "").strip().casefold() == needle:
-                return index.data(Qt.UserRole)
+                model_hits.append(index.data(Qt.UserRole))
+        if len(model_hits) == 1:
+            return model_hits[0]
         return None
 
     def keyPressEvent(self, event) -> None:

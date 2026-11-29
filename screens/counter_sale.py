@@ -1300,22 +1300,39 @@ class _KeyboardCombo(QComboBox):
         completer.activated[QModelIndex].connect(self._on_activated_index)
         completer.activated[str].connect(self._on_activated)
 
+    def _resolve_unique_text_index(self, text: str) -> tuple[int, bool]:
+        """Return (index, is_ambiguous) for text against combo entries."""
+        clean = (text or "").strip().casefold()
+        if not clean:
+            return (-1, False)
+        exact_hits: list[int] = []
+        base_hits: list[int] = []
+        for i in range(self.count()):
+            t = self.itemText(i).strip()
+            t_fold = t.casefold()
+            b_no = t.split(" | ")[0].strip().casefold() if " | " in t else t_fold
+            if clean in (t_fold, b_no):
+                exact_hits.append(i)
+            elif "(" in t_fold:
+                base = t_fold.rsplit("(", 1)[0].strip()
+                if base == clean:
+                    base_hits.append(i)
+        if len(exact_hits) == 1:
+            return (exact_hits[0], False)
+        if len(exact_hits) > 1:
+            return (-1, True)
+        if len(base_hits) == 1:
+            return (base_hits[0], False)
+        if len(base_hits) > 1:
+            return (-1, True)
+        return (-1, False)
+
     def findText(self, text: str, flags: Qt.MatchFlag = Qt.MatchExactly) -> int:
         idx = super().findText(text, flags)
         if idx >= 0:
             return idx
-        clean = (text or "").strip().casefold()
-        if not clean:
-            return -1
-        for i in range(self.count()):
-            t = self.itemText(i).strip().casefold()
-            if t == clean:
-                return i
-            if "(" in t:
-                base = t.split("(")[0].strip()
-                if base == clean:
-                    return i
-        return -1
+        matched_idx, _is_ambig = self._resolve_unique_text_index(text)
+        return matched_idx
 
     def _on_activated_index(self, index: QModelIndex):
         if index.isValid():
@@ -1416,13 +1433,12 @@ class _KeyboardCombo(QComboBox):
                 return True
             text = self.currentText().strip()
             if text and self.currentData() is None:
-                for idx in range(self.count()):
-                    item_text = self.itemText(idx)
-                    b_no = item_text.split(" | ")[0].strip()
-                    base = item_text.split("(")[0].strip()
-                    if text.upper() in (b_no.upper(), item_text.upper(), base.upper()):
-                        self.setCurrentIndex(idx)
-                        break
+                matched_idx, is_ambig = self._resolve_unique_text_index(text)
+                if is_ambig:
+                    self._open_popup_from_keyboard(True)
+                    return True
+                if matched_idx >= 0:
+                    self.setCurrentIndex(matched_idx)
             if self.currentData() is not None:
                 self.completionAccepted.emit()
             # Always consumed: falling through would let QComboBox swallow
@@ -1444,13 +1460,12 @@ class _KeyboardCombo(QComboBox):
             else:
                 text = self.currentText().strip()
                 if text and self.currentData() is None:
-                    for idx in range(self.count()):
-                        item_text = self.itemText(idx)
-                        b_no = item_text.split(" | ")[0].strip()
-                        base = item_text.split("(")[0].strip()
-                        if text.upper() in (b_no.upper(), item_text.upper(), base.upper()):
-                            self.setCurrentIndex(idx)
-                            break
+                    matched_idx, is_ambig = self._resolve_unique_text_index(text)
+                    if is_ambig:
+                        self._open_popup_from_keyboard(True)
+                        return True
+                    if matched_idx >= 0:
+                        self.setCurrentIndex(matched_idx)
                 if text and self.currentData() is not None:
                     self.completionAccepted.emit()
                 if self.hasFocus() or (self.lineEdit() and self.lineEdit().hasFocus()):
@@ -2781,21 +2796,34 @@ class _ItemEntryBar(QWidget):
             curr_text = self.item_combo.currentText().strip()
             item = self._items_by_id.get(curr_id, {})
             expected_name = (item.get("item_name") or "").strip()
-            if curr_text.casefold().startswith(text.casefold()) or expected_name.casefold().startswith(text.casefold()):
+            if curr_text.casefold() == text.casefold():
                 return _commit_existing(curr_id)
+            if curr_text.casefold().startswith(text.casefold()) or expected_name.casefold().startswith(text.casefold()):
+                prefix_hits = [
+                    it for it in self._items_by_id.values()
+                    if (it.get("item_name") or "").strip().casefold().startswith(text.casefold())
+                    or f"{(it.get('item_name') or '').strip()} ({(it.get('unit_name') or '').strip()})".casefold().startswith(text.casefold())
+                ]
+                if len(prefix_hits) <= 1:
+                    return _commit_existing(curr_id)
 
-        # 3. Check if text matches an existing item in item_combo
-        for idx in range(self.item_combo.count()):
-            it_id = self.item_combo.itemData(idx)
+        # 3. Check if text matches an existing item in item_combo (display or unique base name)
+        matched_idx, is_ambig_combo = self.item_combo._resolve_unique_text_index(text)
+        if is_ambig_combo:
+            self._on_item_search_text_changed(text)
+            return True
+        if matched_idx >= 0:
+            it_id = self.item_combo.itemData(matched_idx)
             if it_id is not None:
-                it_text = self.item_combo.itemText(idx).strip()
-                if it_text.casefold() == text.casefold():
-                    return _commit_existing(it_id)
+                return _commit_existing(it_id)
 
-        # 4. Check if text matches an item in database
-        existing = ItemDAO.find_by_name(text)
-        if existing is not None:
-            return _commit_existing(existing["id"])
+        # 4. Check if text matches item(s) in database
+        db_matches = ItemDAO.find_all_by_name(text)
+        if len(db_matches) == 1:
+            return _commit_existing(db_matches[0]["id"])
+        if len(db_matches) > 1:
+            self._on_item_search_text_changed(text)
+            return True
 
         # 5. Check if text unambiguously matches exactly one item in _items_by_id
         matches = [
@@ -2806,6 +2834,8 @@ class _ItemEntryBar(QWidget):
         ]
         if len(matches) == 1:
             return _commit_existing(matches[0]["id"])
+        if len(matches) > 1 and popup and popup.isVisible():
+            return True
 
         # 6. Item does NOT exist in Item Master: open New Item popup
         if popup and popup.isVisible():
@@ -2817,9 +2847,9 @@ class _ItemEntryBar(QWidget):
     def _open_new_item_popup(self, item_name: str) -> None:
         self._opening_new_item = True
         try:
-            base_name = item_name.split("(")[0].strip()
+            _base_name, unit_hint = ItemDAO.parse_name_and_unit(item_name)
             parent_window = self.window() if self.window() is not None else self
-            dlg = _ItemDialog(parent_window, initial_name=base_name)
+            dlg = _ItemDialog(parent_window, initial_name=item_name, initial_unit=unit_hint)
             self._last_new_item_dialog = dlg
             dlg.exec()
 
@@ -2867,21 +2897,42 @@ class _ItemEntryBar(QWidget):
         text = self.item_combo.currentText().strip()
         if not text or text == "-- Select --" or text == "No products found":
             return None
+        items_by_id = getattr(self, "_items_by_id", {})
+        clean_fold = text.casefold()
+
+        def _disp(it: dict) -> str:
+            nm = (it.get("item_name") or "").strip()
+            un = (it.get("unit_name") or "").strip()
+            return f"{nm} ({un})" if un else nm
+
         item_id = self.item_combo.currentData()
-        if item_id is not None and hasattr(self, "_items_by_id") and item_id in self._items_by_id:
-            item = self._items_by_id[item_id]
+        if item_id is not None and item_id in items_by_id:
+            item = items_by_id[item_id]
             expected_name = (item.get("item_name") or "").strip()
-            unit_name = (item.get("unit_name") or "").strip()
-            disp_name = f"{expected_name} ({unit_name})" if unit_name else expected_name
-            if text.casefold() in (expected_name.casefold(), disp_name.casefold()):
+            disp_name = _disp(item)
+            if clean_fold == disp_name.casefold():
                 return item
-        if hasattr(self, "_items_by_id"):
-            for it in self._items_by_id.values():
-                name = (it.get("item_name") or "").strip()
-                unit = (it.get("unit_name") or "").strip()
-                disp = f"{name} ({unit})" if unit else name
-                if text.casefold() in (name.casefold(), disp.casefold()):
-                    return it
+            if clean_fold == expected_name.casefold():
+                same_name_count = sum(
+                    1 for it in items_by_id.values()
+                    if (it.get("item_name") or "").strip().casefold() == clean_fold
+                )
+                if same_name_count <= 1:
+                    return item
+
+        exact_disp = [
+            it for it in items_by_id.values()
+            if _disp(it).casefold() == clean_fold
+        ]
+        if len(exact_disp) == 1:
+            return exact_disp[0]
+        if not exact_disp:
+            base_matches = [
+                it for it in items_by_id.values()
+                if (it.get("item_name") or "").strip().casefold() == clean_fold
+            ]
+            if len(base_matches) == 1:
+                return base_matches[0]
         return None
 
     def is_valid_medicine_selected(self) -> bool:

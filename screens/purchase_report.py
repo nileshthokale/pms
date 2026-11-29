@@ -299,10 +299,17 @@ class PurchaseReportPage(QWidget):
 
     def _load_filter_options(self):
         options = PurchaseReportDAO.get_filter_options()
+        items_display = [
+            {
+                **r,
+                "display_name": f"{r['item_name']} ({r['unit_name']})" if r.get("unit_name") else r["item_name"],
+            }
+            for r in options["items"]
+        ]
         for edit, rows, id_key, name_key in (
             (self.supplier_edit, options["suppliers"], "id", "supplier_name"),
             (self.company_edit, options["companies"], "id", "company_name"),
-            (self.item_edit, options["items"], "id", "item_name"),
+            (self.item_edit, items_display, "id", "display_name"),
         ):
             edit.set_options(rows, id_key, name_key)
 
