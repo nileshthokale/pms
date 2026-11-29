@@ -63,16 +63,16 @@ class SalesDAO:
             active_name = (active_name or "").strip()
             max_num: int | None = None
             if active_name:
+                prefix = active_name + "-"
+                prefix_end = active_name + "."  # chr(ord('-') + 1) -> uses bill_no index range
                 try:
                     cur.execute(
                         "SELECT bill_no FROM sales_invoices "
-                        "WHERE bill_no LIKE ? "
-                        "AND bill_no IS NOT NULL AND TRIM(bill_no) <> ''",
-                        (f"{active_name}-%",),
+                        "WHERE bill_no <> '' AND bill_no >= ? AND bill_no < ?",
+                        (prefix, prefix_end),
                     )
                     for r in cur.fetchall():
                         last = r["bill_no"] or ""
-                        prefix = active_name + "-"
                         if last.startswith(prefix):
                             suffix = last[len(prefix) :]
                             if suffix.isdigit():
@@ -83,8 +83,8 @@ class SalesDAO:
                 try:
                     cur.execute(
                         "SELECT bill_no FROM sales_invoices "
-                        "WHERE bill_no NOT GLOB '*[^0-9]*' "
-                        "AND bill_no IS NOT NULL AND TRIM(bill_no) <> ''"
+                        "WHERE bill_no <> '' AND bill_no >= '0' AND bill_no < ':' "
+                        "AND bill_no NOT GLOB '*[^0-9]*'"
                     )
                     for r in cur.fetchall():
                         last = (r["bill_no"] or "").strip()

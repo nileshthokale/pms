@@ -464,30 +464,41 @@ class GSTReportPage(QWidget):
     # ------------------------------------------------------------------
     def _render(self, report: dict):
         rows = report["rows"]
-        self._table.setRowCount(len(rows))
         from core.doc_formatter import format_document_number
-        for i, r in enumerate(rows):
-            values = [
-                format_document_number(r["voucher_no"]),
-                r["voucher_date"],
-                r["invoice_no"] or "",
-                r["invoice_date"] or "",
-                r["supplier_name"] or "",
-                r["item_name"] or "",
-                r["company_name"] or "",
-                r["batch_no"] or "",
-                f"{r['pay_qty']:g}",
-                f"{r['free_qty']:g}",
-                f"{r['gst_percent']:g}",
-                f"{r['taxable_amount']:,.2f}",
-                f"{r['gst_amount']:,.2f}",
-                f"{r['amount']:,.2f}",
-            ]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                if col >= 8:
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                self._table.setItem(i, col, item)
+        align_right = Qt.AlignRight | Qt.AlignVCenter
+        table = self._table
+        was_sorting = table.isSortingEnabled()
+        table.setUpdatesEnabled(False)
+        if was_sorting:
+            table.setSortingEnabled(False)
+        try:
+            table.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                values = (
+                    format_document_number(r["voucher_no"]),
+                    r["voucher_date"],
+                    r["invoice_no"] or "",
+                    r["invoice_date"] or "",
+                    r["supplier_name"] or "",
+                    r["item_name"] or "",
+                    r["company_name"] or "",
+                    r["batch_no"] or "",
+                    f"{r['pay_qty']:g}",
+                    f"{r['free_qty']:g}",
+                    f"{r['gst_percent']:g}",
+                    f"{r['taxable_amount']:,.2f}",
+                    f"{r['gst_amount']:,.2f}",
+                    f"{r['amount']:,.2f}",
+                )
+                for col, value in enumerate(values):
+                    item = QTableWidgetItem(str(value))
+                    if col >= 8:
+                        item.setTextAlignment(align_right)
+                    table.setItem(i, col, item)
+        finally:
+            if was_sorting:
+                table.setSortingEnabled(True)
+            table.setUpdatesEnabled(True)
 
         s = report["summary"]
         self._summary_labels["bills"].setText(f"Bills: {s['total_bills']}")
@@ -502,18 +513,23 @@ class GSTReportPage(QWidget):
         self._summary_labels["net"].setText(f"Net: {s['total_net']:,.2f}")
 
     def _render_rate_summary(self, rate_summary: list[dict]):
-        self._rate_table.setRowCount(len(rate_summary))
-        for i, r in enumerate(rate_summary):
-            values = [
-                f"{r['gst_percent']:g}%",
-                f"{r['taxable_amount']:,.2f}",
-                f"{r['gst_amount']:,.2f}",
-            ]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                if col >= 1:
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                self._rate_table.setItem(i, col, item)
+        align_right = Qt.AlignRight | Qt.AlignVCenter
+        self._rate_table.setUpdatesEnabled(False)
+        try:
+            self._rate_table.setRowCount(len(rate_summary))
+            for i, r in enumerate(rate_summary):
+                values = (
+                    f"{r['gst_percent']:g}%",
+                    f"{r['taxable_amount']:,.2f}",
+                    f"{r['gst_amount']:,.2f}",
+                )
+                for col, value in enumerate(values):
+                    item = QTableWidgetItem(str(value))
+                    if col >= 1:
+                        item.setTextAlignment(align_right)
+                    self._rate_table.setItem(i, col, item)
+        finally:
+            self._rate_table.setUpdatesEnabled(True)
 
     def _on_generate(self):
         try:

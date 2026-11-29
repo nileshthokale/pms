@@ -80,7 +80,7 @@ VM_MAC_OUIS: dict[str, str] = {
 }
 
 
-def collect_device_fingerprint(app_version: str) -> dict[str, Any]:
+def collect_device_fingerprint(app_version: str, *, fast: bool = False) -> dict[str, Any]:
     """
     Collect legitimate device metadata for licensing admin visibility.
     Includes the 5 key telemetry categories for the Pharmacy Management System:
@@ -89,17 +89,21 @@ def collect_device_fingerprint(app_version: str) -> dict[str, Any]:
       3. Database Health (read-only pharmacy.db size, low disk flag)
       4. Technical Diagnostics (RAM usage, uptime, startup speed, pending reboot)
       5. Business & Store Activity (read-only count of invoices today, earliest/latest times)
+
+    When ``fast=True`` (used during graceful shutdown), cached telemetry is
+    reused and slow external subprocess probes are skipped so closing the
+    application is instantaneous.
     """
     net_info = _collect_network_info()
     fp = {
         "os": _collect_os_info(),
-        "hardware": _collect_hardware_info(),
+        "hardware": _collect_hardware_info(fast=fast),
         "network": net_info,
         "runtime": _collect_runtime_info(app_version),
-        "security": _collect_security_posture(),
+        "security": _collect_security_posture(fast=fast),
         "session": _collect_session_info(),
         # 5 Enhanced Telemetry Categories
-        "pos_peripherals": _collect_pos_peripherals(),
+        "pos_peripherals": _collect_pos_peripherals(fast=fast),
         "integrity": _collect_integrity_info(net_info.get("mac_addresses")),
         "database": _collect_database_health(),
         "diagnostics": _collect_diagnostics_info(),
@@ -167,7 +171,7 @@ def _get_screen_info() -> dict[str, Any]:
     return screen.copy()
 
 
-def _get_bios_serial() -> str | None:
+def _get_bios_serial(*, fast: bool = False) -> str | None:
     """Query system BIOS serial number for anti-cloning protection."""
     global _cached_bios_serial
     if _cached_bios_serial is not None:
@@ -175,27 +179,8 @@ def _get_bios_serial() -> str | None:
 
     serial = None
     if WINDOWS:
-        # Method 1: PowerShell CIM instance query (zero window, non-interactive)
-        try:
-            cmd = [
-                "powershell", "-NoProfile", "-NonInteractive", "-Command",
-                "(Get-CimInstance Win32_Bios).SerialNumber"
-            ]
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                creationflags=CREATE_NO_WINDOW
-            )
-            out = res.stdout.strip()
-            if out and out.lower() not in ("to be filled by o.e.m.", "default string", "none", "system serial number", "0", ""):
-                serial = out
-        except Exception:
-            pass
-
-        # Method 2: Registry fallback
-        if not serial and winreg is not None:
+        # Method 1 (Fastest - <1ms): Registry lookup first to avoid spawning PowerShell on startup
+        if winreg is not None:
             for subkey in (r"HARDWARE\DESCRIPTION\System\BIOS", r"SYSTEM\CurrentControlSet\Control\SystemInformation"):
                 try:
                     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as k:
@@ -203,7 +188,7 @@ def _get_bios_serial() -> str | None:
                             try:
                                 val, _ = winreg.QueryValueEx(k, val_name)
                                 val_str = str(val).strip()
-                                if val_str and val_str.lower() not in ("to be filled by o.e.m.", "default string", "none", ""):
+                                if val_str and val_str.lower() not in ("to be filled by o.e.m.", "default string", "none", "system serial number", "0", ""):
                                     serial = val_str
                                     break
                             except Exception:
@@ -213,6 +198,31 @@ def _get_bios_serial() -> str | None:
                 except Exception:
                     pass
 
+        if fast:
+            if serial:
+                _cached_bios_serial = serial
+            return serial or "Unknown"
+
+        # Method 2: PowerShell CIM instance query (only if registry did not yield a serial)
+        if not serial:
+            try:
+                cmd = [
+                    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                    "(Get-CimInstance Win32_Bios).SerialNumber"
+                ]
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    creationflags=CREATE_NO_WINDOW
+                )
+                out = res.stdout.strip()
+                if out and out.lower() not in ("to be filled by o.e.m.", "default string", "none", "system serial number", "0", ""):
+                    serial = out
+            except Exception:
+                pass
+
         # Method 3: WMIC fallback
         if not serial:
             try:
@@ -220,7 +230,7 @@ def _get_bios_serial() -> str | None:
                     ["wmic", "bios", "get", "serialnumber"],
                     capture_output=True,
                     text=True,
-                    timeout=2.0,
+                    timeout=1.5,
                     creationflags=CREATE_NO_WINDOW
                 )
                 lines = [l.strip() for l in res.stdout.splitlines() if l.strip() and "serialnumber" not in l.lower()]
@@ -277,7 +287,7 @@ def _detect_barcode_scanners() -> list[dict[str, str]]:
     return scanners
 
 
-def _collect_pos_peripherals() -> dict[str, Any]:
+def _collect_pos_peripherals(*, fast: bool = False) -> dict[str, Any]:
     """Connected receipt/thermal printers, barcode scanners, screen and BIOS."""
     global _cached_pos
     if _cached_pos is not None:
@@ -288,49 +298,8 @@ def _collect_pos_peripherals() -> dict[str, Any]:
     default_printer: str | None = None
 
     if WINDOWS:
-        # Query printers via Windows Get-CimInstance Win32_Printer
-        try:
-            cmd = [
-                "powershell", "-NoProfile", "-NonInteractive", "-Command",
-                "Get-CimInstance Win32_Printer | Select-Object Name, Default, PortName, DriverName, PrinterStatus | ConvertTo-Json"
-            ]
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=2.5,
-                creationflags=CREATE_NO_WINDOW
-            )
-            if res.stdout.strip():
-                data = json.loads(res.stdout)
-                if isinstance(data, dict):
-                    data = [data]
-                if isinstance(data, list):
-                    for item in data:
-                        name = str(item.get("Name") or "")
-                        driver = str(item.get("DriverName") or "")
-                        port = str(item.get("PortName") or "")
-                        is_def = bool(item.get("Default"))
-                        if is_def:
-                            default_printer = name
-
-                        combined = f"{name} {driver} {port}".lower()
-                        is_pos = any(kw in combined for kw in POS_PRINTER_KEYWORDS)
-                        if is_pos:
-                            thermal_printers.append(name)
-
-                        printers.append({
-                            "name": name,
-                            "is_default": is_def,
-                            "port": port,
-                            "driver": driver,
-                            "is_pos_printer": is_pos,
-                        })
-        except Exception:
-            pass
-
-        # Registry fallback for printers if powershell was unavailable or timed out
-        if not printers and winreg is not None:
+        # Method 1 (Fastest - <1ms): Registry lookup for installed printers
+        if winreg is not None:
             try:
                 try:
                     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows NT\CurrentVersion\Windows") as k:
@@ -366,9 +335,51 @@ def _collect_pos_peripherals() -> dict[str, Any]:
             except Exception:
                 pass
 
+        # Method 2: PowerShell fallback only if registry returned no printers and not in fast mode
+        if not printers and not fast:
+            try:
+                cmd = [
+                    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                    "Get-CimInstance Win32_Printer | Select-Object Name, Default, PortName, DriverName, PrinterStatus | ConvertTo-Json"
+                ]
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    creationflags=CREATE_NO_WINDOW
+                )
+                if res.stdout.strip():
+                    data = json.loads(res.stdout)
+                    if isinstance(data, dict):
+                        data = [data]
+                    if isinstance(data, list):
+                        for item in data:
+                            name = str(item.get("Name") or "")
+                            driver = str(item.get("DriverName") or "")
+                            port = str(item.get("PortName") or "")
+                            is_def = bool(item.get("Default"))
+                            if is_def:
+                                default_printer = name
+
+                            combined = f"{name} {driver} {port}".lower()
+                            is_pos = any(kw in combined for kw in POS_PRINTER_KEYWORDS)
+                            if is_pos:
+                                thermal_printers.append(name)
+
+                            printers.append({
+                                "name": name,
+                                "is_default": is_def,
+                                "port": port,
+                                "driver": driver,
+                                "is_pos_printer": is_pos,
+                            })
+            except Exception:
+                pass
+
     scanners = _detect_barcode_scanners()
     screen_info = _get_screen_info()
-    bios_serial = _get_bios_serial()
+    bios_serial = _get_bios_serial(fast=fast)
 
     info = {
         "printers": printers,
@@ -876,7 +887,7 @@ def _has_value(key, name: str) -> bool:
         return False
 
 
-def _collect_hardware_info() -> dict[str, Any]:
+def _collect_hardware_info(*, fast: bool = False) -> dict[str, Any]:
     """Hardware specifications with multi-tier fallbacks."""
     global _cached_hardware
     if _cached_hardware is not None:
@@ -896,7 +907,7 @@ def _collect_hardware_info() -> dict[str, Any]:
             "free_gb": None,
         },
         "machine_id": _get_stable_machine_id(),
-        "bios_serial": _get_bios_serial(),
+        "bios_serial": _get_bios_serial(fast=fast),
         "screen": _get_screen_info(),
     }
 
@@ -1064,7 +1075,7 @@ def _get_locale() -> dict[str, str]:
         return {"language": "unknown", "encoding": "unknown"}
 
 
-def _collect_security_posture() -> dict[str, Any]:
+def _collect_security_posture(*, fast: bool = False) -> dict[str, Any]:
     """Security-relevant system state (read-only, no elevated privileges)."""
     global _cached_security
     if _cached_security is not None:
@@ -1084,6 +1095,9 @@ def _collect_security_posture() -> dict[str, Any]:
             info["is_admin"] = ctypes.windll.shell32.IsUserAnAdmin() != 0
         except Exception:
             pass
+
+        if fast:
+            return info.copy()
 
         # Antivirus via WMI (requires wbem, may fail without perms)
         try:

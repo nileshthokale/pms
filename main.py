@@ -5,7 +5,6 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from database.connection import init_database
 from database.financial_year import ensure_default_financial_year
 from screens.login import run_login
-from ui import PharmacyMainWindow
 from ui import theme
 from ui.input_rules import install_uppercase_input
 
@@ -34,7 +33,6 @@ def main():
     except (StorageError, ValueError, OSError) as exc:
         QMessageBox.warning(None, "License validation required", str(exc))
         return
-    app.aboutToQuit.connect(licensing.shutdown)
     if not licensing.startup():
         licensing.shutdown()
         return
@@ -45,9 +43,11 @@ def main():
         licensing.shutdown()
         return
 
+    # Import main window after login so the login dialog opens immediately.
     # run_login() performs the required auth-schema assurance. The main
     # window skips its standalone initialization because startup has already
     # prepared the database and financial year for this application flow.
+    from ui import PharmacyMainWindow
     window = PharmacyMainWindow(initialize_database=False)
     licensing.attach(window)
     # The application starts maximized on a normal Windows desktop

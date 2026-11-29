@@ -1,21 +1,42 @@
-from database.connection import get_connection, init_database
-from database.company_dao import CompanyDAO
-from database.unit_dao import UnitDAO
-from database.drug_dao import DrugDAO
-from database.supplier_dao import SupplierDAO
-from database.customer_dao import CustomerDAO
-from database.doctor_dao import DoctorDAO
-from database.item_dao import ItemDAO
-from database.category_dao import CategoryDAO
-from database.purchase_dao import PurchaseDAO
-from database.stock_dao import StockDAO
-from database.sales_dao import SalesDAO
-from database.credit_note_dao import CreditNoteDAO
-from database.debit_note_dao import DebitNoteDAO
-from database.supplier_payment_dao import SupplierPaymentDAO
-from database.customer_receipt_dao import CustomerReceiptDAO
-from database.ledger_dao import LedgerDAO
-from database.journal_dao import JournalDAO
-from database.doctor_reports_dao import DoctorReportsDAO
+"""Lazy database package exports to keep application startup fast."""
+from importlib import import_module
 
-__all__ = ["get_connection", "init_database", "CompanyDAO", "UnitDAO", "DrugDAO", "SupplierDAO", "CustomerDAO", "DoctorDAO", "ItemDAO", "CategoryDAO", "PurchaseDAO", "StockDAO", "SalesDAO", "CreditNoteDAO", "DebitNoteDAO", "SupplierPaymentDAO", "CustomerReceiptDAO", "LedgerDAO", "JournalDAO", "DoctorReportsDAO"]
+_LAZY_EXPORTS = {
+    "get_connection": ("connection", "get_connection"),
+    "init_database": ("connection", "init_database"),
+    "CompanyDAO": ("company_dao", "CompanyDAO"),
+    "UnitDAO": ("unit_dao", "UnitDAO"),
+    "DrugDAO": ("drug_dao", "DrugDAO"),
+    "SupplierDAO": ("supplier_dao", "SupplierDAO"),
+    "CustomerDAO": ("customer_dao", "CustomerDAO"),
+    "DoctorDAO": ("doctor_dao", "DoctorDAO"),
+    "ItemDAO": ("item_dao", "ItemDAO"),
+    "CategoryDAO": ("category_dao", "CategoryDAO"),
+    "PurchaseDAO": ("purchase_dao", "PurchaseDAO"),
+    "StockDAO": ("stock_dao", "StockDAO"),
+    "SalesDAO": ("sales_dao", "SalesDAO"),
+    "CreditNoteDAO": ("credit_note_dao", "CreditNoteDAO"),
+    "DebitNoteDAO": ("debit_note_dao", "DebitNoteDAO"),
+    "SupplierPaymentDAO": ("supplier_payment_dao", "SupplierPaymentDAO"),
+    "CustomerReceiptDAO": ("customer_receipt_dao", "CustomerReceiptDAO"),
+    "LedgerDAO": ("ledger_dao", "LedgerDAO"),
+    "JournalDAO": ("journal_dao", "JournalDAO"),
+    "DoctorReportsDAO": ("doctor_reports_dao", "DoctorReportsDAO"),
+}
+
+__all__ = list(_LAZY_EXPORTS.keys())
+
+
+def __getattr__(name: str):
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    mod = import_module(f".{mod_name}", __name__)
+    value = getattr(mod, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

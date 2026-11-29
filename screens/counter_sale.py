@@ -2601,43 +2601,65 @@ class _ItemEntryBar(QWidget):
                 curr_text = line.text().strip()
 
         self.item_combo.blockSignals(True)
-        self.item_combo.clear()
-        self._item_completion_model.clear()
-        self._item_search_values.clear()
-        self._items_by_id.clear()
-        self._has_no_match_row = False
-        self.item_combo.addItem("-- Select --", None)
-        items = ItemDAO.get_all()
-        seen_ids = set()
-        for it in items:
-            item_id = it.get("id")
-            if item_id is None or item_id in seen_ids:
-                continue
-            seen_ids.add(item_id)
-            item_name = (it.get("item_name") or "").strip()
-            unit_name = (it.get("unit_name") or "").strip()
-            display_name = f"{item_name} ({unit_name})" if unit_name else item_name
-            self.item_combo.addItem(display_name, item_id)
-            self._items_by_id[item_id] = it
-            idx = self.item_combo.count() - 1
-            is_sched = is_schedule_h1_or_nrx(it.get("scheduled"))
-            sched_color = QColor(Qt.red) if is_sched else QColor(Qt.black)
-            self.item_combo.setItemData(idx, sched_color, Qt.ForegroundRole)
+        self.item_combo.setUpdatesEnabled(False)
+        comp_model = self._item_completion_model
+        comp_model.blockSignals(True)
+        try:
+            self.item_combo.clear()
+            comp_model.clear()
+            self._item_search_values.clear()
+            self._items_by_id.clear()
+            self._has_no_match_row = False
+            self.item_combo.addItem("-- Select --", None)
+            items = ItemDAO.get_all()
+            seen_ids = set()
+            red_color = QColor(Qt.red)
+            black_color = QColor(Qt.black)
+            fg_role = Qt.ForegroundRole
+            user_role = Qt.UserRole
+            search_role = Qt.UserRole + 1
+            search_vals = self._item_search_values
+            items_by_id = self._items_by_id
+            combo_model = self.item_combo.model()
+            if combo_model is not None:
+                combo_model.blockSignals(True)
+            try:
+                for it in items:
+                    item_id = it.get("id")
+                    if item_id is None or item_id in seen_ids:
+                        continue
+                    seen_ids.add(item_id)
+                    item_name = (it.get("item_name") or "").strip()
+                    unit_name = (it.get("unit_name") or "").strip()
+                    display_name = f"{item_name} ({unit_name})" if unit_name else item_name
+                    self.item_combo.addItem(display_name, item_id)
+                    items_by_id[item_id] = it
+                    idx = self.item_combo.count() - 1
+                    sched_color = red_color if is_schedule_h1_or_nrx(it.get("scheduled")) else black_color
+                    self.item_combo.setItemData(idx, sched_color, fg_role)
 
-            completion_item = QStandardItem(display_name)
-            completion_item.setData(item_id, Qt.UserRole)
-            generic_name = (it.get("generic_name") or "").strip()
-            search_key = f"{display_name} {generic_name}".strip() if generic_name else display_name
-            completion_item.setData(search_key, Qt.UserRole + 1)
-            completion_item.setForeground(sched_color)
-            self._item_completion_model.appendRow(completion_item)
-            self._item_search_values.append(item_name.casefold())
-            if unit_name:
-                self._item_search_values.append(display_name.casefold())
-                self._item_search_values.append(f"{item_name} {unit_name}".casefold())
-            if generic_name:
-                self._item_search_values.append(generic_name.casefold())
-        self.item_combo.blockSignals(False)
+                    completion_item = QStandardItem(display_name)
+                    completion_item.setData(item_id, user_role)
+                    generic_name = (it.get("generic_name") or "").strip()
+                    search_key = f"{display_name} {generic_name}".strip() if generic_name else display_name
+                    completion_item.setData(search_key, search_role)
+                    completion_item.setForeground(sched_color)
+                    comp_model.appendRow(completion_item)
+                    search_vals.append(item_name.casefold())
+                    if unit_name:
+                        search_vals.append(display_name.casefold())
+                        search_vals.append(f"{item_name} {unit_name}".casefold())
+                    if generic_name:
+                        search_vals.append(generic_name.casefold())
+            finally:
+                if combo_model is not None:
+                    combo_model.blockSignals(False)
+        finally:
+            comp_model.blockSignals(False)
+            if self.item_combo.completer() is not None:
+                self.item_combo.completer().setModel(comp_model)
+            self.item_combo.setUpdatesEnabled(True)
+            self.item_combo.blockSignals(False)
 
         try:
             self._last_loaded_version = ItemDAO.get_version_key()

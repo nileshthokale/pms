@@ -125,6 +125,9 @@ def get_connection() -> sqlite3.Connection:
         raise
 
 
+_WAL_CONFIGURED_PATHS: set[str] = set()
+
+
 def _open_connection() -> sqlite3.Connection:
     db_path = get_db_path()
     if os.environ.get("PHARMACY_MODE", "").upper() == "PRODUCTION":
@@ -149,11 +152,20 @@ def _open_connection() -> sqlite3.Connection:
             f"[TEST RELEASE] Refusing to create a new empty database at {db_path}. "
             "The isolated test database is missing; restore it instead."
         )
-    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+    abs_path = os.path.abspath(db_path)
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    existed_before = os.path.isfile(abs_path) and os.path.getsize(abs_path) > 0
+    norm_key = os.path.normcase(abs_path)
     conn = sqlite3.connect(db_path, factory=_LicensedConnection)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
+        if not existed_before or norm_key not in _WAL_CONFIGURED_PATHS:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _WAL_CONFIGURED_PATHS.add(norm_key)
         conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16000")
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.row_factory = sqlite3.Row
         return conn
     except BaseException:
@@ -1025,6 +1037,50 @@ def init_database():
             "CREATE INDEX IF NOT EXISTS idx_ledger_transactions_ledger "
             "ON ledger_transactions(ledger_id)"
         )
+        # Performance indexes for fast date-range reports, billing, and stock queries
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sales_invoices_date "
+            "ON sales_invoices(sale_date)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sales_invoices_doctor "
+            "ON sales_invoices(doctor_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_purchase_invoices_voucher_date "
+            "ON purchase_invoices(voucher_date)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_purchase_invoices_invoice_date "
+            "ON purchase_invoices(invoice_date)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ledger_transactions_date "
+            "ON ledger_transactions(transaction_date)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ledger_transactions_ledger_date "
+            "ON ledger_transactions(ledger_id, transaction_date)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_stock_batches_item_batch "
+            "ON stock_batches(item_id, batch_no)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_stock_batches_positive_qty "
+            "ON stock_batches(stock_qty) WHERE stock_qty > 0"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sii_item_batch_qty "
+            "ON sales_invoice_items(item_id, batch_no, sale_qty)"
+        )
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_id_map'"
+        ).fetchone():
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_legacy_id_map_entity_new "
+                "ON legacy_id_map(entity, new_id)"
+            )
 
         conn.commit()
 

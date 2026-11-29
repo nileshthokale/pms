@@ -148,6 +148,8 @@ class LicenseController(QObject):
         self.dialog = None
         self.worker = None
         self.decision = None
+        self._shutting_down = False
+        self._last_validate_ts = 0.0
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(1000)
@@ -168,7 +170,8 @@ class LicenseController(QObject):
         if decision and decision.allowed:
             self.decision = decision
             self.gate.set_access(True, decision.message)
-            self.validate()
+            # Defer background validation slightly so the login dialog renders instantly
+            QTimer.singleShot(250, self.validate)
             return True
 
         self.dialog = LicenseDialog()
@@ -177,18 +180,31 @@ class LicenseController(QObject):
         self.dialog.exec()
         result = self.gate.allowed
         if not result and self.worker and self.worker.isRunning():
-            self.worker.wait()  # bounded HTTP request; never terminate the worker
+            if hasattr(self.client, "abort_pending"):
+                self.client.abort_pending()
+            self.worker.wait(500)
         self.dialog.deleteLater()
         self.dialog = None
         return result
 
     def attach(self, window):
         self.window = window
-        self.validate()
+        if self.decision and self.decision.allowed:
+            try:
+                self.window.statusBar().showMessage(self.decision.message)
+            except Exception:
+                pass
+        import time
+        if not (self.worker and self.worker.isRunning()) and (time.monotonic() - self._last_validate_ts) >= 30.0:
+            self.validate()
 
     def validate(self, activation_key=None):
+        if self._shutting_down:
+            return
         if self.worker and self.worker.isRunning():
             return
+        import time
+        self._last_validate_ts = time.monotonic()
         if self.dialog:
             self.dialog.retry.setEnabled(False)
             self.dialog.check_status.setEnabled(False)
@@ -242,8 +258,10 @@ class LicenseController(QObject):
             self.dialog.raise_()
 
     def _tick(self):
+        if self._shutting_down:
+            return
         self.ticks += 1
-        if self.ticks % 15 == 0 and not (self.worker and self.worker.isRunning()):
+        if self.ticks % 30 == 0 and not (self.worker and self.worker.isRunning()):
             try:
                 self._checked(self.client.decision())
             except StorageError:
@@ -255,9 +273,17 @@ class LicenseController(QObject):
             self.validate()
 
     def shutdown(self):
+        if self._shutting_down:
+            return
+        self._shutting_down = True
         self.timer.stop()
+        if hasattr(self.client, "abort_pending"):
+            try:
+                self.client.abort_pending()
+            except Exception:
+                pass
         if self.worker and self.worker.isRunning():
-            self.worker.wait()
+            self.worker.wait(350)
         try:
             self.client.close()
         except Exception:

@@ -84,28 +84,20 @@ class StockReportsDAO:
                     COALESCE(sb.mrp, i.mrp, 0.0) as mrp,
                     COALESCE(NULLIF(sb.net_rate, 0), sb.purchase_rate, i.rate, 0.0) as net_rate,
                     sb.stock_qty as bal_qty,
-                    COALESCE(pur.total_pur, 0.0) as raw_pur_qty,
-                    COALESCE(sale.total_sale, 0.0) as raw_sale_qty
+                    COALESCE((
+                        SELECT SUM((pii.pay_qty + COALESCE(pii.free_qty, 0)) * CASE WHEN pii.pack_size > 0 THEN pii.pack_size ELSE 1 END)
+                        FROM purchase_invoice_items pii
+                        WHERE pii.item_id = sb.item_id AND pii.batch_no = sb.batch_no
+                    ), 0.0) as raw_pur_qty,
+                    COALESCE((
+                        SELECT SUM(sii.sale_qty)
+                        FROM sales_invoice_items sii
+                        WHERE sii.item_id = sb.item_id AND sii.batch_no = sb.batch_no
+                    ), 0.0) as raw_sale_qty
                 FROM stock_batches sb
                 JOIN items i ON i.id = sb.item_id
                 LEFT JOIN units u ON u.id = i.unit_id
                 LEFT JOIN companies c ON c.id = i.company_id
-                LEFT JOIN (
-                    SELECT
-                        item_id,
-                        batch_no,
-                        SUM((pay_qty + COALESCE(free_qty, 0)) * CASE WHEN pack_size > 0 THEN pack_size ELSE 1 END) as total_pur
-                    FROM purchase_invoice_items
-                    GROUP BY item_id, batch_no
-                ) pur ON pur.item_id = sb.item_id AND pur.batch_no = sb.batch_no
-                LEFT JOIN (
-                    SELECT
-                        item_id,
-                        batch_no,
-                        SUM(sale_qty) as total_sale
-                    FROM sales_invoice_items
-                    GROUP BY item_id, batch_no
-                ) sale ON sale.item_id = sb.item_id AND sale.batch_no = sb.batch_no
                 WHERE sb.stock_qty > 0
                 ORDER BY i.item_name COLLATE NOCASE, sb.expiry, sb.batch_no
             """
@@ -236,28 +228,20 @@ class StockReportsDAO:
                     COALESCE(sb.mrp, i.mrp, 0.0) as mrp,
                     COALESCE(NULLIF(sb.net_rate, 0), sb.purchase_rate, i.rate, 0.0) as net_rate,
                     sb.stock_qty as bal_qty,
-                    COALESCE(pur.total_pur, 0.0) as raw_pur_qty,
-                    COALESCE(sale.total_sale, 0.0) as raw_sale_qty
+                    COALESCE((
+                        SELECT SUM((pii.pay_qty + COALESCE(pii.free_qty, 0)) * CASE WHEN pii.pack_size > 0 THEN pii.pack_size ELSE 1 END)
+                        FROM purchase_invoice_items pii
+                        WHERE pii.item_id = sb.item_id AND pii.batch_no = sb.batch_no
+                    ), 0.0) as raw_pur_qty,
+                    COALESCE((
+                        SELECT SUM(sii.sale_qty)
+                        FROM sales_invoice_items sii
+                        WHERE sii.item_id = sb.item_id AND sii.batch_no = sb.batch_no
+                    ), 0.0) as raw_sale_qty
                 FROM stock_batches sb
                 JOIN items i ON i.id = sb.item_id
                 LEFT JOIN units u ON u.id = i.unit_id
                 LEFT JOIN companies c ON c.id = i.company_id
-                LEFT JOIN (
-                    SELECT
-                        item_id,
-                        batch_no,
-                        SUM((pay_qty + COALESCE(free_qty, 0)) * CASE WHEN pack_size > 0 THEN pack_size ELSE 1 END) as total_pur
-                    FROM purchase_invoice_items
-                    GROUP BY item_id, batch_no
-                ) pur ON pur.item_id = sb.item_id AND pur.batch_no = sb.batch_no
-                LEFT JOIN (
-                    SELECT
-                        item_id,
-                        batch_no,
-                        SUM(sale_qty) as total_sale
-                    FROM sales_invoice_items
-                    GROUP BY item_id, batch_no
-                ) sale ON sale.item_id = sb.item_id AND sale.batch_no = sb.batch_no
                 WHERE sb.stock_qty > 0
                 ORDER BY i.item_name COLLATE NOCASE, sb.expiry, sb.batch_no
             """

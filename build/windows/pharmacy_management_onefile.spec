@@ -50,12 +50,90 @@ a = Analysis(
         "scipy",
         "IPython",
         "notebook",
+        "pytest",
+        "sqlalchemy",
+        "fastapi",
+        "starlette",
+        "uvicorn",
+        "PySide6.QtQuick",
+        "PySide6.QtQml",
+        "PySide6.QtQmlModels",
+        "PySide6.QtOpenGL",
+        "PySide6.QtOpenGLWidgets",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtMultimedia",
+        "PySide6.QtMultimediaWidgets",
+        "PySide6.QtSql",
+        "PySide6.QtTest",
+        "PySide6.QtDesigner",
+        "PySide6.QtHelp",
+        "PySide6.QtBluetooth",
+        "PySide6.QtSensors",
+        "PySide6.QtSerialPort",
+        "PySide6.QtPositioning",
+        "PySide6.QtLocation",
+        "PySide6.QtNfc",
+        "PySide6.Qt3DCore",
+        "PySide6.QtCharts",
+        "PySide6.QtDBus",
+        "PySide6.QtVirtualKeyboard",
+        "PySide6.QtWebSockets",
+        "PySide6.QtWebChannel",
+        "PySide6.QtXml",
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
     noarchive=False,
 )
+
+# Trim unused Qt binaries & non-English translations so --onefile extracts
+# ~40% less data and ~120 fewer files on every launch/close.
+# NOTE: Qt6Network.dll is intentionally KEPT because Qt6Pdf.dll links to it.
+_DROP_BINARY_SUBSTRINGS = (
+    "opengl32sw.dll",
+    "qt6quick",
+    "qt6qml",
+    "qt6opengl",
+    "qt6virtualkeyboard",
+    "qt6shadertools",
+    "qt6dbus",
+    "qt6websockets",
+    "qt6webchannel",
+    "qt6multimedia",
+    "qt6sql",
+    "qt6xml",
+    "qtnetwork.pyd",
+    "qdirect2d.dll",
+    "qoffscreen.dll",
+    "qminimal.dll",
+    "qtvirtualkeyboardplugin.dll",
+    "qtuiotouchplugin.dll",
+    "qicns.dll",
+    "qtga.dll",
+    "qwbmp.dll",
+    "qwebp.dll",
+    "qtiff.dll",
+    "qgif.dll",
+    "imageformats\\qpdf.dll",
+    "imageformats/qpdf.dll",
+)
+
+a.binaries = [
+    b for b in a.binaries
+    if not any(s in b[0].lower() for s in _DROP_BINARY_SUBSTRINGS)
+]
+
+# Keep only English Qt translations (skip ~100 foreign .qm files)
+a.datas = [
+    d for d in a.datas
+    if not (
+        ("translations\\" in d[0].lower() or "translations/" in d[0].lower())
+        and d[0].lower().endswith(".qm")
+        and "_en" not in d[0].lower()
+    )
+]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

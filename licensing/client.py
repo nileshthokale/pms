@@ -78,6 +78,25 @@ class LicenseClient:
             raise StorageError("Invalid device credentials; contact support")
         self._trusted_start = self.state.get("trusted_time", 0)
         self._mono_start = self.clock.monotonic()
+        self._last_store_write = time.monotonic()
+        self._active_http = None
+        self._aborting = False
+
+    def abort_pending(self):
+        """Abort any in-flight validation HTTP request so shutdown is immediate."""
+        self._aborting = True
+        http = self._active_http
+        if http is not None:
+            try:
+                http.close()
+            except Exception:
+                pass
+
+    def _persist_state(self, *, force: bool = False):
+        now_m = time.monotonic()
+        if force or (now_m - self._last_store_write) >= 60.0:
+            self.store.write(self.state)
+            self._last_store_write = now_m
 
     def _effective_time(self):
         wall = self.clock.wall()
@@ -99,8 +118,9 @@ class LicenseClient:
 
     def _decision(self):
         envelope = self.state.get("license")
+        prev_rollback = bool(self.state.get("clock_rollback"))
         now = self._effective_time()
-        self.store.write(self.state)
+        self._persist_state(force=(bool(self.state.get("clock_rollback")) != prev_rollback))
         if not self.config.get("server_url") or not self.config.get("public_keys"):
             result = Decision(False, "NOT_CONFIGURED", "Licensing service is not configured. Contact support.", self.connectivity)
         elif _is_debugger_attached():
@@ -158,7 +178,11 @@ class LicenseClient:
             nonce = secrets.token_urlsafe(32)
             
             # Collect device fingerprint for admin visibility (sent on register, validate, heartbeat)
+            if self._aborting:
+                return self._decision()
             device_info = collect_device_fingerprint(APP_VERSION)
+            if self._aborting:
+                return self._decision()
             
             body = {"device_id": self.state["device_id"], "device_secret": self.state["device_secret"],
                     "app_version": APP_VERSION, "nonce": nonce, "device_info": device_info}
@@ -171,17 +195,23 @@ class LicenseClient:
             else:
                 endpoint = "/v1/devices/validate"
             try:
-                with httpx.Client(timeout=httpx.Timeout(12), verify=True, follow_redirects=False, transport=self.transport) as http:
-                    started = time.monotonic()
-                    with http.stream("POST", url + endpoint, json=body) as response:
-                        status_code = response.status_code
-                        received = bytearray()
-                        for chunk in response.iter_bytes():
-                            if time.monotonic() - started > 15:
-                                raise httpx.ReadTimeout("License response exceeded deadline")
-                            received.extend(chunk)
-                            if len(received) > 65536:
-                                raise InvalidLicense("Oversized license response")
+                with httpx.Client(timeout=httpx.Timeout(12.0, connect=5.0), verify=True, follow_redirects=False, transport=self.transport) as http:
+                    self._active_http = http
+                    try:
+                        started = time.monotonic()
+                        with http.stream("POST", url + endpoint, json=body) as response:
+                            status_code = response.status_code
+                            received = bytearray()
+                            for chunk in response.iter_bytes():
+                                if self._aborting:
+                                    raise httpx.ReadTimeout("License validation aborted on shutdown")
+                                if time.monotonic() - started > 15:
+                                    raise httpx.ReadTimeout("License response exceeded deadline")
+                                received.extend(chunk)
+                                if len(received) > 65536:
+                                    raise InvalidLicense("Oversized license response")
+                    finally:
+                        self._active_http = None
                 if status_code >= 500 or status_code == 429:
                     self.connectivity = "SERVER_UNAVAILABLE"
                 elif status_code != 200:
@@ -192,7 +222,7 @@ class LicenseClient:
                         self.state["license"] = None
                         self.state["registered"] = False
                         self.state.pop("activation_key", None)
-                        self.store.write(self.state)
+                        self._persist_state(force=True)
                 else:
                     envelope = json.loads(received)
                     payload = verify_license(envelope, self.config["public_keys"], self.state["device_id"], nonce)
@@ -204,7 +234,7 @@ class LicenseClient:
                                       trusted_time=payload["issued_at"], clock_rollback=False,
                                       last_successful_validation=payload["issued_at"])
                     self._trusted_start, self._mono_start = payload["issued_at"], self.clock.monotonic()
-                    self.store.write(self.state)
+                    self._persist_state(force=True)
                     self.connectivity = "ONLINE"
             except httpx.TimeoutException:
                 self.connectivity = "TIMEOUT"
@@ -212,13 +242,24 @@ class LicenseClient:
                 self.connectivity = "NETWORK_UNAVAILABLE"
             except httpx.HTTPError:
                 self.connectivity = "NETWORK_ERROR"
+            except RuntimeError:
+                # Raised when httpx.Client is closed mid-flight by abort_pending() during shutdown
+                self.connectivity = "ABORTED"
             except (InvalidLicense, ValueError, KeyError):
                 self.connectivity = "INVALID_RESPONSE"
             log.info("license_check outcome=%s heartbeat=%s", self.connectivity, heartbeat)
             return self._decision()
 
-    def notify_offline(self, *, timeout=2.0) -> bool:
+    def notify_offline(self, *, timeout=0.6) -> bool:
         """Notify the license server that the local application is closing gracefully."""
+        # Persist latest state once on exit
+        try:
+            with self._lock:
+                self._persist_state(force=True)
+        except Exception:
+            pass
+        if not self.state.get("registered"):
+            return False
         with self._lock:
             url = self.config.get("server_url", "").rstrip("/")
             parsed = urlsplit(url)
@@ -236,8 +277,8 @@ class LicenseClient:
                 return False
             nonce = secrets.token_urlsafe(32)
             
-            # Include device info on shutdown too
-            device_info = collect_device_fingerprint(APP_VERSION)
+            # Reuse cached/fast device info on shutdown so closing never spawns PowerShell/WMIC
+            device_info = collect_device_fingerprint(APP_VERSION, fast=True)
             
             body = {
                 "device_id": self.state["device_id"],
@@ -248,7 +289,7 @@ class LicenseClient:
             }
             try:
                 with httpx.Client(
-                    timeout=httpx.Timeout(timeout),
+                    timeout=httpx.Timeout(timeout, connect=min(timeout, 0.4)),
                     verify=True,
                     follow_redirects=False,
                     transport=self.transport,

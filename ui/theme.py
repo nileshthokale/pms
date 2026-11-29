@@ -458,7 +458,9 @@ def apply_to_app(app=None) -> None:
         if app is None:
             app = QApplication.instance()
         if app is not None:
-            app.setStyleSheet(stylesheet())
+            ss = stylesheet()
+            if app.styleSheet() != ss:
+                app.setStyleSheet(ss)
             _install_tooltip_filter(app)
     except Exception:
         pass

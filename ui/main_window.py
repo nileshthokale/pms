@@ -53,86 +53,87 @@ class MainWindowShortcutFilter(QObject):
         self.main_win = main_win
 
     def eventFilter(self, watched, event):
+        if event.type() != QEvent.KeyPress:
+            return False
         from licensing.gate import current_gate
         gate = current_gate()
         if gate is not None and not gate.allowed:
             return False  # Keep lock-screen input available without pharmacy hotkeys.
-        if event.type() == QEvent.KeyPress:
-            mods = event.modifiers()
-            key = event.key()
+        mods = event.modifiers()
+        key = event.key()
 
-            # Alt+S: in Counter Sale -> open Save Bill popup; in popup -> save bill directly.
-            if (mods & Qt.AltModifier) and key == Qt.Key_S:
-                active_dlg = QApplication.activeModalWidget() or QApplication.activeWindow()
-                if active_dlg is not None and hasattr(active_dlg, "_on_final_save"):
-                    active_dlg._on_final_save()
-                    return True
-                curr = self.main_win._stack.currentWidget()
-                if self.main_win._is_route_current("Sales:New Bill"):
-                    if hasattr(curr, "_sale_panel"):
-                        curr._sale_panel._on_save()
-                    return True
+        # Alt+S: in Counter Sale -> open Save Bill popup; in popup -> save bill directly.
+        if (mods & Qt.AltModifier) and key == Qt.Key_S:
+            active_dlg = QApplication.activeModalWidget() or QApplication.activeWindow()
+            if active_dlg is not None and hasattr(active_dlg, "_on_final_save"):
+                active_dlg._on_final_save()
+                return True
+            curr = self.main_win._stack.currentWidget()
+            if self.main_win._is_route_current("Sales:New Bill"):
+                if hasattr(curr, "_sale_panel"):
+                    curr._sale_panel._on_save()
+                return True
 
-            if mods == Qt.ControlModifier:
-                # Ctrl+S: Counter Sale page
-                if key == Qt.Key_S:
-                    self.main_win._open_counter_sale()
-                    return True
+        if mods == Qt.ControlModifier:
+            # Ctrl+S: Counter Sale page
+            if key == Qt.Key_S:
+                self.main_win._open_counter_sale()
+                return True
 
-                # Ctrl+B: Sales Bill
-                elif key == Qt.Key_B:
-                    self.main_win._open_sales_bill()
-                    return True
+            # Ctrl+B: Sales Bill
+            elif key == Qt.Key_B:
+                self.main_win._open_sales_bill()
+                return True
 
-                # Ctrl+I: New Purchase page
-                elif key == Qt.Key_I:
-                    self.main_win._on_menu_action("Purchase", "New Purchase")
-                    return True
+            # Ctrl+I: New Purchase page
+            elif key == Qt.Key_I:
+                self.main_win._on_menu_action("Purchase", "New Purchase")
+                return True
 
-                # Ctrl+A: Stock Adjustment
-                elif key == Qt.Key_A:
-                    from PySide6.QtWidgets import QLineEdit, QTextEdit, QPlainTextEdit
-                    fw = QApplication.focusWidget()
-                    if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit)) and fw.text() and not fw.hasSelectedText():
-                        return False  # Let editor Select All
-                    self.main_win._open_stock_adjustment()
-                    return True
+            # Ctrl+A: Stock Adjustment
+            elif key == Qt.Key_A:
+                from PySide6.QtWidgets import QLineEdit, QTextEdit, QPlainTextEdit
+                fw = QApplication.focusWidget()
+                if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit)) and fw.text() and not fw.hasSelectedText():
+                    return False  # Let editor Select All
+                self.main_win._open_stock_adjustment()
+                return True
 
-                # Ctrl+C: Credit Note (Return from Customer)
-                elif key == Qt.Key_C:
-                    from PySide6.QtWidgets import QLineEdit, QTextEdit, QPlainTextEdit
-                    fw = QApplication.focusWidget()
-                    if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit)) and fw.hasSelectedText():
-                        return False  # Let editor Copy
-                    self.main_win._on_menu_action("Purchase", "Credit Note (Return from Customer)")
-                    return True
+            # Ctrl+C: Credit Note (Return from Customer)
+            elif key == Qt.Key_C:
+                from PySide6.QtWidgets import QLineEdit, QTextEdit, QPlainTextEdit
+                fw = QApplication.focusWidget()
+                if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit)) and fw.hasSelectedText():
+                    return False  # Let editor Copy
+                self.main_win._on_menu_action("Purchase", "Credit Note (Return from Customer)")
+                return True
 
-                # Ctrl+D: Debit Note (Return to Supplier)
-                elif key == Qt.Key_D:
-                    self.main_win._on_menu_action("Purchase", "Debit Note (Return to Supplier)")
-                    return True
+            # Ctrl+D: Debit Note (Return to Supplier)
+            elif key == Qt.Key_D:
+                self.main_win._on_menu_action("Purchase", "Debit Note (Return to Supplier)")
+                return True
 
-                # Ctrl+P: Supplier Payment Voucher
-                elif key == Qt.Key_P:
-                    self.main_win._on_menu_action("Account", "Supplier Payment Voucher")
-                    return True
+            # Ctrl+P: Supplier Payment Voucher
+            elif key == Qt.Key_P:
+                self.main_win._on_menu_action("Account", "Supplier Payment Voucher")
+                return True
 
-                # Ctrl+R: Customer Receipt / Payment Voucher
-                elif key == Qt.Key_R:
-                    self.main_win._on_menu_action("Account", "Customer Receipt Voucher")
-                    return True
+            # Ctrl+R: Customer Receipt / Payment Voucher
+            elif key == Qt.Key_R:
+                self.main_win._on_menu_action("Account", "Customer Receipt Voucher")
+                return True
 
-                # Ctrl+G: GST Report
-                elif key == Qt.Key_G:
-                    self.main_win._on_menu_action("Reports", "GST Report")
-                    return True
+            # Ctrl+G: GST Report
+            elif key == Qt.Key_G:
+                self.main_win._on_menu_action("Reports", "GST Report")
+                return True
 
-                # Ctrl+T: Daily Itemwise Sales
-                elif key == Qt.Key_T:
-                    self.main_win._on_menu_action("Reports", "Daily Itemwise Sales")
-                    return True
+            # Ctrl+T: Daily Itemwise Sales
+            elif key == Qt.Key_T:
+                self.main_win._on_menu_action("Reports", "Daily Itemwise Sales")
+                return True
 
-        return super().eventFilter(watched, event)
+        return False
 
 
 class PharmacyMainWindow(QMainWindow):
@@ -658,8 +659,11 @@ class PharmacyMainWindow(QMainWindow):
         # previous destroy-and-rebuild approach wiped in-progress drafts
         # on every Day/Night switch.
         self._apply_theme()
-        for index in range(self._stack.count()):
-            page = self._stack.widget(index)
+        # Only refresh actually materialized pages (skip empty lazy placeholders)
+        pages = list(self._page_instances.values()) if getattr(self, "_page_instances", None) else [
+            self._stack.widget(i) for i in range(self._stack.count())
+        ]
+        for page in pages:
             if page is None:
                 continue
             self._refresh_widget_tree(page)
