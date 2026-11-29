@@ -411,11 +411,12 @@ class TestCounterSaleA6BillSuite(unittest.TestCase):
         p = mock.MagicMock()
         memo_a6.draw_a6_cash_memo_page(p, pages[0])
 
-        # Check Name & Address in header
+        # Check Name & Address in header (Name : label drawn Regular, value drawn Bold)
         drawn_texts = [str(c[1][2]) for c in p.mock_calls if len(c) > 1 and len(c[1]) > 2 and isinstance(c[1][2], str)]
         name_matches = [t for t in drawn_texts if "MR AKSHAY HULULE" in t]
         self.assertTrue(len(name_matches) > 0, "Patient name not found in drawn texts")
-        self.assertIn("Name : MR AKSHAY HULULE, VAMBORI", name_matches[0])
+        self.assertIn("Name : ", drawn_texts)
+        self.assertIn("MR AKSHAY HULULE, VAMBORI", name_matches[0])
 
         # 3. Verify horizontal line drawn under final amount (Net Amt) spans full page width (x0 to x1)
         drawn_lines = [c for c in p.mock_calls if 'drawLine' in str(c)]
@@ -432,14 +433,16 @@ class TestCounterSaleA6BillSuite(unittest.TestCase):
 
 
     def test_10_memo_number_strips_fy_prefix(self):
-        """Verify real counter sale invoice with '2026-2027-2063' renders as 'Cash Memo : 2063'."""
+        """Verify real counter sale invoice with '2026-2027-2063' renders 'Cash Memo : ' + '2063'."""
         inv_id = self._create_real_invoice(bill_no="2026-2027-2063", item_count=1, net_amount=200.0)
         pages = paginate_counter_sale_bill(inv_id)
         p = mock.MagicMock()
         memo_a6.draw_a6_cash_memo_page(p, pages[0])
         drawn_texts = [str(c[1][2]) for c in p.mock_calls if len(c) > 1 and len(c[1]) > 2 and isinstance(c[1][2], str)]
-        self.assertIn("Cash Memo : 2063", drawn_texts)
-        self.assertNotIn("Cash Memo : 2026-2027-2063", drawn_texts)
+        self.assertIn("Cash Memo : ", drawn_texts)
+        self.assertIn("2063", drawn_texts)
+        self.assertNotIn("2026-2027-2063", drawn_texts)
+        self.assertIn("24/10/2026", drawn_texts)
 
 
 if __name__ == "__main__":

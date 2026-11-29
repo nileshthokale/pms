@@ -388,24 +388,66 @@ def _draw_bold_text(
     weight: int = 900,
     overdraw: bool = True,
     scale: float | None = None,
+    *,
+    regular_prefix: str = "",
 ) -> None:
-    """Draw heavy bold Arial text inside specified bounding rect with toner thickening.
+    """Draw Arial text inside specified bounding rect with optional bold overdraw.
 
+    When *regular_prefix* is supplied and *text* starts with it, draws the
+    prefix in Regular weight (400, no overdraw) and the remainder in *weight*.
     When scale is provided (> 0), sets pixelSize directly derived from resolution
     so text renders in identical proportions at 300 DPI, 150 DPI, or on paper.
     """
     clean_text = str(text or "").strip()
     if not clean_text:
         return
-    font = QFont("Arial", -1)
-    if scale is not None and scale > 0:
-        px_size = max(1, int(round(pt_size * scale / MM_TO_PT)))
-        font.setPixelSize(px_size)
-    else:
-        font.setPointSizeF(pt_size)
-    font.setWeight(QFont.Weight(weight))
-    painter.setFont(font)
+
+    def _make_font(wt: int) -> QFont:
+        f = QFont("Arial", -1)
+        if scale is not None and scale > 0:
+            px_size = max(1, int(round(pt_size * scale / MM_TO_PT)))
+            f.setPixelSize(px_size)
+        else:
+            f.setPointSizeF(pt_size)
+        f.setWeight(QFont.Weight(wt))
+        return f
+
     painter.setPen(QColor("#000000"))
+
+    if regular_prefix and clean_text.startswith(regular_prefix):
+        prefix = regular_prefix
+        rest = clean_text[len(regular_prefix):]
+        f_reg = _make_font(400)
+        f_val = _make_font(weight)
+        pref_w = QFontMetricsF(f_reg).horizontalAdvance(prefix)
+        rest_w = QFontMetricsF(f_val).horizontalAdvance(rest) if rest else 0.0
+        ov = max(0.5, 0.08 * scale) if (scale and scale > 0) else 1.0
+
+        if align == "right":
+            if rest:
+                r_val = QRectF(x, y, w, h)
+                painter.setFont(f_val)
+                painter.drawText(r_val, Qt.AlignVCenter | Qt.AlignRight, rest)
+                if overdraw:
+                    painter.drawText(r_val.translated(ov, 0.0), Qt.AlignVCenter | Qt.AlignRight, rest)
+                    painter.drawText(r_val.translated(0.0, ov * 0.5), Qt.AlignVCenter | Qt.AlignRight, rest)
+            pref_rect_w = max(0.0, w - rest_w)
+            painter.setFont(f_reg)
+            painter.drawText(QRectF(x, y, pref_rect_w, h), Qt.AlignVCenter | Qt.AlignRight, prefix)
+        else:
+            painter.setFont(f_reg)
+            painter.drawText(QRectF(x, y, w, h), Qt.AlignVCenter | Qt.AlignLeft, prefix)
+            if rest:
+                r_val = QRectF(x + pref_w, y, max(0.0, w - pref_w), h)
+                painter.setFont(f_val)
+                painter.drawText(r_val, Qt.AlignVCenter | Qt.AlignLeft, rest)
+                if overdraw:
+                    painter.drawText(r_val.translated(ov, 0.0), Qt.AlignVCenter | Qt.AlignLeft, rest)
+                    painter.drawText(r_val.translated(0.0, ov * 0.5), Qt.AlignVCenter | Qt.AlignLeft, rest)
+        return
+
+    font = _make_font(weight)
+    painter.setFont(font)
 
     qt_align = Qt.AlignVCenter
     if align == "right":
@@ -437,8 +479,10 @@ def _draw_shrink_to_fit_bold(
     weight: int = 900,
     overdraw: bool = True,
     scale: float | None = None,
+    *,
+    regular_prefix: str = "",
 ) -> None:
-    """Draw heavy bold Arial text with shrink-to-fit down to min_pt.
+    """Draw Arial text with shrink-to-fit down to min_pt.
 
     NEVER truncates with '...' and NEVER cuts characters.
     """
@@ -446,23 +490,38 @@ def _draw_shrink_to_fit_bold(
     if not clean_text:
         return
 
+    has_prefix = bool(regular_prefix and clean_text.startswith(regular_prefix))
     font = QFont("Arial", -1)
     font.setWeight(QFont.Weight(weight))
+    font_reg = QFont("Arial", -1)
+    font_reg.setWeight(QFont.Weight(400))
 
     pt = max_pt
     while pt > min_pt:
         if scale is not None and scale > 0:
-            font.setPixelSize(max(1, int(round(pt * scale / MM_TO_PT))))
+            px_sz = max(1, int(round(pt * scale / MM_TO_PT)))
+            font.setPixelSize(px_sz)
+            font_reg.setPixelSize(px_sz)
         else:
             font.setPointSizeF(pt)
-        fm = QFontMetricsF(font)
-        if fm.horizontalAdvance(clean_text) <= w:
+            font_reg.setPointSizeF(pt)
+        if has_prefix:
+            adv = (
+                QFontMetricsF(font_reg).horizontalAdvance(regular_prefix)
+                + QFontMetricsF(font).horizontalAdvance(clean_text[len(regular_prefix):])
+            )
+        else:
+            adv = QFontMetricsF(font).horizontalAdvance(clean_text)
+        if adv <= w:
             break
         pt -= 0.5
     if pt < min_pt:
         pt = min_pt
 
-    _draw_bold_text(painter, x, y, w, h, clean_text, pt, align, weight, overdraw, scale=scale)
+    _draw_bold_text(
+        painter, x, y, w, h, clean_text, pt, align, weight, overdraw,
+        scale=scale, regular_prefix=regular_prefix,
+    )
 
 
 def _draw_cut_to_fit_bold(
@@ -477,27 +536,58 @@ def _draw_cut_to_fit_bold(
     weight: int = 900,
     overdraw: bool = True,
     scale: float | None = None,
+    *,
+    regular_prefix: str = "",
 ) -> None:
-    """Draw heavy bold Arial text cut to column width without dots, single line."""
+    """Draw Arial text cut to column width without dots, single line."""
     clean_text = str(text or "").strip()
     if not clean_text:
         return
 
+    has_prefix = bool(regular_prefix and clean_text.startswith(regular_prefix))
     font = QFont("Arial", -1)
+    font_reg = QFont("Arial", -1)
     if scale is not None and scale > 0:
-        font.setPixelSize(max(1, int(round(pt_size * scale / MM_TO_PT))))
+        px_sz = max(1, int(round(pt_size * scale / MM_TO_PT)))
+        if px_sz < 12:
+            # Avoid 3px glyph hinting inflation when unit tests invoke with scale=1.0 (mm space).
+            ref_scale = 300.0 / 25.4
+            ref_px = max(1, int(round(pt_size * ref_scale / MM_TO_PT)))
+            font.setPixelSize(ref_px)
+            font_reg.setPixelSize(ref_px)
+            meas_scale = scale / ref_scale
+        else:
+            font.setPixelSize(px_sz)
+            font_reg.setPixelSize(px_sz)
+            meas_scale = 1.0
     else:
         font.setPointSizeF(pt_size)
+        font_reg.setPointSizeF(pt_size)
+        meas_scale = 1.0
     font.setWeight(QFont.Weight(weight))
-    fm = QFontMetricsF(font)
+    font_reg.setWeight(QFont.Weight(400))
 
-    if fm.horizontalAdvance(clean_text) > w:
+    def _measure(txt: str) -> float:
+        if regular_prefix and txt.startswith(regular_prefix):
+            raw = (
+                QFontMetricsF(font_reg).horizontalAdvance(regular_prefix)
+                + QFontMetricsF(font).horizontalAdvance(txt[len(regular_prefix):])
+            )
+        else:
+            raw = QFontMetricsF(font).horizontalAdvance(txt)
+        return raw * meas_scale
+
+    if _measure(clean_text) > w:
         cut_len = len(clean_text)
-        while cut_len > 0 and fm.horizontalAdvance(clean_text[:cut_len]) > w:
+        while cut_len > 0 and _measure(clean_text[:cut_len]) > w:
             cut_len -= 1
         clean_text = clean_text[:cut_len]
 
-    _draw_bold_text(painter, x, y, w, h, clean_text, pt_size, align, weight, overdraw, scale=scale)
+    used_prefix = regular_prefix if (has_prefix and len(clean_text) >= len(regular_prefix)) else ""
+    _draw_bold_text(
+        painter, x, y, w, h, clean_text, pt_size, align, weight, overdraw,
+        scale=scale, regular_prefix=used_prefix,
+    )
 
 
 def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float = 1.0) -> None:
@@ -669,12 +759,12 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
     meta_h = 5.0 if paper_size == "A5" else 4.0
 
     # Meta Row 1
-    _draw_shrink_to_fit_bold(painter, x0, ry(meta_y1), left_w, rh(meta_h), name_str, max_pt=fonts["meta"], min_pt=7.0, align="left", scale=scale)
-    _draw_cut_to_fit_bold(painter, right_x, ry(meta_y1), right_w, rh(meta_h), memo_str, fonts["meta"], "right", scale=scale)
+    _draw_shrink_to_fit_bold(painter, x0, ry(meta_y1), left_w, rh(meta_h), name_str, max_pt=fonts["meta"], min_pt=7.0, align="left", scale=scale, regular_prefix="Name : ")
+    _draw_cut_to_fit_bold(painter, right_x, ry(meta_y1), right_w, rh(meta_h), memo_str, fonts["meta"], "right", scale=scale, regular_prefix=f"{memo_label} : ")
 
     # Meta Row 2
-    _draw_cut_to_fit_bold(painter, x0, ry(meta_y2), left_w, rh(meta_h), doc_str, fonts["meta"], "left", scale=scale)
-    _draw_cut_to_fit_bold(painter, right_x, ry(meta_y2), right_w, rh(meta_h), dt_str, fonts["meta"], "right", scale=scale)
+    _draw_cut_to_fit_bold(painter, x0, ry(meta_y2), left_w, rh(meta_h), doc_str, fonts["meta"], "left", scale=scale, regular_prefix="Doctor : ")
+    _draw_shrink_to_fit_bold(painter, right_x, ry(meta_y2), right_w, rh(meta_h), dt_str, max_pt=fonts["meta"], min_pt=6.0, align="right", scale=scale, regular_prefix="Date : ")
 
     # Thin Rule 1 (0.35 mm solid): Above Column Headings
     rule1_y = prof["rule1_y_mm"]
@@ -758,6 +848,8 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
                         max_pt=fonts["batch_max"],
                         min_pt=fonts["batch_min"],
                         align=align,
+                        weight=400,
+                        overdraw=False,
                         scale=scale,
                     )
                 elif key == "description":
@@ -771,6 +863,8 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
                         val,
                         pt_size=fonts["items"],
                         align=align,
+                        weight=400,
+                        overdraw=False,
                         scale=scale,
                     )
                 else:
@@ -784,6 +878,8 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
                         max_pt=fonts["items"],
                         min_pt=6.5,
                         align=align,
+                        weight=400,
+                        overdraw=False,
                         scale=scale,
                     )
                 col_x_mm += width_mm
@@ -851,27 +947,29 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
         max_pt=fonts["footer"],
         min_pt=7.5,
         align="left",
+        weight=400,
+        overdraw=False,
         scale=scale,
     )
 
     # Line 2 & 3: Licences (wrapped so never clipped)
     lic_y1 = foot_y + (5.0 if paper_size == "A5" else 4.5)
-    _draw_bold_text(painter, x0, ry(lic_y1), foot_left_w, rh(4.5), lic_line1, fonts["footer"], "left", scale=scale)
+    _draw_bold_text(painter, x0, ry(lic_y1), foot_left_w, rh(4.5), lic_line1, fonts["footer"], "left", weight=400, overdraw=False, scale=scale)
     curr_foot_y_mm = lic_y1 + (5.0 if paper_size == "A5" else 4.5)
     if lic_line2:
-        _draw_bold_text(painter, x0, ry(curr_foot_y_mm), foot_left_w, rh(4.5), lic_line2, fonts["footer"], "left", scale=scale)
+        _draw_bold_text(painter, x0, ry(curr_foot_y_mm), foot_left_w, rh(4.5), lic_line2, fonts["footer"], "left", weight=400, overdraw=False, scale=scale)
         curr_foot_y_mm += (5.0 if paper_size == "A5" else 4.5)
 
     # Line 4: GSTIN
     gstin_display = f"GSTIN: {gstin_raw}" if gstin_raw else "GSTIN:"
-    _draw_bold_text(painter, x0, ry(curr_foot_y_mm), foot_left_w, rh(4.5), gstin_display, fonts["footer"], "left", scale=scale)
+    _draw_bold_text(painter, x0, ry(curr_foot_y_mm), foot_left_w, rh(4.5), gstin_display, fonts["footer"], "left", weight=400, overdraw=False, scale=scale)
 
     # Right Block: Shop Name, Pharmacist/Sign
     shop_foot_y = foot_y + (5.0 if paper_size == "A5" else 8.5)
     sign_foot_y = foot_y + (15.0 if paper_size == "A5" else 17.5)
     # Shop Name: wide right bounding box from left margin offset to prevent clipping the first letter 'S'
     _draw_bold_text(painter, rx(margin_left + 35.0), ry(shop_foot_y), rw(content_width - 35.0), rh(4.5), shop_name, fonts["footer"], "right", scale=scale)
-    _draw_bold_text(painter, foot_right_x, ry(sign_foot_y), foot_right_w, rh(4.5), "Pharmacist/Sign", fonts["footer"], "right", scale=scale)
+    _draw_bold_text(painter, foot_right_x, ry(sign_foot_y), foot_right_w, rh(4.5), "Pharmacist/Sign", fonts["footer"], "right", weight=400, overdraw=False, scale=scale)
 
     # Watermark (if present, tiny 6 pt grey text)
     if watermark_text:

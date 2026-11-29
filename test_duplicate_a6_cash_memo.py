@@ -294,11 +294,12 @@ class TestDuplicateA6CashMemoSuite(unittest.TestCase):
         p = mock.MagicMock()
         memo_a6.draw_a6_cash_memo_page(p, pages[0])
 
-        # Header check
+        # Header check: prefix "Name : " is Regular (400) and patient/address value is Bold (900)
         drawn_texts = [str(c[1][2]) for c in p.mock_calls if len(c) > 1 and len(c[1]) > 2 and isinstance(c[1][2], str)]
         name_matches = [t for t in drawn_texts if "MR AKSHAY HULULE" in t]
         self.assertTrue(len(name_matches) > 0)
-        self.assertIn("Name : MR AKSHAY HULULE, VAMBORI", name_matches[0])
+        self.assertIn("Name : ", drawn_texts)
+        self.assertIn("MR AKSHAY HULULE, VAMBORI", name_matches[0])
 
         # Line check: 4 horizontal rules, line 4 under Net Amt spans from x0 (4.0) to x1 (144.0)
         drawn_lines = [c for c in p.mock_calls if 'drawLine' in str(c)]
@@ -315,13 +316,13 @@ class TestDuplicateA6CashMemoSuite(unittest.TestCase):
     def test_09_memo_number_strips_fy_prefix(self):
         """Verify financial year prefix ('2026-2027-', '2026 2027 ') is stripped from memo number."""
         test_cases = [
-            ("2026-2027-2063", "Cash Memo : 2063"),
-            ("2026 2027 2063", "Cash Memo : 2063"),
-            ("2026-2027-1", "Cash Memo : 1"),
-            ("2026-2027-Cash-187-S72213", "Cash Memo : 187"),
-            ("2043", "Cash Memo : 2043"),
+            ("2026-2027-2063", "Cash Memo : ", "2063"),
+            ("2026 2027 2063", "Cash Memo : ", "2063"),
+            ("2026-2027-1", "Cash Memo : ", "1"),
+            ("2026-2027-Cash-187-S72213", "Cash Memo : ", "187"),
+            ("2043", "Cash Memo : ", "2043"),
         ]
-        for bill_no, expected_memo in test_cases:
+        for bill_no, expected_prefix, expected_num in test_cases:
             head = {
                 "bill_no": bill_no,
                 "bill_type": "Cash",
@@ -332,7 +333,97 @@ class TestDuplicateA6CashMemoSuite(unittest.TestCase):
             p = mock.MagicMock()
             memo_a6.draw_a6_cash_memo_page(p, pages[0])
             drawn_texts = [str(c[1][2]) for c in p.mock_calls if len(c) > 1 and len(c[1]) > 2 and isinstance(c[1][2], str)]
-            self.assertIn(expected_memo, drawn_texts, f"Expected '{expected_memo}' for bill_no '{bill_no}', got {drawn_texts}")
+            self.assertIn(expected_prefix, drawn_texts)
+            self.assertIn(expected_num, drawn_texts, f"Expected '{expected_num}' for bill_no '{bill_no}', got {drawn_texts}")
+
+    def test_10_regular_vs_bold_font_weights(self):
+        """Verify marked header labels, item rows, and left/sign footer lines use Regular weight (400) while unmarked headings/values stay Bold (900)."""
+        from PySide6.QtGui import QFont
+
+        head = {
+            "bill_no": "2026-2027-2176",
+            "bill_type": "Cash",
+            "vh_date": "2026-11-12",
+            "patient_name": "MR KIRAN SHIRSATH",
+            "address": "RAHURI",
+            "doctor_name": "DR.K.N.GHORPADE",
+            "net_amount": 625.0,
+        }
+        items = [
+            {"item_name": "STOLONEX", "unit": "TABLET", "comp": "STA", "batch_no": "ST-2609", "expiry": "2028-01-31", "sales_qty": 10, "amount": 103.00},
+        ]
+        pages = memo_a6.paginate_items(head, items, paper_size="A6")
+        pages[0]["store"] = {
+            "name": "SHREE SAMARTH MEDICAL AND GEN STORE",
+            "address": "GHORPADE HOSPITAL ,RAHURI",
+            "jurisdiction": "AHMEDNAGAR",
+            "licence": "20-MH-AHM-61069,21-MH-AHM-61070,20C-MH-AHM-61071",
+            "gstin": "",
+        }
+
+        events: list[tuple[str, int]] = []
+        current_weight = 400
+        p = mock.MagicMock()
+
+        def track_set_font(f):
+            nonlocal current_weight
+            current_weight = int(f.weight().value if hasattr(f.weight(), "value") else f.weight())
+
+        def track_draw_text(*args, **kwargs):
+            for a in args:
+                if isinstance(a, str):
+                    events.append((a, current_weight))
+
+        p.setFont.side_effect = track_set_font
+        p.drawText.side_effect = track_draw_text
+        memo_a6.draw_a6_cash_memo_page(p, pages[0])
+
+        weights_by_text: dict[str, set[int]] = {}
+        for txt, wt in events:
+            weights_by_text.setdefault(txt, set()).add(wt)
+
+        regular_wt = int(QFont.Weight.Normal.value)
+        bold_wt = int(QFont.Weight.Black.value)
+
+        # Green-marked Regular items
+        for txt in (
+            "Name : ",
+            "Doctor : ",
+            "Cash Memo : ",
+            "Date : ",
+            "10",
+            "TABLET",
+            "STOLONEX",
+            "STA",
+            "ST-2609",
+            "31/01/2028",
+            "103.00",
+            "E & O E. Subject to AHMEDNAGAR Jurisdiction",
+            "20-MH-AHM-61069,21-MH-AHM-61070,",
+            "20C-MH-AHM-61071",
+            "GSTIN:",
+            "Pharmacist/Sign",
+        ):
+            self.assertEqual(weights_by_text.get(txt), {regular_wt}, f"Expected Regular weight for {txt!r}, got {weights_by_text.get(txt)}")
+
+        # Unmarked Bold items
+        for txt in (
+            "SHREE SAMARTH MEDICAL AND GEN STORE",
+            "GHORPADE HOSPITAL ,RAHURI",
+            "MR KIRAN SHIRSATH, RAHURI",
+            "DR.K.N.GHORPADE",
+            "2176",
+            "12/11/2026",
+            "QTY",
+            "UNIT",
+            "DESCRIPTION",
+            "COMP.",
+            "BATCH",
+            "EXP. DT",
+            "AMT",
+            "Net Amt : 625",
+        ):
+            self.assertEqual(weights_by_text.get(txt), {bold_wt}, f"Expected Bold weight for {txt!r}, got {weights_by_text.get(txt)}")
 
 
 if __name__ == "__main__":
