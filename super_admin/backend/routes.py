@@ -213,16 +213,68 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         if (origin and origin != expected) or (settings.vercel and origin != expected and request.method not in ("GET", "HEAD")):
             deny(session, "admin_origin_rejected", actor, "Invalid request origin")
 
-    def record_view(session, user, event, device_id=None):
-        audit(session, event, user.username, device_id)
-        session.commit()
+    VIEW_AUDIT_WINDOW = timedelta(minutes=5)
+    view_audit_seen: dict[tuple[str, str, str], datetime] = {}
 
-    def admin(request: Request, session: Session = Depends(db)):
+    def _set_session_cookie(target_response: Response, token: str, request: Request) -> None:
+        is_secure = settings.vercel or request.url.scheme == "https"
+        target_response.set_cookie(
+            settings.cookie_name,
+            token,
+            secure=is_secure,
+            httponly=True,
+            samesite="strict" if is_secure else "lax",
+            max_age=settings.session_seconds,
+            path="/admin",
+        )
+
+    def _resolve_session(request: Request, session: Session):
         token = request.cookies.get(settings.cookie_name, "")
         auth_session = session.get(AdminSession, digest(token, settings.pepper)) if token else None
         user = session.get(Administrator, auth_session.username) if auth_session else None
-        if (not auth_session or utc(auth_session.expires_at) <= clock()
+        now = clock()
+        if (not auth_session or utc(auth_session.expires_at) <= now
                 or not user or not user.active):
+            return None, None, "", now
+        return user, auth_session, token, now
+
+    def _maybe_renew_session(
+        session: Session,
+        auth_session: AdminSession,
+        token: str,
+        now: datetime,
+        request: Request,
+        response: Response | None = None,
+    ) -> bool:
+        if request.url.path == "/admin/logout":
+            return False
+        half_window = timedelta(seconds=settings.session_seconds / 2)
+        if utc(auth_session.expires_at) - now <= half_window:
+            auth_session.expires_at = now + timedelta(seconds=settings.session_seconds)
+            session.commit()
+            if response is not None:
+                _set_session_cookie(response, token, request)
+            return True
+        return False
+
+    def record_view(session, user, event, device_id=None, *, token_hash: str | None = None):
+        now = clock()
+        if token_hash:
+            key = (token_hash, event, str(device_id or ""))
+            last_logged = view_audit_seen.get(key)
+            if last_logged is not None and timedelta(0) <= (now - last_logged) < VIEW_AUDIT_WINDOW:
+                return
+            if len(view_audit_seen) > 2000:
+                cutoff = now - VIEW_AUDIT_WINDOW
+                for k in [k for k, ts in view_audit_seen.items() if ts <= cutoff]:
+                    view_audit_seen.pop(k, None)
+            view_audit_seen[key] = now
+        audit(session, event, user.username, device_id)
+        session.commit()
+
+    def admin(request: Request, response: Response, session: Session = Depends(db)):
+        user, auth_session, token, now = _resolve_session(request, session)
+        if not auth_session or not user:
             deny(session, "admin_unauthenticated_request", "anonymous", "Developer login required", 401)
         if user.role != "DEVELOPER":
             deny(session, "admin_authorization_rejected", user.username, "Developer authorization required")
@@ -231,6 +283,7 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             if not hmac.compare_digest(digest(csrf, settings.pepper), auth_session.csrf_hash):
                 deny(session, "admin_csrf_rejected", user.username, "Invalid CSRF token")
             check_origin(request, session, user.username)
+        _maybe_renew_session(session, auth_session, token, now, request, response)
         return user, auth_session
 
     @router.post("/admin/login")
@@ -254,8 +307,7 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
                                  expires_at=clock() + timedelta(seconds=settings.session_seconds)))
         audit(session, "admin_login", user.username)
         session.commit()
-        is_secure = settings.vercel or request.url.scheme == "https"
-        response.set_cookie(settings.cookie_name, token, secure=is_secure, httponly=True, samesite="strict" if is_secure else "lax", max_age=settings.session_seconds, path="/admin")
+        _set_session_cookie(response, token, request)
         return {"csrf_token": csrf}
 
     @router.get("/admin/me")
@@ -299,15 +351,8 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
                 .outerjoin(Customer, License.customer_id == Customer.id)
                 .outerjoin(Alert, Alert.device_id == Device.id))
 
-    @router.get("/admin/devices")
-    def devices(offset: int = 0, limit: int = 100,
-                activity: Literal["all", "online", "recent", "recently_online", "offline"] = "all",
-                q: str = Query(default="", max_length=200),
-                status: Literal["all", "AUTHORIZED", "PENDING", "REVOKED", "EXPIRED", "LIMIT_REACHED", "NEW", "UNLINKED"] = "all",
-                license_id: uuid.UUID | None = None, auth=Depends(admin), session: Session = Depends(db)):
-        if offset < 0 or not 1 <= limit <= 500:
-            raise HTTPException(422, "Invalid pagination")
-        now = clock()
+    def _query_devices(session: Session, now: datetime, offset: int, limit: int,
+                       activity: str, q: str, status: str, license_id: uuid.UUID | None) -> dict:
         query = device_query()
         threshold = now - timedelta(seconds=settings.heartbeat_threshold)
         recent_threshold = now - timedelta(seconds=settings.recent_threshold)
@@ -340,22 +385,11 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             query = query.where(effective == status)
         total = session.scalar(select(func.count()).select_from(query.with_only_columns(Device.id).subquery()))
         rows = session.execute(query.order_by(Device.first_seen.desc(), Device.id).offset(offset).limit(limit)).all()
-        record_view(session, auth[0], "admin_devices_viewed")
         return {"heartbeat_threshold_seconds": settings.heartbeat_threshold, "recent_threshold_seconds": settings.recent_threshold,
                 "server_time": now.isoformat(), "total": total,
                 "devices": [device_record(d, l, c, a, now) for d, l, c, a in rows]}
 
-    @router.get("/admin/devices/{device_id}")
-    def device_details(device_id: uuid.UUID, auth=Depends(admin), session: Session = Depends(db)):
-        row = session.execute(device_query().where(Device.id == str(device_id))).first()
-        if not row:
-            raise HTTPException(404, "Device not found")
-        record_view(session, auth[0], "admin_device_details_viewed", str(device_id))
-        return device_record(*row, clock())
-
-    @router.get("/admin/summary")
-    def summary(auth=Depends(admin), session: Session = Depends(db)):
-        now = clock()
+    def _query_summary(session: Session, now: datetime) -> dict:
         shut_down_ids = shutdown_registry.active_shut_down_ids()
         def count(model, *conditions):
             return session.scalar(select(func.count()).select_from(model).where(*conditions))
@@ -373,24 +407,52 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         else:
             recently_online = count(Device, Device.last_seen >= now - timedelta(seconds=settings.recent_threshold),
                                     Device.last_seen < now - timedelta(seconds=settings.heartbeat_threshold))
-        result = {"total": total, "online": online, "offline": offline,
+        return {"total": total, "online": online, "offline": offline,
                 "recently_seen": recently_seen, "recently_online": recently_online,
                 "new_alerts": count(Alert, Alert.acknowledged_at.is_(None)), "revoked": count(Device, Device.status == "REVOKED"),
                 "active_licenses": count(License, License.status == "ACTIVE", License.expires_at > now),
                 "revoked_licenses": count(License, License.status == "DISABLED"),
                 "heartbeat_threshold_seconds": settings.heartbeat_threshold, "recent_threshold_seconds": settings.recent_threshold}
-        record_view(session, auth[0], "admin_summary_viewed")
+
+    def _query_alerts(session: Session) -> list[dict]:
+        rows = session.execute(select(Alert, Device, License, Customer).join(Device, Alert.device_id == Device.id)
+                .outerjoin(License, Device.license_id == License.id).outerjoin(Customer, License.customer_id == Customer.id)
+                .where(Alert.acknowledged_at.is_(None)).order_by(Alert.created_at.desc(), Alert.id).limit(500)).all()
+        return [{"id": a.id, "device_id": a.device_id, "created_at": utc(a.created_at).isoformat(),
+                 "first_seen": utc(d.first_seen).isoformat(), "customer": c.name if c else None,
+                 "license_id": d.license_id, "app_version": d.app_version, "acknowledged": False} for a, d, l, c in rows]
+
+    @router.get("/admin/devices")
+    def devices(offset: int = 0, limit: int = 100,
+                activity: Literal["all", "online", "recent", "recently_online", "offline"] = "all",
+                q: str = Query(default="", max_length=200),
+                status: Literal["all", "AUTHORIZED", "PENDING", "REVOKED", "EXPIRED", "LIMIT_REACHED", "NEW", "UNLINKED"] = "all",
+                license_id: uuid.UUID | None = None, auth=Depends(admin), session: Session = Depends(db)):
+        if offset < 0 or not 1 <= limit <= 500:
+            raise HTTPException(422, "Invalid pagination")
+        result = _query_devices(session, clock(), offset, limit, activity, q, status, license_id)
+        record_view(session, auth[0], "admin_devices_viewed", token_hash=auth[1].token_hash)
+        return result
+
+    @router.get("/admin/devices/{device_id}")
+    def device_details(device_id: uuid.UUID, auth=Depends(admin), session: Session = Depends(db)):
+        row = session.execute(device_query().where(Device.id == str(device_id))).first()
+        if not row:
+            raise HTTPException(404, "Device not found")
+        record_view(session, auth[0], "admin_device_details_viewed", str(device_id), token_hash=auth[1].token_hash)
+        return device_record(*row, clock())
+
+    @router.get("/admin/summary")
+    def summary(auth=Depends(admin), session: Session = Depends(db)):
+        result = _query_summary(session, clock())
+        record_view(session, auth[0], "admin_summary_viewed", token_hash=auth[1].token_hash)
         return result
 
     @router.get("/admin/alerts")
     def alerts(auth=Depends(admin), session: Session = Depends(db)):
-        rows = session.execute(select(Alert, Device, License, Customer).join(Device, Alert.device_id == Device.id)
-                .outerjoin(License, Device.license_id == License.id).outerjoin(Customer, License.customer_id == Customer.id)
-                .where(Alert.acknowledged_at.is_(None)).order_by(Alert.created_at.desc(), Alert.id).limit(500)).all()
-        record_view(session, auth[0], "admin_alerts_viewed")
-        return [{"id": a.id, "device_id": a.device_id, "created_at": utc(a.created_at).isoformat(),
-                 "first_seen": utc(d.first_seen).isoformat(), "customer": c.name if c else None,
-                 "license_id": d.license_id, "app_version": d.app_version, "acknowledged": False} for a, d, l, c in rows]
+        result = _query_alerts(session)
+        record_view(session, auth[0], "admin_alerts_viewed", token_hash=auth[1].token_hash)
+        return result
 
     @router.post("/admin/alerts/{alert_id}/acknowledge")
     def acknowledge(alert_id: uuid.UUID, auth=Depends(admin), session: Session = Depends(db)):
@@ -571,16 +633,12 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         condition = (Audit.device_id == device.id, Audit.event.in_(events))
         total = session.scalar(select(func.count()).select_from(Audit).where(*condition))
         rows = list(session.scalars(select(Audit).where(*condition).order_by(Audit.created_at.desc(), Audit.id).offset(offset).limit(limit)))
-        record_view(session, auth[0], "admin_device_history_viewed", device.id)
+        record_view(session, auth[0], "admin_device_history_viewed", device.id, token_hash=auth[1].token_hash)
         return {"device_id": device.id, "first_seen": utc(device.first_seen).isoformat(),
                 "first_activation": utc(device.first_activation).isoformat() if device.first_activation else None,
                 "total": total, "events": [{"event": a.event, "actor": a.actor, "reason": a.reason, "created_at": utc(a.created_at).isoformat()} for a in rows]}
 
-    @router.get("/admin/licenses")
-    def licenses(offset: int = 0, limit: int = 100, q: str = Query(default="", max_length=200),
-                 status: Literal["all", "ACTIVE", "REVOKED", "EXPIRED", "ARCHIVED"] = "all", auth=Depends(admin), session: Session = Depends(db)):
-        if offset < 0 or not 1 <= limit <= 500:
-            raise HTTPException(422, "Invalid pagination")
+    def _query_licenses(session: Session, now: datetime, offset: int, limit: int, q: str, status: str) -> dict:
         query = select(License, Customer).join(Customer, License.customer_id == Customer.id)
         if q.strip():
             query = query.where(or_(License.id.icontains(q.strip(), autoescape=True), Customer.name.icontains(q.strip(), autoescape=True)))
@@ -589,17 +647,25 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         elif status == "REVOKED":
             query = query.where(License.status == "DISABLED")
         elif status == "ACTIVE":
-            query = query.where(License.status == "ACTIVE", License.expires_at > clock())
+            query = query.where(License.status == "ACTIVE", License.expires_at > now)
         elif status == "EXPIRED":
-            query = query.where(License.status == "ACTIVE", License.expires_at <= clock())
+            query = query.where(License.status == "ACTIVE", License.expires_at <= now)
         rows = session.execute(query.order_by(License.id).offset(offset).limit(limit)).all()
         usage = dict(session.execute(select(Device.license_id, func.count()).where(Device.status == "AUTHORIZED").group_by(Device.license_id)).all())
         total = session.scalar(select(func.count()).select_from(query.with_only_columns(License.id).subquery()))
-        record_view(session, auth[0], "admin_licenses_viewed")
         return {"total": total, "licenses": [{"license_id": l.id, "customer_id": c.id, "customer": c.name,
-                 "status": "ARCHIVED" if l.status == "ARCHIVED" else ("REVOKED" if l.status == "DISABLED" else ("EXPIRED" if utc(l.expires_at) <= clock() else "ACTIVE")),
+                 "status": "ARCHIVED" if l.status == "ARCHIVED" else ("REVOKED" if l.status == "DISABLED" else ("EXPIRED" if utc(l.expires_at) <= now else "ACTIVE")),
                  "expires_at": utc(l.expires_at).isoformat(), "max_devices": l.max_devices,
                  "authorized_devices": usage.get(l.id, 0)} for l, c in rows]}
+
+    @router.get("/admin/licenses")
+    def licenses(offset: int = 0, limit: int = 100, q: str = Query(default="", max_length=200),
+                 status: Literal["all", "ACTIVE", "REVOKED", "EXPIRED", "ARCHIVED"] = "all", auth=Depends(admin), session: Session = Depends(db)):
+        if offset < 0 or not 1 <= limit <= 500:
+            raise HTTPException(422, "Invalid pagination")
+        result = _query_licenses(session, clock(), offset, limit, q, status)
+        record_view(session, auth[0], "admin_licenses_viewed", token_hash=auth[1].token_hash)
+        return result
 
     def license_action(license_id, body, auth, session, reactivate):
         if str(body.confirmed_license_id) != str(license_id):
@@ -773,7 +839,7 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         condition = or_(Audit.reason.icontains(str(license_id)), Audit.device_id.in_(select(Device.id).where(Device.license_id == str(license_id))))
         total = session.scalar(select(func.count()).select_from(Audit).where(condition))
         rows = list(session.scalars(select(Audit).where(condition).order_by(Audit.created_at.desc(), Audit.id).offset(offset).limit(limit)))
-        record_view(session, auth[0], "admin_license_history_viewed")
+        record_view(session, auth[0], "admin_license_history_viewed", token_hash=auth[1].token_hash)
         return {
             "license_id": license.id,
             "total": total,
@@ -836,12 +902,62 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             "status": "ACTIVE",
         }
 
-    @router.get("/admin/audit")
-    def audit_list(auth=Depends(admin), session: Session = Depends(db)):
+    def _query_audit(session: Session) -> list[dict]:
         rows = list(session.scalars(select(Audit).order_by(Audit.created_at.desc()).limit(200)))
-        record_view(session, auth[0], "admin_audit_viewed")
         return [{"event": a.event, "actor": a.actor, "device_id": a.device_id,
                  "reason": a.reason, "created_at": utc(a.created_at).isoformat()} for a in rows]
+
+    @router.get("/admin/audit")
+    def audit_list(auth=Depends(admin), session: Session = Depends(db)):
+        result = _query_audit(session)
+        record_view(session, auth[0], "admin_audit_viewed", token_hash=auth[1].token_hash)
+        return result
+
+    @router.get("/admin/dashboard-data")
+    def dashboard_data(
+        device_offset: int = 0,
+        device_limit: int = 20,
+        activity: Literal["all", "online", "recent", "recently_online", "offline"] = "all",
+        device_q: str = Query(default="", max_length=200),
+        device_status: Literal["all", "AUTHORIZED", "PENDING", "REVOKED", "EXPIRED", "LIMIT_REACHED", "NEW", "UNLINKED"] = "all",
+        license_id: uuid.UUID | None = None,
+        license_offset: int = 0,
+        license_limit: int = 20,
+        license_q: str = Query(default="", max_length=200),
+        license_status: Literal["all", "ACTIVE", "REVOKED", "EXPIRED", "ARCHIVED"] = "all",
+        network_limit: int = 24,
+        auth=Depends(admin),
+        session: Session = Depends(db),
+    ):
+        if (device_offset < 0 or not 1 <= device_limit <= 500
+                or license_offset < 0 or not 1 <= license_limit <= 500
+                or not 1 <= network_limit <= 500):
+            raise HTTPException(422, "Invalid pagination")
+        now = clock()
+        summary_data = _query_summary(session, now)
+        devices_data = _query_devices(session, now, device_offset, device_limit, activity, device_q, device_status, license_id)
+        licenses_data = _query_licenses(session, now, license_offset, license_limit, license_q, license_status)
+        alerts_data = _query_alerts(session)
+        audit_data = _query_audit(session)
+        if (device_offset == 0 and activity == "all" and device_status == "all"
+                and not device_q.strip() and license_id is None and device_limit == network_limit):
+            network_data = devices_data
+        else:
+            network_data = _query_devices(session, now, 0, network_limit, "all", "", "all", None)
+        record_view(session, auth[0], "admin_dashboard_data_viewed", token_hash=auth[1].token_hash)
+        return {
+            "me": {
+                "username": auth[0].username,
+                "csrf_token": auth[1].csrf_value,
+                "environment": settings.environment,
+            },
+            "summary": summary_data,
+            "devices": devices_data,
+            "licenses": licenses_data,
+            "alerts": alerts_data,
+            "audit": audit_data,
+            "network": network_data,
+        }
 
     static = Path(__file__).resolve().parents[1] / "frontend"
     @router.get("/")
@@ -849,9 +965,18 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         return RedirectResponse("/admin/sign-in", status_code=303)
 
     @router.get("/admin")
-    def dashboard(auth=Depends(admin), session: Session = Depends(db)):
-        record_view(session, auth[0], "admin_dashboard_viewed")
-        return FileResponse(static / "index.html")
+    def dashboard(request: Request, session: Session = Depends(db)):
+        user, auth_session, token, now = _resolve_session(request, session)
+        if not auth_session or not user:
+            return RedirectResponse("/admin/sign-in", status_code=303)
+        if user.role != "DEVELOPER":
+            deny(session, "admin_authorization_rejected", user.username, "Developer authorization required")
+        renewed = _maybe_renew_session(session, auth_session, token, now, request, response=None)
+        record_view(session, user, "admin_dashboard_viewed", token_hash=auth_session.token_hash)
+        resp = FileResponse(static / "index.html")
+        if renewed:
+            _set_session_cookie(resp, token, request)
+        return resp
 
     @router.get("/admin/sign-in")
     def signin():

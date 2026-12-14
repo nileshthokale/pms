@@ -1,6 +1,8 @@
 import os
+import shutil
 import sqlite3
 import sys
+import threading
 from datetime import datetime
 
 APP_DATA_DIR_NAME = "PharmacyManagementSystem"
@@ -126,6 +128,64 @@ def get_connection() -> sqlite3.Connection:
 
 
 _WAL_CONFIGURED_PATHS: set[str] = set()
+_SEED_INIT_LOCK = threading.Lock()
+
+
+def _bundled_seed_db_path() -> str | None:
+    """Return the bundled seed database path inside a frozen EXE, if present."""
+    if not getattr(sys, "frozen", False):
+        return None
+    candidates: list[str] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "seed", APP_DB_FILE_NAME))
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    candidates.append(os.path.join(exe_dir, "_internal", "seed", APP_DB_FILE_NAME))
+    candidates.append(os.path.join(exe_dir, "seed", APP_DB_FILE_NAME))
+    for cand in candidates:
+        if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+            return cand
+    return None
+
+
+def _ensure_frozen_seed_database(target_path: str) -> None:
+    """Copy the bundled seed database to ``target_path`` on first frozen launch.
+
+    Existing non-empty user databases are never overwritten.
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    if os.environ.get("PHARMACY_DB") or os.environ.get("PHARMACY_DB_PATH"):
+        return
+    if (
+        os.environ.get("PHARMACY_TEST_RELEASE") == "1"
+        or os.environ.get("PHARMACY_REQUIRE_EXISTING_DB") == "1"
+        or os.environ.get("PHARMACY_MODE", "").upper() == "PRODUCTION"
+    ):
+        return
+    with _SEED_INIT_LOCK:
+        if os.path.isfile(target_path) and os.path.getsize(target_path) > 0:
+            return
+        seed_path = _bundled_seed_db_path()
+        if not seed_path:
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
+        for sidecar in (f"{target_path}-wal", f"{target_path}-shm"):
+            if os.path.exists(sidecar):
+                try:
+                    os.remove(sidecar)
+                except OSError:
+                    pass
+        tmp_path = f"{target_path}.seed.tmp"
+        try:
+            shutil.copyfile(seed_path, tmp_path)
+            os.replace(tmp_path, target_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
 
 def _open_connection() -> sqlite3.Connection:
@@ -154,6 +214,7 @@ def _open_connection() -> sqlite3.Connection:
         )
     abs_path = os.path.abspath(db_path)
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    _ensure_frozen_seed_database(abs_path)
     existed_before = os.path.isfile(abs_path) and os.path.getsize(abs_path) > 0
     norm_key = os.path.normcase(abs_path)
     conn = sqlite3.connect(db_path, factory=_LicensedConnection)

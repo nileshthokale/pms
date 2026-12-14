@@ -21,14 +21,20 @@ def license_action(env, action, *, headers=None, **changes):
 
 
 def test_admin_login_and_protected_super_admin_data(env):
-    for path in ["/admin", "/admin/licenses", "/admin/devices", "/admin/summary", "/admin/alerts", "/admin/audit"]:
-        assert env["api"].get(path).status_code == 401
+    unauth_page = env["api"].get("/admin", follow_redirects=False)
+    assert unauth_page.status_code == 303
+    assert unauth_page.headers["location"] == "/admin/sign-in"
+    for path in ["/admin/me", "/admin/licenses", "/admin/devices", "/admin/summary", "/admin/alerts", "/admin/audit", "/admin/dashboard-data"]:
+        resp = env["api"].get(path)
+        assert resp.status_code == 401
+        assert isinstance(resp.json().get("detail"), str)
     assert env["api"].get("/admin/sign-in").status_code == 200
     headers = admin_login(env)
     assert env["api"].get("/admin").status_code == 200
     assert env["api"].get("/admin/licenses").json()["licenses"][0]["license_id"] == env["license_id"]
     assert env["api"].post("/admin/logout", headers=headers, json={}).status_code == 200
     assert env["api"].get("/admin/summary").status_code == 401
+    assert env["api"].get("/admin", follow_redirects=False).status_code == 303
 
 
 def test_new_device_online_offline_and_activation_history(activated):
@@ -864,6 +870,142 @@ def test_device_deletion_terminates_offline_grace_and_locks_client(env):
     assert val_reactivated.allowed is True
     assert val_reactivated.status == "AUTHORIZED"
     assert client.decision().allowed is True
+
+
+def test_admin_page_redirects_when_unauthenticated_or_expired_and_api_returns_401(env):
+    # Unauthenticated GET /admin -> 303 redirect to /admin/sign-in
+    r_anon = env["api"].get("/admin", follow_redirects=False)
+    assert r_anon.status_code == 303 and r_anon.headers["location"] == "/admin/sign-in"
+
+    # Unauthenticated API /admin/me -> 401 JSON
+    r_me = env["api"].get("/admin/me")
+    assert r_me.status_code == 401
+    assert r_me.json() == {"detail": "Developer login required"}
+
+    # Login -> GET /admin returns 200 HTML
+    admin_login(env)
+    r_authed = env["api"].get("/admin", follow_redirects=False)
+    assert r_authed.status_code == 200
+    assert "text/html" in r_authed.headers.get("content-type", "")
+
+    # Expired session -> GET /admin redirects 303, /admin/me returns 401 JSON
+    env["clock"].advance(env["settings"].session_seconds + 1)
+    r_expired = env["api"].get("/admin", follow_redirects=False)
+    assert r_expired.status_code == 303 and r_expired.headers["location"] == "/admin/sign-in"
+    assert env["api"].get("/admin/me").status_code == 401
+
+
+def test_dashboard_data_returns_all_five_sections_and_supports_filters(activated):
+    env = activated
+    admin_login(env)
+    resp = env["api"].get("/admin/dashboard-data")
+    assert resp.status_code == 200
+    data = resp.json()
+    for section in ("summary", "devices", "licenses", "alerts", "audit"):
+        assert section in data
+    assert data["me"]["username"] == "developer"
+    assert data["summary"]["total"] == 1
+    assert data["devices"]["total"] == 1
+    assert data["licenses"]["total"] == 1
+    assert len(data["alerts"]) == 1
+    assert isinstance(data["audit"], list) and len(data["audit"]) >= 1
+    assert data["network"]["total"] == 1
+
+    # Filter params work equivalently to individual endpoints
+    filtered = env["api"].get(
+        "/admin/dashboard-data",
+        params={"device_q": "no-such-pharmacy", "license_status": "REVOKED"},
+    )
+    assert filtered.status_code == 200
+    fdata = filtered.json()
+    assert fdata["devices"]["total"] == 0
+    assert fdata["licenses"]["total"] == 0
+    assert fdata["network"]["total"] == 1  # network roster stays unfiltered
+
+
+def test_view_audit_throttling_and_mutation_audits(activated):
+    env = activated
+    headers = admin_login(env)
+
+    with env["app"].state.sessions() as session:
+        before_views = len(list(session.scalars(
+            select(Audit).where(Audit.event == "admin_dashboard_data_viewed")
+        )))
+    assert before_views == 0
+
+    # Multiple polls inside 5 minutes write only 1 view-audit row
+    for _ in range(5):
+        assert env["api"].get("/admin/dashboard-data").status_code == 200
+        env["clock"].advance(30)
+
+    with env["app"].state.sessions() as session:
+        after_burst = len(list(session.scalars(
+            select(Audit).where(Audit.event == "admin_dashboard_data_viewed")
+        )))
+    assert after_burst == 1
+
+    # Advancing past 5 minutes lets the next poll write 1 more row
+    env["clock"].advance(200)  # total elapsed since first view = 350s > 300s
+    assert env["api"].get("/admin/dashboard-data").status_code == 200
+    with env["app"].state.sessions() as session:
+        after_window = len(list(session.scalars(
+            select(Audit).where(Audit.event == "admin_dashboard_data_viewed")
+        )))
+    assert after_window == 2
+
+    # Mutations and denied calls are NEVER throttled
+    assert env["api"].post(
+        f"/admin/devices/{env['client'].state['device_id']}/revoke",
+        headers={},
+        json={"confirm": True, "confirmed_device_id": env["client"].state["device_id"], "reason": "No CSRF"},
+    ).status_code == 403
+    assert change_device(env, "revoke").status_code == 200
+    assert change_device(env, "reactivate").status_code == 200
+    with env["app"].state.sessions() as session:
+        csrf_denied = len(list(session.scalars(select(Audit).where(Audit.event == "admin_csrf_rejected"))))
+        revoked = len(list(session.scalars(select(Audit).where(Audit.event == "device_revoked"))))
+        reactivated = len(list(session.scalars(select(Audit).where(Audit.event == "device_reactivated"))))
+    assert csrf_denied == 1 and revoked == 1 and reactivated == 1
+
+
+def test_sliding_session_renewal_extends_expiry_and_resets_cookie(env):
+    from license_server.models import AdminSession
+
+    admin_login(env)
+    sess_seconds = env["settings"].session_seconds
+    with env["app"].state.sessions() as session:
+        row = session.scalar(select(AdminSession))
+        initial_expiry = utc(row.expires_at)
+
+    # Before half-life: no renewal and no Set-Cookie header
+    env["clock"].advance(sess_seconds // 2 - 60)
+    r_early = env["api"].get("/admin/me")
+    assert r_early.status_code == 200
+    assert "set-cookie" not in {k.lower() for k in r_early.headers.keys()}
+    with env["app"].state.sessions() as session:
+        row = session.scalar(select(AdminSession))
+        assert utc(row.expires_at) == initial_expiry
+
+    # Within half-life (expires_at - now <= session_seconds / 2): extends expiry and re-sets cookie
+    env["clock"].advance(120)
+    r_renew = env["api"].get("/admin/me")
+    assert r_renew.status_code == 200
+    cookie_hdr = r_renew.headers.get("set-cookie", "")
+    assert f"{env['settings'].cookie_name}=" in cookie_hdr
+    assert "HttpOnly" in cookie_hdr
+    assert "Path=/admin" in cookie_hdr
+    assert f"Max-Age={sess_seconds}" in cookie_hdr
+
+    expected_expiry = env["clock"].now() + timedelta(seconds=sess_seconds)
+    with env["app"].state.sessions() as session:
+        row = session.scalar(select(AdminSession))
+        assert utc(row.expires_at) == expected_expiry
+
+    # Also verify GET /admin renews and returns Set-Cookie on the HTML FileResponse
+    env["clock"].advance(sess_seconds // 2 + 60)
+    r_page = env["api"].get("/admin", follow_redirects=False)
+    assert r_page.status_code == 200
+    assert f"{env['settings'].cookie_name}=" in r_page.headers.get("set-cookie", "")
 
 
 

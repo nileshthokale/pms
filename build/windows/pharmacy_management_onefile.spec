@@ -5,13 +5,21 @@ Generates a single standalone executable (--onefile) containing:
 - Application source code and dependencies (PySide6, openpyxl, etc.)
 - All screens, database, and UI submodules
 - Production licensing configuration
-- No bundled database (uses external/runtime user database)
+- Pre-populated read-only seed database (``seed/pharmacy.db``) copied to
+  ``%LOCALAPPDATA%\\PharmacyManagementSystem\\pharmacy.db`` on first launch
 """
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
 PROJECT_ROOT = Path(SPECPATH).resolve().parent.parent
+SEED_DB = PROJECT_ROOT / "build" / "seed" / "pharmacy.db"
+if not SEED_DB.is_file() or SEED_DB.stat().st_size == 0:
+    raise SystemExit(
+        f"[BUILD] Seed database snapshot not found or empty: {SEED_DB}\n"
+        "Create a clean SQLite backup snapshot of data/pharmacy.db before building."
+    )
+
 APP_NAME = "PharmacyManagement"
 block_cipher = None
 
@@ -21,6 +29,7 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(PROJECT_ROOT / "licensing" / "config.json"), "licensing"),
+        (str(SEED_DB), "seed"),
     ],
     hiddenimports=[
         "PySide6.QtPrintSupport",

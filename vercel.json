@@ -3,6 +3,7 @@
   "framework": "fastapi",
   "installCommand": "python -m pip install -r license_server/requirements.txt",
   "buildCommand": "python -m super_admin.backend.build_frontend",
+  "regions": ["sin1"],
   "functions": {
     "super_admin/backend/app.py": {
       "maxDuration": 30,

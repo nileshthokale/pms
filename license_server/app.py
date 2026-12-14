@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import ipaddress
+import os
 import socket
 import sys
 import uuid
@@ -11,8 +12,9 @@ from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, QueuePool
 from starlette.requests import ClientDisconnect
 
 from licensing.protocol import AUDIENCE, ISSUER, OFFLINE_SECONDS, sign_license
@@ -140,10 +142,25 @@ def create_app(settings=None, *, engine=None, clock=utcnow):
     if engine is None:
         if not settings.database_url.startswith("postgresql+psycopg://"):
             raise ValueError("Production requires PostgreSQL")
-        engine = create_engine(settings.database_url, pool_pre_ping=True,
-                               poolclass=NullPool if settings.vercel else None,
-                               connect_args={"connect_timeout": 5})
-    ensure_schema_compatibility(engine)
+        db_host = (make_url(settings.database_url).host or "").lower()
+        if "-pooler" in db_host:
+            engine = create_engine(
+                settings.database_url,
+                poolclass=NullPool,
+                connect_args={"connect_timeout": 5},
+            )
+        else:
+            engine = create_engine(
+                settings.database_url,
+                poolclass=QueuePool,
+                pool_size=1,
+                max_overflow=2,
+                pool_recycle=300,
+                pool_pre_ping=True,
+                connect_args={"connect_timeout": 5},
+            )
+    if os.environ.get("LICENSE_RUN_SCHEMA_COMPAT") == "1":
+        ensure_schema_compatibility(engine)
     sessions = sessionmaker(engine, expire_on_commit=False)
     shutdown_registry = ShutdownRegistry()
     app = FastAPI(title="Pharmacy Device Licensing", docs_url=None, redoc_url=None, openapi_url=None)

@@ -1,7 +1,7 @@
 """Central schema only; independent from the local pharmacy SQLite schema."""
 from datetime import datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -40,7 +40,7 @@ class Device(Base):
     last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     revision: Mapped[int] = mapped_column(Integer, default=0)
     ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
-    device_info: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    device_info: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
 
 
 class Alert(Base):

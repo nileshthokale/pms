@@ -10,7 +10,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, QueuePool
 
 from license_server.models import Base
 from license_server.settings import Settings
@@ -46,15 +46,41 @@ def test_vercel_manifest_and_server_only_dependencies():
 
 
 def test_vercel_environment_signing_secret_and_connection_pool(env,monkeypatch):
+    import license_server.app as app_mod
+
     configure_vercel(monkeypatch,env)
-    settings = Settings.from_env()
-    assert settings.vercel and settings.cookie_name == "license_admin_production"
-    assert settings.admin_origin == "https://deployment.example.test"
-    assert settings.private_key.public_key().public_bytes_raw() == env["key"].public_key().public_bytes_raw()
-    from license_server.app import create_app
-    app = create_app(settings)
-    assert isinstance(app.state.engine.pool,NullPool)
-    app.state.engine.dispose()  # factory creates no network connection or migration
+    monkeypatch.delenv("LICENSE_RUN_SCHEMA_COMPAT", raising=False)
+    schema_calls = []
+    monkeypatch.setattr(app_mod, "ensure_schema_compatibility", lambda eng: schema_calls.append(eng))
+
+    # 1. Non-pooler host -> QueuePool(pool_size=1, max_overflow=2, pool_recycle=300, pre_ping=True)
+    settings_direct = Settings.from_env()
+    assert settings_direct.vercel and settings_direct.cookie_name == "license_admin_production"
+    assert settings_direct.admin_origin == "https://deployment.example.test"
+    assert settings_direct.private_key.public_key().public_bytes_raw() == env["key"].public_key().public_bytes_raw()
+    app_direct = app_mod.create_app(settings_direct)
+    assert isinstance(app_direct.state.engine.pool, QueuePool)
+    assert app_direct.state.engine.pool.size() == 1
+    assert app_direct.state.engine.pool._max_overflow == 2
+    assert app_direct.state.engine.pool._recycle == 300
+    assert app_direct.state.engine.pool._pre_ping is True
+    assert schema_calls == []  # default off on Vercel (no cold-start DDL)
+    app_direct.state.engine.dispose()
+
+    # 2. Host containing "-pooler" -> NullPool with pre_ping disabled
+    monkeypatch.setenv("LICENSE_DATABASE_URL", "postgresql+psycopg://test:password@preview-db-pooler.example.test/licensing_test?sslmode=require")
+    settings_pooler = Settings.from_env()
+    app_pooler = app_mod.create_app(settings_pooler)
+    assert isinstance(app_pooler.state.engine.pool, NullPool)
+    assert app_pooler.state.engine.pool._pre_ping is False
+    assert schema_calls == []
+    app_pooler.state.engine.dispose()
+
+    # 3. Guarded DDL runs only when LICENSE_RUN_SCHEMA_COMPAT=1
+    monkeypatch.setenv("LICENSE_RUN_SCHEMA_COMPAT", "1")
+    app_compat = app_mod.create_app(settings_pooler)
+    assert len(schema_calls) == 1
+    app_compat.state.engine.dispose()
 
 
 @pytest.mark.parametrize("name,value", [

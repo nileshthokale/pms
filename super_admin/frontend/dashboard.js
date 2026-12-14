@@ -483,6 +483,7 @@ const BASE_RETRY_DELAY = 2000;
 const MAX_RETRIES = 5;
 let pollTimer = null;
 let retryCount = 0;
+let consecutiveFailures = 0;
 let isRefreshing = false;
 let queuedRefresh = false;
 
@@ -517,28 +518,37 @@ async function refresh() {
   const version = ++refreshVersion;
   el('refresh').disabled = true;
   el('refresh').setAttribute('aria-busy', 'true');
-  el('error').textContent = '';
 
-  const deviceParams = new URLSearchParams({offset, limit: pageSize, activity: el('activity').value, status: el('device-status').value, q: el('device-search').value});
-  const licenseParams = new URLSearchParams({offset: licenseOffset, limit: pageSize, status: el('license-status').value, q: el('license-search').value});
+  const params = new URLSearchParams({
+    device_offset: offset,
+    device_limit: pageSize,
+    activity: el('activity').value,
+    device_status: el('device-status').value,
+    device_q: el('device-search').value,
+    license_offset: licenseOffset,
+    license_limit: pageSize,
+    license_status: el('license-status').value,
+    license_q: el('license-search').value,
+    network_limit: networkLimit,
+  });
 
   try {
-    if (!csrf) {
-      const me = await api('/me');
-      csrf = me.csrf_token;
-      el('user').textContent = me.username;
-      el('environment').textContent = me.environment;
-    }
-    const [summary, devices, licenses, alerts, audit, network] = await Promise.all([
-      api('/summary'),
-      api('/devices?' + deviceParams),
-      api('/licenses?' + licenseParams),
-      api('/alerts'),
-      api('/audit'),
-      api(`/devices?limit=${networkLimit}`)
-    ]);
+    const data = await api('/dashboard-data?' + params);
 
     if (version !== refreshVersion) return;
+
+    if (data.me) {
+      csrf = data.me.csrf_token || csrf;
+      if (data.me.username) el('user').textContent = data.me.username;
+      if (data.me.environment) el('environment').textContent = data.me.environment;
+    }
+
+    const summary = data.summary;
+    const devices = data.devices;
+    const licenses = data.licenses;
+    const alerts = data.alerts;
+    const audit = data.audit;
+    const network = data.network || devices;
 
     heartbeatThreshold = summary.heartbeat_threshold_seconds || 900;
     recentThreshold = summary.recent_threshold_seconds || 86400;
@@ -568,6 +578,8 @@ async function refresh() {
 
     lastSync = new Date();
     retryCount = 0;
+    consecutiveFailures = 0;
+    el('error').textContent = '';
     el('last-sync').textContent = 'Synced ' + lastSync.toLocaleTimeString(undefined, {hour:'2-digit', minute:'2-digit'});
     connection('', 'API reachable');
     el('connection').title = 'Last successful API sync: ' + lastSync.toLocaleString();
@@ -585,11 +597,16 @@ async function refresh() {
 
     scheduleNextPoll(POLL_INTERVAL);
   } catch (error) {
-    el('error').textContent = error.message;
-    connection('disconnected', 'Sync unavailable');
-    if (!lastSync) {
-      el('scene-loading').textContent = 'Device data unavailable. Refresh to retry.';
-      el('scene-state').textContent = 'Waiting for API data';
+    consecutiveFailures += 1;
+    if (consecutiveFailures >= 2) {
+      el('error').textContent = error.message;
+      connection('disconnected', 'Sync unavailable');
+      if (!lastSync) {
+        el('scene-loading').textContent = 'Device data unavailable. Refresh to retry.';
+        el('scene-state').textContent = 'Waiting for API data';
+      }
+    } else if (!lastSync) {
+      connection('pending', 'Connecting…');
     }
     if (retryCount < MAX_RETRIES) {
       const delay = Math.min(BASE_RETRY_DELAY * Math.pow(2, retryCount), POLL_INTERVAL);
