@@ -47,6 +47,7 @@ export function setStoredSession(
       device_id: meta.device_id,
       device_name: meta.device_name,
       shop_name: meta.shop_name,
+      ...(meta.status ? { status: meta.status } : {}),
     })
   );
 }
@@ -60,10 +61,16 @@ export function getStoredDeviceMeta(
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredDeviceMeta>;
     if (!parsed || typeof parsed !== 'object') return null;
+    const rawStatus = parsed.status;
+    const status =
+      rawStatus === 'pending' || rawStatus === 'approved' || rawStatus === 'revoked'
+        ? rawStatus
+        : undefined;
     return {
       device_id: String(parsed.device_id || ''),
       device_name: String(parsed.device_name || ''),
       shop_name: String(parsed.shop_name || ''),
+      ...(status ? { status } : {}),
     };
   } catch {
     return null;
@@ -80,12 +87,14 @@ export function updateStoredDeviceMeta(
     device_name: '',
     shop_name: '',
   };
+  const nextStatus = patch.status ?? current.status;
   storage.setItem(
     STORAGE_KEYS.DEVICE_META,
     JSON.stringify({
       device_id: patch.device_id ?? current.device_id,
       device_name: patch.device_name ?? current.device_name,
       shop_name: patch.shop_name ?? current.shop_name,
+      ...(nextStatus ? { status: nextStatus } : {}),
     })
   );
 }

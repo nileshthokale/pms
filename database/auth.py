@@ -140,6 +140,7 @@ def _validate_role(role: str) -> str:
 
 def _audit(username: str, action: str, success: bool, details: str = "") -> None:
     conn = get_connection()
+    conn._suppress_sync_notify = True
     try:
         conn.execute("INSERT INTO auth_audit_log (timestamp, username, action, success, details) VALUES (?, ?, ?, ?, ?)", (_now(), username, action, int(success), details))
         conn.commit()
@@ -209,6 +210,7 @@ def authenticate(username: str, password: str) -> dict[str, Any] | None:
         _audit(username.strip(), "login", False, "invalid credentials or inactive account")
         return None
     conn = get_connection()
+    conn._suppress_sync_notify = True
     try:
         conn.execute("UPDATE app_users SET last_login_at = ?, updated_at = ? WHERE id = ?", (_now(), _now(), user["id"]))
         conn.commit()

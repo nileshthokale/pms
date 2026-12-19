@@ -9,6 +9,7 @@ import {
 import type { Lang, PartyType, StockFilter, SummaryResponse } from '../types';
 import { t } from '../i18n/translations';
 import { formatINR, formatNumberIN } from '../utils/format';
+import { SkeletonList } from '../components/SkeletonList';
 import { EmptySnapshotCard, SyncStatusBar } from '../components/SyncStatusBar';
 
 interface HomeScreenProps {
@@ -49,7 +50,9 @@ export function HomeScreen({
         onRetry={onRefresh}
       />
 
-      {!loading && data && !hasSnapshot ? (
+      {loading && !data ? (
+        <SkeletonList variant="home" />
+      ) : !loading && data && !hasSnapshot ? (
         <EmptySnapshotCard lang={lang} onRefresh={onRefresh} />
       ) : (
         <>

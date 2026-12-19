@@ -1,7 +1,7 @@
 """Central schema only; independent from the local pharmacy SQLite schema."""
 from datetime import datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, JSON, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -89,7 +89,10 @@ class Audit(Base):
 
 class MobileDevice(Base):
     __tablename__ = "mobile_devices"
-    __table_args__ = (CheckConstraint("status IN ('pending', 'approved', 'revoked')"),)
+    __table_args__ = (
+        CheckConstraint("status IN ('pending', 'approved', 'revoked')"),
+        Index("ix_mobile_devices_license_status", "license_id", "status"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     license_id: Mapped[str] = mapped_column(ForeignKey("licenses.id"), index=True, nullable=False)
     device_name: Mapped[str] = mapped_column(String(120), default="")

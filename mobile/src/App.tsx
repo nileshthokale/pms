@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown, Clock, RefreshCw } from 'lucide-react';
+import { AUTO_REFRESH_INTERVAL_MS, LIST_PAGE_SIZE } from './config';
 import {
   ApiError,
   getOwnerBills,
@@ -66,6 +67,19 @@ function emptyResource<T>(): ResourceState<T> {
   };
 }
 
+function cachedResource<T>(cacheKey: string): ResourceState<T> {
+  if (!getStoredToken()) return emptyResource<T>();
+  const cached = readEndpointCache<T>(cacheKey);
+  if (!cached) return emptyResource<T>();
+  return {
+    data: cached.data,
+    loading: false,
+    fromCache: true,
+    cachedAt: cached.cachedAt,
+    error: null,
+  };
+}
+
 export function App() {
   const [lang, setLang] = useState<Lang>(() => getStoredLang());
   const strings = t(lang);
@@ -78,8 +92,11 @@ export function App() {
   const [authView, setAuthView] = useState<AuthView>(() => {
     const initialToken = getStoredToken();
     if (!initialToken) return 'login';
-    // If summary cache already exists, open approved immediately (still verifies /owner/status in background)
-    if (readEndpointCache<SummaryResponse>('summary')) return 'approved';
+    // Saved approved session or cached summary opens Home immediately (still verifies /owner/status in background)
+    const meta = getStoredDeviceMeta();
+    if (readEndpointCache<SummaryResponse>('summary') || meta?.status === 'approved') {
+      return 'approved';
+    }
     return 'checking';
   });
 
@@ -105,18 +122,23 @@ export function App() {
     'all'
   );
 
-  // Endpoint states
+  // Endpoint states (pre-hydrated synchronously from local cache for instant open)
   const [summaryState, setSummaryState] = useState<ResourceState<SummaryResponse>>(
-    () => emptyResource()
+    () => cachedResource<SummaryResponse>('summary')
   );
   const [stockState, setStockState] = useState<ResourceState<StockResponse>>(
-    () => emptyResource()
+    () => cachedResource<StockResponse>('stock_all_')
   );
   const [udhariState, setUdhariState] =
-    useState<ResourceState<OutstandingResponse>>(() => emptyResource());
+    useState<ResourceState<OutstandingResponse>>(
+      () => cachedResource<OutstandingResponse>('outstanding_all_')
+    );
   const [billsState, setBillsState] = useState<ResourceState<BillsResponse>>(
-    () => emptyResource()
+    () => cachedResource<BillsResponse>('bills_all_')
   );
+  const [stockLoadingMore, setStockLoadingMore] = useState(false);
+  const [billsLoadingMore, setBillsLoadingMore] = useState(false);
+  const lastAutoRefreshRef = useRef<number>(0);
 
   const scrollContainerRef = useRef<HTMLElement | null>(null);
 
@@ -165,15 +187,19 @@ export function App() {
     getOwnerStatus(token)
       .then((st) => {
         if (cancelled) return;
+        const resolvedStatus =
+          st.status === 'approved' || st.status === 'revoked' ? st.status : 'pending';
         updateStoredDeviceMeta({
           device_id: st.device_id,
           device_name: st.device_name,
           shop_name: st.shop_name,
+          status: resolvedStatus,
         });
         setDeviceMeta((prev) => ({
           device_id: st.device_id || prev?.device_id || '',
           device_name: st.device_name || prev?.device_name || '',
           shop_name: st.shop_name || prev?.shop_name || '',
+          status: resolvedStatus,
         }));
 
         if (!st.license_valid) {
@@ -246,30 +272,64 @@ export function App() {
     }
   }, [token, handleApiError, strings.loadErrorTitle]);
 
-  const loadStock = useCallback(async () => {
+  const loadStock = useCallback(async (offset = 0, append = false) => {
     if (!token) return;
-    setStockState((prev) => ({ ...prev, loading: true, error: null }));
+    if (append) {
+      setStockLoadingMore(true);
+    } else {
+      setStockState((prev) => ({ ...prev, loading: true, error: null }));
+    }
     try {
       const res = await getOwnerStock(token, {
         q: debouncedStockSearch,
         filter: stockFilter,
+        limit: LIST_PAGE_SIZE,
+        offset,
       });
-      setStockState({
-        data: res.data,
-        loading: false,
-        fromCache: res.fromCache,
-        cachedAt: res.cachedAt,
-        error: null,
+      setStockState((prev) => {
+        if (append && prev.data) {
+          return {
+            data: {
+              ...res.data,
+              items: [...prev.data.items, ...res.data.items],
+            },
+            loading: false,
+            fromCache: res.fromCache,
+            cachedAt: res.cachedAt,
+            error: null,
+          };
+        }
+        return {
+          data: res.data,
+          loading: false,
+          fromCache: res.fromCache,
+          cachedAt: res.cachedAt,
+          error: null,
+        };
       });
     } catch (err) {
       if (handleApiError(err)) return;
-      setStockState((prev) => ({
-        ...prev,
-        loading: false,
-        error: err instanceof Error ? err.message : strings.loadErrorTitle,
-      }));
+      if (!append) {
+        setStockState((prev) => ({
+          ...prev,
+          loading: false,
+          error: err instanceof Error ? err.message : strings.loadErrorTitle,
+        }));
+      }
+    } finally {
+      if (append) {
+        setStockLoadingMore(false);
+      }
     }
   }, [token, debouncedStockSearch, stockFilter, handleApiError, strings.loadErrorTitle]);
+
+  const loadMoreStock = useCallback(() => {
+    if (stockLoadingMore || stockState.loading) return;
+    const currentLen = stockState.data?.items.length || 0;
+    const total = stockState.data?.total || 0;
+    if (currentLen >= total) return;
+    void loadStock(currentLen, true);
+  }, [loadStock, stockLoadingMore, stockState.loading, stockState.data]);
 
   const loadUdhari = useCallback(async () => {
     if (!token) return;
@@ -296,30 +356,64 @@ export function App() {
     }
   }, [token, debouncedUdhariSearch, handleApiError, strings.loadErrorTitle]);
 
-  const loadBills = useCallback(async () => {
+  const loadBills = useCallback(async (offset = 0, append = false) => {
     if (!token) return;
-    setBillsState((prev) => ({ ...prev, loading: true, error: null }));
+    if (append) {
+      setBillsLoadingMore(true);
+    } else {
+      setBillsState((prev) => ({ ...prev, loading: true, error: null }));
+    }
     try {
       const res = await getOwnerBills(token, {
         q: debouncedBillsSearch,
         saleType: billsSaleType,
+        limit: LIST_PAGE_SIZE,
+        offset,
       });
-      setBillsState({
-        data: res.data,
-        loading: false,
-        fromCache: res.fromCache,
-        cachedAt: res.cachedAt,
-        error: null,
+      setBillsState((prev) => {
+        if (append && prev.data) {
+          return {
+            data: {
+              ...res.data,
+              bills: [...prev.data.bills, ...res.data.bills],
+            },
+            loading: false,
+            fromCache: res.fromCache,
+            cachedAt: res.cachedAt,
+            error: null,
+          };
+        }
+        return {
+          data: res.data,
+          loading: false,
+          fromCache: res.fromCache,
+          cachedAt: res.cachedAt,
+          error: null,
+        };
       });
     } catch (err) {
       if (handleApiError(err)) return;
-      setBillsState((prev) => ({
-        ...prev,
-        loading: false,
-        error: err instanceof Error ? err.message : strings.loadErrorTitle,
-      }));
+      if (!append) {
+        setBillsState((prev) => ({
+          ...prev,
+          loading: false,
+          error: err instanceof Error ? err.message : strings.loadErrorTitle,
+        }));
+      }
+    } finally {
+      if (append) {
+        setBillsLoadingMore(false);
+      }
     }
   }, [token, debouncedBillsSearch, billsSaleType, handleApiError, strings.loadErrorTitle]);
+
+  const loadMoreBills = useCallback(() => {
+    if (billsLoadingMore || billsState.loading) return;
+    const currentLen = billsState.data?.bills.length || 0;
+    const total = billsState.data?.total || 0;
+    if (currentLen >= total) return;
+    void loadBills(currentLen, true);
+  }, [loadBills, billsLoadingMore, billsState.loading, billsState.data]);
 
   // Fetch when approved or when tab/filters change
   useEffect(() => {
@@ -377,6 +471,43 @@ export function App() {
     handleApiError,
   ]);
 
+  const refreshRef = useRef(refreshActiveTab);
+  useEffect(() => {
+    refreshRef.current = refreshActiveTab;
+  }, [refreshActiveTab]);
+
+  // Auto-refresh every 30s while open and immediately on foreground / reconnect
+  useEffect(() => {
+    if (authView !== 'approved' || !token) return;
+    const triggerAutoRefresh = (minGapMs: number) => {
+      const now = Date.now();
+      if (now - lastAutoRefreshRef.current < minGapMs) return;
+      lastAutoRefreshRef.current = now;
+      void refreshRef.current();
+    };
+    const intervalId = window.setInterval(
+      () => triggerAutoRefresh(AUTO_REFRESH_INTERVAL_MS - 1000),
+      AUTO_REFRESH_INTERVAL_MS
+    );
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        triggerAutoRefresh(2000);
+      }
+    };
+    const onFocus = () => triggerAutoRefresh(2000);
+    const onOnline = () => triggerAutoRefresh(1000);
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [authView, token]);
+
   const {
     pullDistance,
     isRefreshing,
@@ -389,10 +520,13 @@ export function App() {
 
   // Auth transitions
   const handleConnected = (resp: ConnectResponse, usedDeviceName: string) => {
+    const resolvedStatus =
+      resp.status === 'approved' || resp.status === 'revoked' ? resp.status : 'pending';
     const meta: StoredDeviceMeta = {
       device_id: resp.device_id,
       device_name: usedDeviceName,
       shop_name: resp.shop_name || '',
+      status: resolvedStatus,
     };
     setStoredSession(resp.mobile_token, meta);
     setToken(resp.mobile_token);
@@ -411,6 +545,7 @@ export function App() {
       device_id: st.device_id || deviceMeta?.device_id || '',
       device_name: st.device_name || deviceMeta?.device_name || '',
       shop_name: st.shop_name || deviceMeta?.shop_name || '',
+      status: 'approved',
     };
     updateStoredDeviceMeta(meta);
     setDeviceMeta(meta);
@@ -602,6 +737,11 @@ export function App() {
             onFilterChange={setStockFilter}
             data={stockState.data}
             loading={stockState.loading}
+            loadingMore={stockLoadingMore}
+            hasMore={Boolean(
+              stockState.data && stockState.data.items.length < stockState.data.total
+            )}
+            onLoadMore={loadMoreStock}
             fromCache={stockState.fromCache}
             cachedAt={stockState.cachedAt}
             error={stockState.error}
@@ -638,6 +778,11 @@ export function App() {
             onSaleTypeChange={setBillsSaleType}
             data={billsState.data}
             loading={billsState.loading}
+            loadingMore={billsLoadingMore}
+            hasMore={Boolean(
+              billsState.data && billsState.data.bills.length < billsState.data.total
+            )}
+            onLoadMore={loadMoreBills}
             fromCache={billsState.fromCache}
             cachedAt={billsState.cachedAt}
             error={billsState.error}

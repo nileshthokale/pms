@@ -187,8 +187,9 @@ class PartyWiseReportPage(QWidget):
 
         search_btn = QPushButton("Search")
         search_btn.setStyleSheet(_BTN_PRIMARY)
-        search_btn.clicked.connect(self._on_generate)
+        search_btn.clicked.connect(self._on_generate_async)
         row1.addWidget(search_btn)
+        self._search_btn = search_btn
 
         clear_btn = QPushButton("Clear")
         clear_btn.setStyleSheet(_BTN_SECONDARY)
@@ -288,6 +289,8 @@ class PartyWiseReportPage(QWidget):
         self._on_generate()
 
     def _render_customer(self, rows: list[dict]):
+        from ui.async_worker import suspend_table_layout
+
         headers = [
             "Customer Name", "City", "Contact No",
             "Total Sales", "Credit Notes", "Receipts",
@@ -301,25 +304,26 @@ class PartyWiseReportPage(QWidget):
         for c in range(1, len(headers)):
             hv.setSectionResizeMode(c, QHeaderView.ResizeToContents)
 
-        self._table.setRowCount(len(rows))
-        for i, r in enumerate(rows):
-            bal_sign = 1.0 if r["ledger_balance_type"] == "Debit" else -1.0
-            outstanding = r["ledger_balance"] * bal_sign
+        with suspend_table_layout(self._table):
+            self._table.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                bal_sign = 1.0 if r["ledger_balance_type"] == "Debit" else -1.0
+                outstanding = r["ledger_balance"] * bal_sign
 
-            values = [
-                r["customer_name"] or "",
-                r["city"] or "",
-                r["contact_no"] or "",
-                f"{r['total_sales']:,.2f}",
-                f"{r['total_credit_notes']:,.2f}",
-                f"{r['total_receipts']:,.2f}",
-                f"{outstanding:,.2f}",
-            ]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                if col >= 3:
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                self._table.setItem(i, col, item)
+                values = [
+                    r["customer_name"] or "",
+                    r["city"] or "",
+                    r["contact_no"] or "",
+                    f"{r['total_sales']:,.2f}",
+                    f"{r['total_credit_notes']:,.2f}",
+                    f"{r['total_receipts']:,.2f}",
+                    f"{outstanding:,.2f}",
+                ]
+                for col, value in enumerate(values):
+                    item = QTableWidgetItem(str(value))
+                    if col >= 3:
+                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    self._table.setItem(i, col, item)
 
         total_sales = sum(r["total_sales"] for r in rows)
         total_returns = sum(r["total_credit_notes"] for r in rows)
@@ -358,25 +362,28 @@ class PartyWiseReportPage(QWidget):
         for c in range(1, len(headers)):
             hv.setSectionResizeMode(c, QHeaderView.ResizeToContents)
 
-        self._table.setRowCount(len(rows))
-        for i, r in enumerate(rows):
-            bal_sign = 1.0 if r["ledger_balance_type"] == "Credit" else -1.0
-            outstanding = r["ledger_balance"] * bal_sign
+        from ui.async_worker import suspend_table_layout
 
-            values = [
-                r["supplier_name"] or "",
-                r["city"] or "",
-                r["contact_no"] or "",
-                f"{r['total_purchases']:,.2f}",
-                f"{r['total_debit_notes']:,.2f}",
-                f"{r['total_payments']:,.2f}",
-                f"{outstanding:,.2f}",
-            ]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                if col >= 3:
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                self._table.setItem(i, col, item)
+        with suspend_table_layout(self._table):
+            self._table.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                bal_sign = 1.0 if r["ledger_balance_type"] == "Credit" else -1.0
+                outstanding = r["ledger_balance"] * bal_sign
+
+                values = [
+                    r["supplier_name"] or "",
+                    r["city"] or "",
+                    r["contact_no"] or "",
+                    f"{r['total_purchases']:,.2f}",
+                    f"{r['total_debit_notes']:,.2f}",
+                    f"{r['total_payments']:,.2f}",
+                    f"{outstanding:,.2f}",
+                ]
+                for col, value in enumerate(values):
+                    item = QTableWidgetItem(str(value))
+                    if col >= 3:
+                        item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    self._table.setItem(i, col, item)
 
         total_purchases = sum(r["total_purchases"] for r in rows)
         total_returns = sum(r["total_debit_notes"] for r in rows)
@@ -405,49 +412,81 @@ class PartyWiseReportPage(QWidget):
         try:
             filters = self._current_filters()
             party_type = self.party_type_combo.currentText()
-
-            if party_type == "Customer":
-                rows = PartyWiseReportDAO.get_customer_report(**filters)
-                self._render_customer(rows)
-            elif party_type == "Supplier":
-                rows = PartyWiseReportDAO.get_supplier_report(**filters)
-                self._render_supplier(rows)
-            else:
-                # All — show customers then suppliers with separator
-                cust_rows = PartyWiseReportDAO.get_customer_report(
-                    **filters
-                )
-                supp_rows = PartyWiseReportDAO.get_supplier_report(
-                    **filters
-                )
-
-                if cust_rows:
-                    self._render_customer(cust_rows)
-                elif supp_rows:
-                    self._render_supplier(supp_rows)
-                else:
-                    self._table.setColumnCount(7)
-                    self._table.setHorizontalHeaderLabels([
-                        "Party Name", "City", "Contact No",
-                        "Total Sales/Purchases", "Returns",
-                        "Receipts/Payments", "Outstanding",
-                    ])
-                    self._table.setRowCount(0)
-                    self._summary_labels["parties"].setText("Parties: 0")
-                    self._summary_labels["operational"].setText("Total: 0.00")
-                    self._summary_labels["returns"].setText("Returns: 0.00")
-                    self._summary_labels["payments"].setText(
-                        "Payments: 0.00"
-                    )
-                    self._summary_labels["outstanding"].setText(
-                        "Outstanding: 0.00"
-                    )
-
+            result = self._query_party_report(party_type, filters)
+            self._apply_party_report(party_type, result)
         except Exception as e:
             QMessageBox.critical(
                 self, "Error",
                 f"Failed to generate Party Wise Report:\n{e}",
             )
+
+    def _query_party_report(self, party_type: str, filters: dict):
+        if party_type == "Customer":
+            return ("Customer", PartyWiseReportDAO.get_customer_report(**filters))
+        if party_type == "Supplier":
+            return ("Supplier", PartyWiseReportDAO.get_supplier_report(**filters))
+        return (
+            "All",
+            PartyWiseReportDAO.get_customer_report(**filters),
+            PartyWiseReportDAO.get_supplier_report(**filters),
+        )
+
+    def _apply_party_report(self, _party_type: str, result):
+        kind = result[0]
+        if kind == "Customer":
+            self._render_customer(result[1])
+        elif kind == "Supplier":
+            self._render_supplier(result[1])
+        else:
+            cust_rows, supp_rows = result[1], result[2]
+            if cust_rows:
+                self._render_customer(cust_rows)
+            elif supp_rows:
+                self._render_supplier(supp_rows)
+            else:
+                self._table.setColumnCount(7)
+                self._table.setHorizontalHeaderLabels([
+                    "Party Name", "City", "Contact No",
+                    "Total Sales/Purchases", "Returns",
+                    "Receipts/Payments", "Outstanding",
+                ])
+                self._table.setRowCount(0)
+                self._summary_labels["parties"].setText("Parties: 0")
+                self._summary_labels["operational"].setText("Total: 0.00")
+                self._summary_labels["returns"].setText("Returns: 0.00")
+                self._summary_labels["payments"].setText("Payments: 0.00")
+                self._summary_labels["outstanding"].setText("Outstanding: 0.00")
+
+    def _on_generate_async(self):
+        from ui.async_worker import run_in_background
+
+        filters = self._current_filters()
+        party_type = self.party_type_combo.currentText()
+        if hasattr(self, "_search_btn"):
+            self._search_btn.setEnabled(False)
+        self.setCursor(Qt.WaitCursor)
+
+        def _done(result):
+            self._apply_party_report(party_type, result)
+
+        def _err(exc: Exception):
+            QMessageBox.critical(
+                self, "Error",
+                f"Failed to generate Party Wise Report:\n{exc}",
+            )
+
+        def _cleanup():
+            if hasattr(self, "_search_btn"):
+                self._search_btn.setEnabled(True)
+            self.setCursor(Qt.ArrowCursor)
+
+        run_in_background(
+            self,
+            lambda: self._query_party_report(party_type, filters),
+            on_success=_done,
+            on_error=_err,
+            on_finished=_cleanup,
+        )
 
     def _on_refresh(self):
         self._on_generate()

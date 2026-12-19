@@ -188,9 +188,7 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
         session: Session = Depends(db),
     ) -> tuple[MobileDevice, License, ShopSyncSnapshot | None]:
         now = clock()
-        mobile = session.scalar(
-            select(MobileDevice).where(MobileDevice.id == auth_mobile.id).with_for_update()
-        )
+        mobile = session.get(MobileDevice, auth_mobile.id)
         if not mobile or mobile.status != "approved":
             status_label = mobile.status if mobile else "unknown"
             raise HTTPException(403, f"Mobile device access is {status_label}")
@@ -199,10 +197,17 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
         if not valid:
             raise HTTPException(403, f"License is {status_name.lower()}")
         client_ip = request_ip(request)
-        mobile.last_seen = now
-        if client_ip and mobile.ip_address != client_ip:
-            mobile.ip_address = client_ip
-        session.commit()
+        last_seen_dt = utc(mobile.last_seen) if mobile.last_seen else None
+        needs_touch = (
+            last_seen_dt is None
+            or (now - last_seen_dt).total_seconds() >= 60
+            or (client_ip and mobile.ip_address != client_ip)
+        )
+        if needs_touch:
+            mobile.last_seen = now
+            if client_ip and mobile.ip_address != client_ip:
+                mobile.ip_address = client_ip
+            session.commit()
         snapshot = session.scalar(
             select(ShopSyncSnapshot).where(ShopSyncSnapshot.license_id == mobile.license_id)
         )
@@ -863,6 +868,23 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
         raw_body = await request.body()
         if len(raw_body) > MAX_SYNC_PAYLOAD_BYTES:
             raise HTTPException(413, "Snapshot payload exceeds 5 MB limit")
+
+        content_encoding = (request.headers.get("content-encoding") or "").lower()
+        if "gzip" in content_encoding:
+            import zlib
+            try:
+                dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                raw_body = dec.decompress(raw_body, MAX_SYNC_PAYLOAD_BYTES + 1)
+                if len(raw_body) > MAX_SYNC_PAYLOAD_BYTES or dec.unconsumed_tail:
+                    raise HTTPException(413, "Snapshot payload exceeds 5 MB limit")
+                tail = dec.flush(MAX_SYNC_PAYLOAD_BYTES + 1 - len(raw_body))
+                raw_body += tail
+                if len(raw_body) > MAX_SYNC_PAYLOAD_BYTES:
+                    raise HTTPException(413, "Snapshot payload exceeds 5 MB limit")
+            except HTTPException:
+                raise
+            except zlib.error as exc:
+                raise HTTPException(400, "Invalid gzip payload") from exc
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))

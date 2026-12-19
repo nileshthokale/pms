@@ -79,12 +79,17 @@ class MockOwnerDesktopTransport(httpx.BaseTransport):
         ]
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        import gzip as _gzip
+
         body = None
         if request.content:
+            raw_content = request.content
+            if "gzip" in (request.headers.get("content-encoding") or "").lower():
+                raw_content = _gzip.decompress(raw_content)
             try:
-                body = json.loads(request.content.decode("utf-8"))
+                body = json.loads(raw_content.decode("utf-8"))
             except Exception:
-                body = request.content.decode("utf-8", errors="replace")
+                body = raw_content.decode("utf-8", errors="replace")
 
         self.requests.append(
             {
@@ -989,3 +994,318 @@ def test_controller_allow_triggers_sync_and_failures_do_not_block_billing(
         ctrl.deleteLater()
         app.processEvents()
         install_gate(None)
+
+
+def test_debounced_sync_trigger_coalesces_bursts_and_resyncs():
+    """Verify rapid edits coalesce into one sync and mid-run edits schedule follow-up."""
+    import threading
+    from licensing.mobile_sync import DebouncedSyncTrigger
+
+    calls: list[float] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _callback():
+        calls.append(time.monotonic())
+        if len(calls) == 1:
+            entered.set()
+            release.wait(timeout=2.0)
+
+    debouncer = DebouncedSyncTrigger(_callback, delay_seconds=0.06)
+    try:
+        # 5 rapid bursts -> only 1 execution after debounce window
+        for _ in range(5):
+            debouncer.trigger("db_commit")
+            time.sleep(0.01)
+
+        assert entered.wait(timeout=2.0)
+        # Mutation during active sync run -> must trigger a 2nd follow-up execution
+        debouncer.trigger("db_commit")
+        release.set()
+
+        deadline = time.monotonic() + 2.0
+        while debouncer.execution_count < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        assert debouncer.trigger_count == 6
+        assert debouncer.execution_count == 2
+        assert len(calls) == 2
+    finally:
+        debouncer.cancel()
+
+
+def test_db_commit_mutation_hook_and_auth_suppression(tmp_path, monkeypatch):
+    """Verify SQLite commits notify sync on business edits while suppressing init/login."""
+    from database import auth
+    from database.connection import get_connection
+    from database.sync_events import register_sync_listener, unregister_sync_listener
+
+    db_path = tmp_path / "hook_test.db"
+    monkeypatch.setenv("PHARMACY_DB", str(db_path))
+
+    events: list[str] = []
+    listener = lambda reason: events.append(reason)
+    register_sync_listener(listener)
+    try:
+        init_database()
+        assert events == []
+
+        auth.ensure_auth_schema()
+        events.clear()
+        auth.create_first_admin("hookadmin", "StrongPass#123")
+        events.clear()
+        assert auth.authenticate("hookadmin", "StrongPass#123") is not None
+        # Login audit / last_login_at updates must NOT trigger redundant sync
+        assert events == []
+
+        # Read-only select commit must NOT trigger sync
+        conn = get_connection()
+        try:
+            conn.execute("SELECT COUNT(*) FROM companies").fetchone()
+            conn.commit()
+        finally:
+            conn.close()
+        assert events == []
+
+        # Actual data change (add company master) MUST fire listener
+        CompanyDAO.insert("Sync Trigger Pharma", "STP")
+        assert events == ["db_commit"]
+    finally:
+        unregister_sync_listener(listener)
+
+
+def test_non_blocking_cached_login_decision(tmp_path):
+    """Verify LicenseClient.decision() and get_license_details() never block on validate()."""
+    import threading
+
+    started = threading.Event()
+    allow_finish = threading.Event()
+
+    class _SlowTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            started.set()
+            allow_finish.wait(timeout=2.0)
+            return httpx.Response(503, json={"detail": "slow"}, request=request)
+
+    client = _make_licensed_client(tmp_path, transport=_SlowTransport())
+    t = threading.Thread(target=lambda: client.validate(heartbeat=True), daemon=True)
+    t.start()
+    try:
+        assert started.wait(timeout=5.0)
+        t0 = time.perf_counter()
+        decision = client.decision()
+        details = client.get_license_details()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert decision.allowed is True
+        assert details["has_license"] is True
+        assert elapsed_ms < 80.0
+    finally:
+        allow_finish.set()
+        t.join(timeout=2.0)
+
+
+def test_e2e_desktop_bill_insert_syncs_via_debounce_to_mobile_api(tmp_path, monkeypatch):
+    """Timed E2E: add bill on desktop DB copy -> debounced gzip sync -> /owner/bills."""
+    import gzip as _gzip
+    import threading
+    import uuid
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine, select
+    from license_server.app import create_app, ensure_schema_compatibility
+    from license_server.models import Customer as LicCustomer, License as LicModel
+    from license_server.security import digest
+    from license_server.settings import Settings
+    from licensing.mobile_sync import DebouncedSyncTrigger
+    from licensing.protocol import sign_license
+    from database.sync_events import register_sync_listener, unregister_sync_listener
+    from tests.licensing.conftest import ServiceTransport
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    db_path = _seed_isolated_pharmacy_db(tmp_path / "e2e_shop.db", monkeypatch)
+
+    # Set up real FastAPI license_server backed by an isolated SQLite DB
+    srv_db = tmp_path / "license_server.db"
+    engine = create_engine(f"sqlite:///{srv_db}", future=True)
+    ensure_schema_compatibility(engine)
+    priv = Ed25519PrivateKey.generate()
+    pub = base64.b64encode(
+        priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    ).decode()
+    settings = Settings(
+        database_url=engine.url.render_as_string(hide_password=False),
+        private_key=priv,
+        pepper="test-pepper-secret-at-least-32-chars!!",
+        key_id="test-key-id",
+    )
+    app = create_app(settings, engine=engine)
+    api = TestClient(app, base_url="https://testserver")
+
+    class _ForwardingApiTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            fwd_headers = {
+                k: v for k, v in request.headers.items() if k.lower() != "host"
+            }
+            response = api.request(
+                request.method,
+                str(request.url.raw_path, "ascii"),
+                content=request.content,
+                headers=fwd_headers,
+            )
+            return httpx.Response(
+                response.status_code,
+                content=response.content,
+                headers={"Content-Type": response.headers.get("content-type", "application/json")},
+                request=request,
+            )
+
+    raw_lic_key = str(uuid.uuid4())
+    lic_id = raw_lic_key
+    desk_id = str(uuid.uuid4())
+    desk_secret = "desk-secret-token-value-123456"
+    with app.state.sessions() as session:
+        cust = LicCustomer(id=str(uuid.uuid4()), name="E2E Pharmacy")
+        session.add(cust)
+        lic = LicModel(
+            id=lic_id,
+            customer_id=cust.id,
+            activation_hash=digest(raw_lic_key, settings.pepper),
+            expires_at=datetime.now(timezone.utc).replace(year=2028),
+            max_devices=3,
+            status="ACTIVE",
+        )
+        session.add(lic)
+        from license_server.models import Device as LicDevice
+        session.add(
+            LicDevice(
+                id=desk_id,
+                license_id=lic_id,
+                secret_hash=digest(desk_secret, settings.pepper),
+                app_version="1.0.0",
+                status="AUTHORIZED",
+                first_seen=datetime.now(timezone.utc),
+                first_activation=datetime.now(timezone.utc),
+                last_seen=datetime.now(timezone.utc),
+                device_info={},
+            )
+        )
+        session.commit()
+
+    # Connect & approve mobile phone via real API endpoints
+    con = api.post(
+        "/owner/connect",
+        json={"license_key": raw_lic_key, "device_name": "E2E Owner Phone", "platform": "android"},
+    )
+    assert con.status_code == 200
+    mob_id = con.json()["device_id"]
+    mob_tok = con.json()["mobile_token"]
+    desk_hdrs = {"X-Device-Id": desk_id, "X-Device-Secret": desk_secret}
+    assert api.post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+
+    # Desktop client backed by ServiceTransport -> real FastAPI owner routes
+    config = {
+        "server_url": "https://license.test",
+        "activation_mode": "ALERT",
+        "offline_grace_hours": 48,
+        "public_keys": {"test-key-id": pub},
+    }
+    store = MemoryStore()
+    store.directory = tmp_path / "licensing"
+    now_ts = time.time()
+    envelope = sign_license(
+        priv,
+        "test-key-id",
+        {
+            "schema": 1,
+            "issuer": "pharmacy-license-service",
+            "audience": "pharmacy-desktop",
+            "device_id": desk_id,
+            "license_id": lic_id,
+            "customer_id": cust.id,
+            "status": "AUTHORIZED",
+            "issued_at": now_ts,
+            "offline_until": now_ts + 172800,
+            "license_expires_at": now_ts + 86400 * 30,
+            "revision": 1,
+            "nonce": "n-e2e",
+        },
+    )
+    store.write(
+        {
+            "device_id": desk_id,
+            "device_secret": desk_secret,
+            "registered": True,
+            "license": envelope,
+            "trusted_time": now_ts,
+            "wall_high": now_ts,
+        }
+    )
+    transport = _ForwardingApiTransport()
+    client = LicenseClient(config, store, transport=transport)
+    sync = MobileSyncClient(client, transport=transport)
+    sync.set_enabled(True)
+
+    synced_event = threading.Event()
+    last_sync_res: dict = {}
+
+    def _run_sync():
+        res = sync.push_snapshot(today="2026-12-19", db_path=db_path)
+        last_sync_res.update(res)
+        if res.get("ok"):
+            synced_event.set()
+
+    debouncer = DebouncedSyncTrigger(_run_sync, delay_seconds=0.1)
+    register_sync_listener(debouncer.trigger)
+    try:
+        batches = StockDAO.get_all()
+        chosen = next(b for b in batches if b["batch_no"] == "OK-E" and b["stock_qty"] >= 2)
+
+        t_start = time.perf_counter()
+        SalesDAO.insert_invoice(
+            bill_no="E2E-INSTANT-99",
+            sale_date="2026-12-19",
+            sale_time="16:45",
+            sale_type="Cash",
+            customer_id=CustomerDAO.get_or_create_walkin(),
+            patient_name="E2E Patient",
+            doctor_id=None,
+            discount=0.0,
+            paid_amount=150.0,
+            total_amount=150.0,
+            round_off=0.0,
+            net_amount=150.0,
+            remarks="",
+            items=[
+                {
+                    "item_id": chosen["item_id"],
+                    "stock_batch_id": chosen["id"],
+                    "pack_size": chosen.get("pack_size", "10"),
+                    "location": "",
+                    "batch_no": chosen["batch_no"],
+                    "expiry": chosen.get("expiry", ""),
+                    "mrp": float(chosen.get("mrp") or 100.0),
+                    "sale_qty": 1.0,
+                    "discount_amount": 0.0,
+                    "amount": 150.0,
+                }
+            ],
+        )
+        assert synced_event.wait(timeout=5.0)
+        assert last_sync_res["ok"] is True
+        assert last_sync_res["compressed_bytes"] < last_sync_res["raw_bytes"]
+
+        bills_res = api.get(
+            "/owner/bills?q=E2E-INSTANT-99&limit=50&offset=0",
+            headers={"Authorization": f"Bearer {mob_tok}", "Accept-Encoding": "gzip"},
+        )
+        elapsed_s = time.perf_counter() - t_start
+        assert bills_res.status_code == 200
+        bills = bills_res.json()["bills"]
+        assert any(b["bill_no"] == "E2E-INSTANT-99" and b["net_amount"] == 150.0 for b in bills)
+        assert elapsed_s < 5.0
+    finally:
+        unregister_sync_listener(debouncer.trigger)
+        debouncer.cancel()
+        assert len(_gzip.compress(b"ok")) > 0

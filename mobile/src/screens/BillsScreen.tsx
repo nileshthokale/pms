@@ -11,6 +11,7 @@ import { t } from '../i18n/translations';
 import { getOwnerBillDetail } from '../services/api';
 import { formatINR, formatNumberIN } from '../utils/format';
 import { buildBillWhatsAppText, buildWhatsAppShareUrl } from '../utils/whatsapp';
+import { SkeletonList } from '../components/SkeletonList';
 import { EmptySnapshotCard, SyncStatusBar } from '../components/SyncStatusBar';
 
 interface BillsScreenProps {
@@ -23,6 +24,9 @@ interface BillsScreenProps {
   onSaleTypeChange: (type: 'all' | 'Cash' | 'Credit') => void;
   data: BillsResponse | null;
   loading: boolean;
+  loadingMore?: boolean;
+  hasMore?: boolean;
+  onLoadMore?: () => void;
   fromCache: boolean;
   cachedAt: string | null;
   error: string | null;
@@ -40,6 +44,9 @@ export function BillsScreen({
   onSaleTypeChange,
   data,
   loading,
+  loadingMore = false,
+  hasMore = false,
+  onLoadMore,
   fromCache,
   cachedAt,
   error,
@@ -183,9 +190,7 @@ export function BillsScreen({
       </div>
 
       {loading && !data ? (
-        <div className="card" style={{ textAlign: 'center', color: 'var(--text-secondary)' }}>
-          {strings.loading}
-        </div>
+        <SkeletonList variant="list" count={5} />
       ) : !loading && data && !hasSnapshot ? (
         <EmptySnapshotCard lang={lang} onRefresh={onRefresh} />
       ) : bills.length === 0 && !loading ? (
@@ -263,6 +268,16 @@ export function BillsScreen({
               </button>
             );
           })}
+          {hasMore && onLoadMore && (
+            <button
+              type="button"
+              className="btn btn-outline btn-full"
+              onClick={onLoadMore}
+              disabled={loadingMore}
+            >
+              {loadingMore ? strings.loadingMore : strings.loadMore}
+            </button>
+          )}
         </div>
       )}
 

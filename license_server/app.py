@@ -8,6 +8,7 @@ import sys
 import uuid
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
@@ -113,6 +114,16 @@ def ensure_schema_compatibility(engine):
         Base.metadata.create_all(engine)
     except Exception:
         pass
+    if getattr(engine, "dialect", None) and engine.dialect.name in ("postgresql", "sqlite"):
+        try:
+            from sqlalchemy import text
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_mobile_devices_license_status "
+                    "ON mobile_devices (license_id, status)"
+                ))
+        except Exception:
+            pass
     if getattr(engine, "dialect", None) and engine.dialect.name == "postgresql":
         try:
             from sqlalchemy import text
@@ -177,6 +188,7 @@ def create_app(settings=None, *, engine=None, clock=utcnow):
     sessions = sessionmaker(engine, expire_on_commit=False)
     shutdown_registry = ShutdownRegistry()
     app = FastAPI(title="Pharmacy Device Licensing", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=500)
     app.state.engine, app.state.sessions = engine, sessions
     app.state.shutdown_registry = shutdown_registry
 

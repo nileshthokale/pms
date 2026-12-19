@@ -755,3 +755,81 @@ def test_admin_and_mobile_auth_isolation_and_super_admin_controls(activated):
     with env["app"].state.sessions() as session:
         assert session.scalar(select(Audit).where(Audit.event == "mobile_device_revoked", Audit.device_id == mob_id)) is not None
         assert session.scalar(select(OwnerAuditLog).where(OwnerAuditLog.event == "mobile_revoked_by_admin", OwnerAuditLog.mobile_device_id == mob_id)) is not None
+
+
+def test_gzip_desktop_sync_roundtrip_and_compressed_reads(activated):
+    """Verify Content-Encoding: gzip desktop uploads, bomb guard, and gzip GET responses."""
+    import gzip
+
+    env = activated
+    desk_hdrs = _desktop_headers(env["client"])
+    con = env["api"].post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "Gzip Phone", "device_model": "Pixel 8", "platform": "android"},
+    ).json()
+    mob_id, mob_tok = con["device_id"], con["mobile_token"]
+    mob_hdrs = {"Authorization": f"Bearer {mob_tok}", "Accept-Encoding": "gzip"}
+    assert env["api"].post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+
+    # Large snapshot (> 500 bytes) compresses cleanly and round-trips identically
+    snap = _sample_snapshot("Gzip Pharmacy")
+    snap["stock"] = [
+        {
+            "item_id": i,
+            "batch_id": i,
+            "item_name": f"Paracetamol 650mg Strip #{i}",
+            "company_name": "Cipla Ltd",
+            "unit_name": "STRIP",
+            "pack_size": "15T",
+            "batch_no": f"BATCH{i:04d}",
+            "expiry": "2027-06",
+            "qty": 25.0,
+            "mrp": 35.0,
+            "reorder_level": 10.0,
+            "is_low_stock": False,
+            "days_to_expiry": 180,
+            "expiry_bucket": "ok",
+        }
+        for i in range(1, 60)
+    ]
+    raw_bytes = json.dumps(snap, separators=(",", ":")).encode("utf-8")
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
+    assert len(gz_bytes) < len(raw_bytes)
+
+    sync_res = env["api"].post(
+        "/owner/desktop/sync",
+        headers={**desk_hdrs, "Content-Type": "application/json", "Content-Encoding": "gzip"},
+        content=gz_bytes,
+    )
+    assert sync_res.status_code == 200
+    assert sync_res.json()["ok"] is True
+
+    # Malformed gzip rejected cleanly with 400
+    bad_gz = env["api"].post(
+        "/owner/desktop/sync",
+        headers={**desk_hdrs, "Content-Type": "application/json", "Content-Encoding": "gzip"},
+        content=b"not-valid-gzip",
+    )
+    assert bad_gz.status_code == 400
+
+    # Oversized decompressed gzip bomb rejected cleanly with 413
+    bomb_bytes = gzip.compress(b"x" * 5_500_000, compresslevel=9)
+    bomb_res = env["api"].post(
+        "/owner/desktop/sync",
+        headers={**desk_hdrs, "Content-Type": "application/json", "Content-Encoding": "gzip"},
+        content=bomb_bytes,
+    )
+    assert bomb_res.status_code == 413
+
+    # GET /owner/stock returns valid JSON & gzip encoding cleanly
+    stock_res = env["api"].get("/owner/stock?limit=25&offset=0", headers=mob_hdrs)
+    assert stock_res.status_code == 200
+    assert stock_res.headers.get("content-encoding") == "gzip"
+    stock_body = stock_res.json()
+    assert stock_body["total"] == 59
+    assert len(stock_body["items"]) == 25
+
+    summary_res = env["api"].get("/owner/summary", headers=mob_hdrs)
+    assert summary_res.status_code == 200
+    assert summary_res.json()["shop"]["name"] == "Gzip Pharmacy"
+

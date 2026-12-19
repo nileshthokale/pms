@@ -125,15 +125,15 @@ class TrialBalancePage(QWidget):
         )
         fl.addWidget(self.zero_check)
 
-        generate_btn = QPushButton("Generate")
-        generate_btn.setStyleSheet(_BTN_PRIMARY)
-        generate_btn.clicked.connect(self._on_generate)
-        fl.addWidget(generate_btn)
+        self._generate_btn = QPushButton("Generate")
+        self._generate_btn.setStyleSheet(_BTN_PRIMARY)
+        self._generate_btn.clicked.connect(self._on_generate_async)
+        fl.addWidget(self._generate_btn)
 
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.setStyleSheet(_BTN_SECONDARY)
-        refresh_btn.clicked.connect(self._on_generate)
-        fl.addWidget(refresh_btn)
+        self._refresh_btn = QPushButton("Refresh")
+        self._refresh_btn.setStyleSheet(_BTN_SECONDARY)
+        self._refresh_btn.clicked.connect(self._on_generate_async)
+        fl.addWidget(self._refresh_btn)
 
         fl.addStretch()
         root.addWidget(filter_bar)
@@ -235,24 +235,27 @@ class TrialBalancePage(QWidget):
         self._on_generate()
 
     def _render(self, report: dict):
+        from ui.async_worker import suspend_table_layout
+
         rows = report["rows"]
-        self._table.setRowCount(len(rows))
-        for i, r in enumerate(rows):
-            name_item = QTableWidgetItem(r["ledger_name"])
-            if r["system_role"]:
-                name_item.setToolTip(
-                    f"System account role: {r['system_role']}"
-                )
-            self._table.setItem(i, 0, name_item)
-            self._table.setItem(i, 1, QTableWidgetItem(r["account_group"]))
+        with suspend_table_layout(self._table):
+            self._table.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                name_item = QTableWidgetItem(r["ledger_name"])
+                if r["system_role"]:
+                    name_item.setToolTip(
+                        f"System account role: {r['system_role']}"
+                    )
+                self._table.setItem(i, 0, name_item)
+                self._table.setItem(i, 1, QTableWidgetItem(r["account_group"]))
 
-            debit_item = QTableWidgetItem(_fmt(r["debit"]))
-            debit_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self._table.setItem(i, 2, debit_item)
+                debit_item = QTableWidgetItem(_fmt(r["debit"]))
+                debit_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self._table.setItem(i, 2, debit_item)
 
-            credit_item = QTableWidgetItem(_fmt(r["credit"]))
-            credit_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self._table.setItem(i, 3, credit_item)
+                credit_item = QTableWidgetItem(_fmt(r["credit"]))
+                credit_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self._table.setItem(i, 3, credit_item)
 
         totals = report["totals"]
         self._total_debit_lbl.setText(
@@ -285,3 +288,35 @@ class TrialBalancePage(QWidget):
         except Exception as e:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.critical(self, "Error", f"Failed to generate Trial Balance:\n{e}")
+
+    def _on_generate_async(self):
+        from PySide6.QtWidgets import QMessageBox
+        from ui.async_worker import run_in_background
+
+        as_of = self.as_of_edit.date().toString("yyyy-MM-dd")
+        include_zero = self.zero_check.isChecked()
+        self._generate_btn.setEnabled(False)
+        self._refresh_btn.setEnabled(False)
+        self._status_lbl.setText("Generating…")
+        self.setCursor(Qt.WaitCursor)
+
+        def _done(report: dict) -> None:
+            self._render(report)
+
+        def _err(exc: Exception) -> None:
+            QMessageBox.critical(self, "Error", f"Failed to generate Trial Balance:\n{exc}")
+
+        def _cleanup() -> None:
+            self._generate_btn.setEnabled(True)
+            self._refresh_btn.setEnabled(True)
+            self.setCursor(Qt.ArrowCursor)
+
+        run_in_background(
+            self,
+            lambda: TrialBalanceDAO.get_trial_balance_filtered(
+                as_of_date=as_of, include_zero=include_zero
+            ),
+            on_success=_done,
+            on_error=_err,
+            on_finished=_cleanup,
+        )

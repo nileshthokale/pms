@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from database import auth, import_service
 from ui import components as ui
+from ui.async_worker import run_in_background, suspend_table_layout
 from ui.theme import FONT_FAMILY, palette
 
 
@@ -816,17 +817,46 @@ class ImportDataPage(QWidget):
             self._btn_step1_next.setEnabled(True)
             self._inspect()
 
-    def _inspect(self) -> bool:
+    def _set_busy(self, busy: bool, status_text: str = "") -> None:
+        self.setCursor(Qt.WaitCursor if busy else Qt.ArrowCursor)
+        for btn_attr in ("_btn_inspect", "_btn_step1_next", "_btn_step2_next"):
+            btn = getattr(self, btn_attr, None)
+            if btn is not None:
+                btn.setEnabled(not busy)
+        if hasattr(self, "_btn_import"):
+            if busy:
+                self._btn_import.setEnabled(False)
+            elif self._preview is not None:
+                valid = self._preview.get("valid_rows", 0)
+                invalid = self._preview.get("invalid_rows", 0)
+                self._btn_import.setEnabled(invalid == 0 and valid > 0)
+        if busy and status_text and hasattr(self, "_file_details_lbl"):
+            self._file_details_lbl.setText(status_text)
+
+    def _inspect(self, _checked: bool = False, *, on_complete=None) -> bool:
         if not self._file_path or not Path(self._file_path).is_file():
+            if on_complete is not None:
+                on_complete(False)
             return False
 
-        try:
-            selected_sheet = self._sheet_combo.currentText() or None
-            data = import_service.inspect_file(self._file_path, selected_sheet)
+        file_path = self._file_path
+        selected_sheet = self._sheet_combo.currentText() or None
+        master_type = self._master_type()
 
-            # Multi-sheet workbook handling
-            if "sheets" in data:
-                sheets = data["sheets"]
+        def _work():
+            data = import_service.inspect_file(file_path, selected_sheet)
+            sheets = data.get("sheets") if isinstance(data, dict) else None
+            if sheets:
+                data = import_service.inspect_file(file_path, sheets[0])
+            mapping = import_service.detect_columns(data.get("headers", []), master_type)
+            return (data, sheets, mapping)
+
+        self._set_busy(True, "Inspecting file…")
+
+        def _done(payload):
+            self._set_busy(False)
+            data, sheets, mapping = payload
+            if sheets:
                 self._sheet_combo.blockSignals(True)
                 self._sheet_combo.clear()
                 self._sheet_combo.addItems(sheets)
@@ -839,16 +869,13 @@ class ImportDataPage(QWidget):
                 self._mapping_sheet_combo.blockSignals(False)
                 self._mapping_sheet_label.setVisible(len(sheets) > 1)
                 self._mapping_sheet_combo.setVisible(len(sheets) > 1)
-
-                if sheets:
-                    data = import_service.inspect_file(self._file_path, sheets[0])
             else:
                 self._sheet_row_widget.setVisible(False)
                 self._mapping_sheet_label.setVisible(False)
                 self._mapping_sheet_combo.setVisible(False)
 
             self._data = data
-            self._mapping = import_service.detect_columns(data.get("headers", []), self._master_type())
+            self._mapping = mapping
             self._show_mapping()
 
             total_cols = len(data.get("headers", []))
@@ -857,14 +884,20 @@ class ImportDataPage(QWidget):
                 f"Inspected: {total_cols} columns detected, {total_rows} data rows found."
             )
             self._btn_step1_next.setEnabled(True)
-            return True
-        except Exception as exc:
+            if on_complete is not None:
+                on_complete(True)
+
+        def _err(exc: Exception):
+            self._set_busy(False)
             QMessageBox.warning(self, "Inspect Failed", f"Could not inspect file:\n{exc}")
-            return False
+            if on_complete is not None:
+                on_complete(False)
+
+        run_in_background(self, _work, on_success=_done, on_error=_err)
+        return True
 
     def _inspect_and_proceed(self) -> None:
-        if self._inspect():
-            self._update_wizard_state(step=2)
+        self._inspect(on_complete=lambda ok: ok and self._update_wizard_state(step=2))
 
     def _on_sheet_changed(self, sheet_name: str) -> None:
         if sheet_name and self._file_path:
@@ -883,76 +916,77 @@ class ImportDataPage(QWidget):
     # ── Column Mapping (Step 3) ──────────────────────────────────────────────
 
     def _show_mapping(self) -> None:
-        self._mapping_table.setRowCount(0)
-        if not self._data:
-            return
+        with suspend_table_layout(self._mapping_table):
+            self._mapping_table.setRowCount(0)
+            if not self._data:
+                return
 
-        master = self._master_type()
-        field_defs = import_service.FIELD_DEFINITIONS[master]
-        field_names = list(field_defs)
+            master = self._master_type()
+            field_defs = import_service.FIELD_DEFINITIONS[master]
+            field_names = list(field_defs)
 
-        headers = self._data.get("headers", [])
-        p_name = Path(self._file_path).name if self._file_path else ""
-        sheet_text = f" • Sheet: {self._sheet_combo.currentText()}" if self._sheet_row_widget.isVisible() else ""
-        self._mapping_info_chip.setText(f"{self._master_combo.currentText()} Master • File: {p_name}{sheet_text}")
+            headers = self._data.get("headers", [])
+            p_name = Path(self._file_path).name if self._file_path else ""
+            sheet_text = f" • Sheet: {self._sheet_combo.currentText()}" if self._sheet_row_widget.isVisible() else ""
+            self._mapping_info_chip.setText(f"{self._master_combo.currentText()} Master • File: {p_name}{sheet_text}")
 
-        # Build dropdown items with "(Required)" indicators
-        display_to_field: dict[str, str] = {"(unmapped)": "(unmapped)"}
-        combo_items = ["(unmapped)"]
-        for f in field_names:
-            is_req = field_defs[f].get("required", False)
-            disp = f"{f}  * (Required)" if is_req else f"{f}  (Optional)"
-            display_to_field[disp] = f
-            combo_items.append(disp)
+            # Build dropdown items with "(Required)" indicators
+            display_to_field: dict[str, str] = {"(unmapped)": "(unmapped)"}
+            combo_items = ["(unmapped)"]
+            for f in field_names:
+                is_req = field_defs[f].get("required", False)
+                disp = f"{f}  * (Required)" if is_req else f"{f}  (Optional)"
+                display_to_field[disp] = f
+                combo_items.append(disp)
 
-        # 1. Populate rows for each source column in the file
-        for col_idx, source in enumerate(headers):
-            target_field = self._mapping.get(source, "(unmapped)")
-            row = self._mapping_table.rowCount()
-            self._mapping_table.insertRow(row)
-
-            # Col 0: File Column
-            item_src = QTableWidgetItem(source)
-            item_src.setFont(ui.readable_font(12, bold=True))
-            item_src.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            self._mapping_table.setItem(row, 0, item_src)
-
-            # Col 1: Import Into (styled QComboBox)
-            combo = ui.style_combo(QComboBox())
-            combo.addItems(combo_items)
-
-            # Select target
-            selected_disp = "(unmapped)"
-            for disp, f in display_to_field.items():
-                if f == target_field:
-                    selected_disp = disp
-                    break
-            combo.setCurrentText(selected_disp)
-            combo.setProperty("display_to_field", display_to_field)
-            combo.currentTextChanged.connect(self._on_mapping_combo_changed)
-            self._mapping_table.setCellWidget(row, 1, combo)
-
-            # Col 2: Result Status
-            self._update_row_status(row, target_field, master)
-
-        # 2. Check for required target fields missing entirely from mapping
-        mapped_targets = set(self._mapping.values())
-        missing_required = []
-        for f, defn in field_defs.items():
-            if defn.get("required") and f not in mapped_targets:
-                missing_required.append(f)
+            # 1. Populate rows for each source column in the file
+            for col_idx, source in enumerate(headers):
+                target_field = self._mapping.get(source, "(unmapped)")
                 row = self._mapping_table.rowCount()
                 self._mapping_table.insertRow(row)
 
-                item_src = QTableWidgetItem("(no source column in file)")
-                item_src.setForeground(QColor("#b23a3a"))
-                f_italic = ui.readable_font(11)
-                f_italic.setItalic(True)
-                item_src.setFont(f_italic)
-                item_src.setFlags(Qt.ItemIsEnabled)
+                # Col 0: File Column
+                item_src = QTableWidgetItem(source)
+                item_src.setFont(ui.readable_font(12, bold=True))
+                item_src.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self._mapping_table.setItem(row, 0, item_src)
 
-                item_target = QTableWidgetItem(f"{f}  * (Required)")
+                # Col 1: Import Into (styled QComboBox)
+                combo = ui.style_combo(QComboBox())
+                combo.addItems(combo_items)
+
+                # Select target
+                selected_disp = "(unmapped)"
+                for disp, f in display_to_field.items():
+                    if f == target_field:
+                        selected_disp = disp
+                        break
+                combo.setCurrentText(selected_disp)
+                combo.setProperty("display_to_field", display_to_field)
+                combo.currentTextChanged.connect(self._on_mapping_combo_changed)
+                self._mapping_table.setCellWidget(row, 1, combo)
+
+                # Col 2: Result Status
+                self._update_row_status(row, target_field, master)
+
+            # 2. Check for required target fields missing entirely from mapping
+            mapped_targets = set(self._mapping.values())
+            missing_required = []
+            for f, defn in field_defs.items():
+                if defn.get("required") and f not in mapped_targets:
+                    missing_required.append(f)
+                    row = self._mapping_table.rowCount()
+                    self._mapping_table.insertRow(row)
+
+                    item_src = QTableWidgetItem("(no source column in file)")
+                    item_src.setForeground(QColor("#b23a3a"))
+                    f_italic = ui.readable_font(11)
+                    f_italic.setItalic(True)
+                    item_src.setFont(f_italic)
+                    item_src.setFlags(Qt.ItemIsEnabled)
+                    self._mapping_table.setItem(row, 0, item_src)
+
+                    item_target = QTableWidgetItem(f"{f}  * (Required)")
                 item_target.setFont(ui.readable_font(12, bold=True))
                 item_target.setFlags(Qt.ItemIsEnabled)
                 self._mapping_table.setItem(row, 1, item_target)
@@ -1055,19 +1089,14 @@ class ImportDataPage(QWidget):
         return mapping
 
     def _validate_and_proceed(self) -> None:
-        self._validate()
-        if self._preview is not None:
-            self._update_wizard_state(step=3)
+        self._validate(
+            on_complete=lambda ok: ok and self._preview is not None and self._update_wizard_state(step=3)
+        )
 
     # ── Review and Validate (Step 4) ─────────────────────────────────────────
 
-    def _validate(self) -> None:
-        if not self._data:
-            QMessageBox.information(self, "Validation", "Select and inspect a file first.")
-            return
-
-        self._mapping = self._current_mapping()
-        self._preview = import_service.preview_import(self._master_type(), self._data, self._mapping)
+    def _apply_preview_result(self, preview: dict) -> None:
+        self._preview = preview
         self._preview["filename"] = self._file_path
 
         p_name = Path(self._file_path).name if self._file_path else ""
@@ -1089,44 +1118,45 @@ class ImportDataPage(QWidget):
         # 1. Populate Sample Rows Preview Table
         sample_rows = self._preview.get("sample_rows", [])
         headers = list(self._mapping.values()) if self._mapping else list(self._data.get("headers", []))
-        self._preview_table.clear()
-        self._preview_table.setColumnCount(len(headers))
-        self._preview_table.setHorizontalHeaderLabels(headers)
-        self._preview_table.setRowCount(len(sample_rows))
+        with suspend_table_layout(self._preview_table):
+            self._preview_table.clear()
+            self._preview_table.setColumnCount(len(headers))
+            self._preview_table.setHorizontalHeaderLabels(headers)
+            self._preview_table.setRowCount(len(sample_rows))
 
-        # Invert mapping to find source column for each mapped target
-        inv_map = {tgt: src for src, tgt in self._mapping.items()}
+            inv_map = {tgt: src for src, tgt in self._mapping.items()}
 
-        for r_idx, row_dict in enumerate(sample_rows):
-            for c_idx, tgt_col in enumerate(headers):
-                src_key = inv_map.get(tgt_col, tgt_col)
-                val = row_dict.get(src_key, "")
-                item = QTableWidgetItem(str(val))
-                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                self._preview_table.setItem(r_idx, c_idx, item)
+            for r_idx, row_dict in enumerate(sample_rows):
+                for c_idx, tgt_col in enumerate(headers):
+                    src_key = inv_map.get(tgt_col, tgt_col)
+                    val = row_dict.get(src_key, "")
+                    item = QTableWidgetItem(str(val))
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    self._preview_table.setItem(r_idx, c_idx, item)
 
         self._pv_note.setText(f"Displaying {len(sample_rows)} sample rows using current column mappings:")
 
         # 2. Populate Validation Issues Table
         issues = self._preview.get("issues", [])
-        self._issues_table.setRowCount(len(issues))
+        with suspend_table_layout(self._issues_table):
+            self._issues_table.setRowCount(len(issues))
 
-        p = palette()
-        for r_idx, iss in enumerate(issues):
-            row_num = str(iss.get("row", ""))
-            field = str(iss.get("field", ""))
-            val = str(iss.get("value", ""))
-            msg = str(iss.get("message", ""))
-            sev = str(iss.get("severity", "error"))
+            p = palette()
+            for r_idx, iss in enumerate(issues):
+                row_num = str(iss.get("row", ""))
+                field = str(iss.get("field", ""))
+                val = str(iss.get("value", ""))
+                msg = str(iss.get("message", ""))
+                sev = str(iss.get("severity", "error"))
 
-            for c_idx, text in enumerate((row_num, field, val, msg, sev)):
-                item = QTableWidgetItem(text)
-                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                if sev == "error":
-                    item.setForeground(QColor(p['danger']))
-                elif sev == "warning":
-                    item.setForeground(QColor(p['warning']))
-                self._issues_table.setItem(r_idx, c_idx, item)
+                for c_idx, text in enumerate((row_num, field, val, msg, sev)):
+                    item = QTableWidgetItem(text)
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    if sev == "error":
+                        item.setForeground(QColor(p['danger']))
+                    elif sev == "warning":
+                        item.setForeground(QColor(p['warning']))
+                    self._issues_table.setItem(r_idx, c_idx, item)
 
         self._review_tabs.setTabText(1, f"Validation Issues ({len(issues)})")
         self._clean_banner.setVisible(len(issues) == 0)
@@ -1144,6 +1174,39 @@ class ImportDataPage(QWidget):
         else:
             self._btn_import.setToolTip(f"Ready to import {valid} valid records into the database.")
 
+    def _validate(self, _checked: bool = False, *, on_complete=None) -> None:
+        if not self._data:
+            QMessageBox.information(self, "Validation", "Select and inspect a file first.")
+            if on_complete is not None:
+                on_complete(False)
+            return
+
+        self._mapping = self._current_mapping()
+        master_type = self._master_type()
+        data = self._data
+        mapping = dict(self._mapping)
+
+        self._set_busy(True)
+
+        def _done(preview: dict):
+            self._set_busy(False)
+            self._apply_preview_result(preview)
+            if on_complete is not None:
+                on_complete(True)
+
+        def _err(exc: Exception):
+            self._set_busy(False)
+            QMessageBox.warning(self, "Validation Failed", f"Could not validate file:\n{exc}")
+            if on_complete is not None:
+                on_complete(False)
+
+        run_in_background(
+            self,
+            lambda: import_service.preview_import(master_type, data, mapping),
+            on_success=_done,
+            on_error=_err,
+        )
+
     # ── Database Import Execution ────────────────────────────────────────────
 
     def _import(self) -> None:
@@ -1154,7 +1217,8 @@ class ImportDataPage(QWidget):
             return
 
         if not self._preview:
-            self._validate()
+            self._validate(on_complete=lambda ok: ok and self._import())
+            return
 
         if not self._preview or self._preview.get("invalid_rows", 0) > 0:
             QMessageBox.warning(
@@ -1181,23 +1245,34 @@ class ImportDataPage(QWidget):
         dup_idx = self._dup_group.checkedId()
         mode_map = {0: "skip", 1: "update", 2: "cancel"}
         mode = mode_map.get(dup_idx, "skip")
+        master_type = self._master_type()
+        preview = self._preview
 
-        try:
+        self._set_busy(True)
+
+        def _work():
             result = import_service.import_rows(
-                self._master_type(),
-                self._preview,
+                master_type,
+                preview,
                 duplicate_mode=mode,
                 confirm=True,
             )
-            report = import_service.generate_import_report(result)
+            return import_service.generate_import_report(result)
+
+        def _done(report: str):
+            self._set_busy(False)
             QMessageBox.information(
                 self,
                 "Import Complete",
                 f"Master data import completed successfully!\n\n{report}",
             )
             self._reset_mapping()
-        except Exception as exc:
+
+        def _err(exc: Exception):
+            self._set_busy(False)
             QMessageBox.critical(self, "Import Failed", f"An error occurred during import:\n{exc}")
+
+        run_in_background(self, _work, on_success=_done, on_error=_err)
 
     # ── Secondary Actions: Template & History ────────────────────────────────
 

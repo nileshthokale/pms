@@ -66,6 +66,7 @@ class LicenseClient:
         self.config, self.store = config, store
         self.clock = clock or Clock()
         self._lock = threading.RLock()
+        self._validate_lock = threading.Lock()
         self.transport = transport
         self.connectivity = "NOT_CHECKED"
         self.last_transition = None
@@ -164,36 +165,46 @@ class LicenseClient:
         return result
 
     def validate(self, *, activation_key=None, heartbeat=False):
-        with self._lock:
-            explicit_key = activation_key.strip() if activation_key else None
-            # Do not persist activation keys locally: access requires explicit entry or server authorization
-            self.state.pop("activation_key", None)
-            url = self.config.get("server_url", "").rstrip("/")
-            parsed = urlsplit(url)
-            is_loopback = parsed.hostname in ("127.0.0.1", "localhost")
-            allowed_schemes = ("https", "http") if is_loopback else ("https",)
-            if parsed.scheme not in allowed_schemes or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-                self.connectivity = "CONFIGURATION_ERROR"
-                return self._decision()
+        with self._validate_lock:
+            with self._lock:
+                explicit_key = activation_key.strip() if activation_key else None
+                # Do not persist activation keys locally: access requires explicit entry or server authorization
+                self.state.pop("activation_key", None)
+                url = self.config.get("server_url", "").rstrip("/")
+                parsed = urlsplit(url)
+                is_loopback = parsed.hostname in ("127.0.0.1", "localhost")
+                allowed_schemes = ("https", "http") if is_loopback else ("https",)
+                if parsed.scheme not in allowed_schemes or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+                    self.connectivity = "CONFIGURATION_ERROR"
+                    return self._decision()
+                if self._aborting:
+                    return self._decision()
+                device_id = self.state["device_id"]
+                device_secret = self.state["device_secret"]
+                is_registered = bool(self.state.get("registered"))
+                public_keys = self.config["public_keys"]
+
             nonce = secrets.token_urlsafe(32)
-            
-            # Collect device fingerprint for admin visibility (sent on register, validate, heartbeat)
+            # Collect device fingerprint outside self._lock so decision()/login never wait on OS probes or network I/O
+            device_info = collect_device_fingerprint(APP_VERSION, fast=bool(heartbeat and is_registered))
             if self._aborting:
-                return self._decision()
-            device_info = collect_device_fingerprint(APP_VERSION)
-            if self._aborting:
-                return self._decision()
-            
-            body = {"device_id": self.state["device_id"], "device_secret": self.state["device_secret"],
+                with self._lock:
+                    return self._decision()
+
+            body = {"device_id": device_id, "device_secret": device_secret,
                     "app_version": APP_VERSION, "nonce": nonce, "device_info": device_info}
             register = explicit_key is not None
             if register:
                 endpoint = "/v1/devices/register"
                 body["activation_key"] = explicit_key
-            elif heartbeat and self.state.get("registered"):
+            elif heartbeat and is_registered:
                 endpoint = "/v1/devices/heartbeat"
             else:
                 endpoint = "/v1/devices/validate"
+
+            outcome = None
+            status_code = None
+            received = None
             try:
                 with httpx.Client(timeout=httpx.Timeout(12.0, connect=5.0), verify=True, follow_redirects=False, transport=self.transport) as http:
                     self._active_http = http
@@ -201,18 +212,34 @@ class LicenseClient:
                         started = time.monotonic()
                         with http.stream("POST", url + endpoint, json=body) as response:
                             status_code = response.status_code
-                            received = bytearray()
+                            buf = bytearray()
                             for chunk in response.iter_bytes():
                                 if self._aborting:
                                     raise httpx.ReadTimeout("License validation aborted on shutdown")
                                 if time.monotonic() - started > 15:
                                     raise httpx.ReadTimeout("License response exceeded deadline")
-                                received.extend(chunk)
-                                if len(received) > 65536:
+                                buf.extend(chunk)
+                                if len(buf) > 65536:
                                     raise InvalidLicense("Oversized license response")
+                            received = bytes(buf)
                     finally:
                         self._active_http = None
-                if status_code >= 500 or status_code == 429:
+            except httpx.TimeoutException:
+                outcome = "TIMEOUT"
+            except httpx.ConnectError:
+                outcome = "NETWORK_UNAVAILABLE"
+            except httpx.HTTPError:
+                outcome = "NETWORK_ERROR"
+            except RuntimeError:
+                # Raised when httpx.Client is closed mid-flight by abort_pending() during shutdown
+                outcome = "ABORTED"
+            except InvalidLicense:
+                outcome = "INVALID_RESPONSE"
+
+            with self._lock:
+                if outcome is not None:
+                    self.connectivity = outcome
+                elif status_code >= 500 or status_code == 429:
                     self.connectivity = "SERVER_UNAVAILABLE"
                 elif status_code != 200:
                     self.connectivity = "AUTHENTICATION_ERROR" if status_code in (401, 403) else "PROTOCOL_ERROR"
@@ -224,31 +251,23 @@ class LicenseClient:
                         self.state.pop("activation_key", None)
                         self._persist_state(force=True)
                 else:
-                    envelope = json.loads(received)
-                    payload = verify_license(envelope, self.config["public_keys"], self.state["device_id"], nonce)
-                    previous = self.state.get("license")
-                    if not register and previous and previous.get("payload", {}).get("license_id") == payload.get("license_id") and payload["revision"] <= previous.get("payload", {}).get("revision", 0):
-                        raise InvalidLicense("Stale license revision")
-                    self.state.update(license=envelope, registered=True, validated_server=payload["issued_at"],
-                                      validated_wall=self.clock.wall(), wall_high=self.clock.wall(),
-                                      trusted_time=payload["issued_at"], clock_rollback=False,
-                                      last_successful_validation=payload["issued_at"])
-                    self._trusted_start, self._mono_start = payload["issued_at"], self.clock.monotonic()
-                    self._persist_state(force=True)
-                    self.connectivity = "ONLINE"
-            except httpx.TimeoutException:
-                self.connectivity = "TIMEOUT"
-            except httpx.ConnectError:
-                self.connectivity = "NETWORK_UNAVAILABLE"
-            except httpx.HTTPError:
-                self.connectivity = "NETWORK_ERROR"
-            except RuntimeError:
-                # Raised when httpx.Client is closed mid-flight by abort_pending() during shutdown
-                self.connectivity = "ABORTED"
-            except (InvalidLicense, ValueError, KeyError):
-                self.connectivity = "INVALID_RESPONSE"
-            log.info("license_check outcome=%s heartbeat=%s", self.connectivity, heartbeat)
-            return self._decision()
+                    try:
+                        envelope = json.loads(received)
+                        payload = verify_license(envelope, public_keys, self.state["device_id"], nonce)
+                        previous = self.state.get("license")
+                        if not register and previous and previous.get("payload", {}).get("license_id") == payload.get("license_id") and payload["revision"] <= previous.get("payload", {}).get("revision", 0):
+                            raise InvalidLicense("Stale license revision")
+                        self.state.update(license=envelope, registered=True, validated_server=payload["issued_at"],
+                                          validated_wall=self.clock.wall(), wall_high=self.clock.wall(),
+                                          trusted_time=payload["issued_at"], clock_rollback=False,
+                                          last_successful_validation=payload["issued_at"])
+                        self._trusted_start, self._mono_start = payload["issued_at"], self.clock.monotonic()
+                        self._persist_state(force=True)
+                        self.connectivity = "ONLINE"
+                    except (InvalidLicense, ValueError, KeyError):
+                        self.connectivity = "INVALID_RESPONSE"
+                log.info("license_check outcome=%s heartbeat=%s", self.connectivity, heartbeat)
+                return self._decision()
 
     def notify_offline(self, *, timeout=0.6) -> bool:
         """Notify the license server that the local application is closing gracefully."""
@@ -258,9 +277,9 @@ class LicenseClient:
                 self._persist_state(force=True)
         except Exception:
             pass
-        if not self.state.get("registered"):
-            return False
         with self._lock:
+            if not self.state.get("registered"):
+                return False
             url = self.config.get("server_url", "").rstrip("/")
             parsed = urlsplit(url)
             is_loopback = parsed.hostname in ("127.0.0.1", "localhost")
@@ -275,33 +294,35 @@ class LicenseClient:
                 or parsed.fragment
             ):
                 return False
-            nonce = secrets.token_urlsafe(32)
-            
-            # Reuse cached/fast device info on shutdown so closing never spawns PowerShell/WMIC
-            device_info = collect_device_fingerprint(APP_VERSION, fast=True)
-            
-            body = {
-                "device_id": self.state["device_id"],
-                "device_secret": self.state["device_secret"],
-                "app_version": APP_VERSION,
-                "nonce": nonce,
-                "device_info": device_info,
-            }
-            try:
-                with httpx.Client(
-                    timeout=httpx.Timeout(timeout, connect=min(timeout, 0.4)),
-                    verify=True,
-                    follow_redirects=False,
-                    transport=self.transport,
-                ) as http:
-                    response = http.post(url + "/v1/devices/offline", json=body)
-                    if response.status_code == 200:
+            device_id = self.state["device_id"]
+            device_secret = self.state["device_secret"]
+
+        nonce = secrets.token_urlsafe(32)
+        # Reuse cached/fast device info on shutdown so closing never spawns PowerShell/WMIC
+        device_info = collect_device_fingerprint(APP_VERSION, fast=True)
+        body = {
+            "device_id": device_id,
+            "device_secret": device_secret,
+            "app_version": APP_VERSION,
+            "nonce": nonce,
+            "device_info": device_info,
+        }
+        try:
+            with httpx.Client(
+                timeout=httpx.Timeout(timeout, connect=min(timeout, 0.4)),
+                verify=True,
+                follow_redirects=False,
+                transport=self.transport,
+            ) as http:
+                response = http.post(url + "/v1/devices/offline", json=body)
+                if response.status_code == 200:
+                    with self._lock:
                         self.connectivity = "OFFLINE"
-                        log.info("license_shutdown outcome=SUCCESS device=%s", self.state["device_id"])
-                        return True
-            except Exception as exc:
-                log.debug("notify_offline failed: %s", exc)
-            return False
+                    log.info("license_shutdown outcome=SUCCESS device=%s", device_id)
+                    return True
+        except Exception as exc:
+            log.debug("notify_offline failed: %s", exc)
+        return False
 
     def get_license_details(self) -> dict:
         """Return structured, human-readable licensing validity information."""

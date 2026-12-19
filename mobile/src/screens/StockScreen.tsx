@@ -2,6 +2,7 @@ import { Search, X } from 'lucide-react';
 import type { Lang, StockFilter, StockItem, StockResponse } from '../types';
 import { t } from '../i18n/translations';
 import { formatINR, formatNumberIN } from '../utils/format';
+import { SkeletonList } from '../components/SkeletonList';
 import { EmptySnapshotCard, SyncStatusBar } from '../components/SyncStatusBar';
 
 interface StockScreenProps {
@@ -12,6 +13,9 @@ interface StockScreenProps {
   onFilterChange: (f: StockFilter) => void;
   data: StockResponse | null;
   loading: boolean;
+  loadingMore?: boolean;
+  hasMore?: boolean;
+  onLoadMore?: () => void;
   fromCache: boolean;
   cachedAt: string | null;
   error: string | null;
@@ -64,6 +68,9 @@ export function StockScreen({
   onFilterChange,
   data,
   loading,
+  loadingMore = false,
+  hasMore = false,
+  onLoadMore,
   fromCache,
   cachedAt,
   error,
@@ -141,9 +148,7 @@ export function StockScreen({
       </div>
 
       {loading && !data ? (
-        <div className="card" style={{ textAlign: 'center', color: 'var(--text-secondary)' }}>
-          {strings.loading}
-        </div>
+        <SkeletonList variant="list" count={5} />
       ) : !loading && data && !hasSnapshot ? (
         <EmptySnapshotCard lang={lang} onRefresh={onRefresh} />
       ) : items.length === 0 && !loading ? (
@@ -221,6 +226,16 @@ export function StockScreen({
               </article>
             );
           })}
+          {hasMore && onLoadMore && (
+            <button
+              type="button"
+              className="btn btn-outline btn-full"
+              onClick={onLoadMore}
+              disabled={loadingMore}
+            >
+              {loadingMore ? strings.loadingMore : strings.loadMore}
+            </button>
+          )}
         </div>
       )}
     </>

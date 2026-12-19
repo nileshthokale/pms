@@ -557,8 +557,17 @@ class BackupRestorePage(QWidget):
             self._last_backup_sha_lbl.setText(_DASH)
             self._backup_card.pill.set_status("None Yet", "warning")
 
+    def _set_busy(self, busy: bool, status: str = ""):
+        for card in self._action_cards:
+            card.setEnabled(not busy)
+        self.setCursor(Qt.WaitCursor if busy else Qt.ArrowCursor)
+        if busy and status:
+            self._backup_card.pill.set_status(status, "warning")
+
     # ------------------------------------------------------------------
     def _on_create_backup(self):
+        from ui.async_worker import run_in_background
+
         try:
             auth.session.require(auth.PERM_BACKUP)
         except auth.PermissionDenied as exc:
@@ -575,49 +584,82 @@ class BackupRestorePage(QWidget):
         )
         if not path:
             return
-        try:
-            info = create_backup(path)
-        except BackupError as e:
-            QMessageBox.critical(self, "Backup Failed", str(e))
-            return
-        QMessageBox.information(
+
+        self._set_busy(True, "Backing up…")
+
+        def _done(info: dict):
+            self._set_busy(False)
+            QMessageBox.information(
+                self,
+                "Backup Created",
+                f"Backup created successfully.\n\n"
+                f"File: {info['path']}\n"
+                f"Size: {_format_size(info['size_bytes'])}\n"
+                f"SHA-256: {info['sha256']}",
+            )
+            self._refresh()
+
+        def _err(exc: Exception):
+            self._set_busy(False)
+            QMessageBox.critical(self, "Backup Failed", str(exc))
+            self._refresh()
+
+        run_in_background(
             self,
-            "Backup Created",
-            f"Backup created successfully.\n\n"
-            f"File: {info['path']}\n"
-            f"Size: {_format_size(info['size_bytes'])}\n"
-            f"SHA-256: {info['sha256']}",
+            lambda: create_backup(path),
+            on_success=_done,
+            on_error=_err,
         )
-        self._refresh()
 
     def _on_validate_backup(self):
+        from ui.async_worker import run_in_background
+
         path, _ = QFileDialog.getOpenFileName(
             self, "Validate Backup", "",
             "SQLite Database (*.db);;All Files (*)",
         )
         if not path:
             return
-        result = validate_backup(path)
-        if result["valid"]:
-            QMessageBox.information(
-                self,
-                "Backup Valid",
-                f"The backup is valid.\n\n"
-                f"File: {result['path']}\n"
-                f"Size: {_format_size(result['size_bytes'])}\n"
-                f"Tables: {len(result['tables'])}\n"
-                f"Integrity: {result['integrity']}\n"
-                f"SHA-256: {result['sha256']}",
-            )
-        else:
-            QMessageBox.warning(
-                self,
-                "Backup Invalid",
-                f"This file is not a valid pharmacy backup.\n\n"
-                f"Reason: {result['reason']}",
-            )
+
+        self._set_busy(True, "Validating…")
+
+        def _done(result: dict):
+            self._set_busy(False)
+            if result["valid"]:
+                QMessageBox.information(
+                    self,
+                    "Backup Valid",
+                    f"The backup is valid.\n\n"
+                    f"File: {result['path']}\n"
+                    f"Size: {_format_size(result['size_bytes'])}\n"
+                    f"Tables: {len(result['tables'])}\n"
+                    f"Integrity: {result['integrity']}\n"
+                    f"SHA-256: {result['sha256']}",
+                )
+            else:
+                QMessageBox.warning(
+                    self,
+                    "Backup Invalid",
+                    f"This file is not a valid pharmacy backup.\n\n"
+                    f"Reason: {result['reason']}",
+                )
+            self._refresh()
+
+        def _err(exc: Exception):
+            self._set_busy(False)
+            QMessageBox.critical(self, "Validation Failed", str(exc))
+            self._refresh()
+
+        run_in_background(
+            self,
+            lambda: validate_backup(path),
+            on_success=_done,
+            on_error=_err,
+        )
 
     def _on_restore_backup(self):
+        from ui.async_worker import run_in_background
+
         try:
             auth.session.require(auth.PERM_RESTORE)
         except auth.PermissionDenied as exc:
@@ -629,49 +671,74 @@ class BackupRestorePage(QWidget):
         if not path:
             return
 
-        # 1. Validate first — never restore an invalid file
-        result = validate_backup(path)
-        if not result["valid"]:
-            QMessageBox.warning(
+        self._set_busy(True, "Checking…")
+
+        def _validated(result: dict):
+            self._set_busy(False)
+            if not result["valid"]:
+                self._refresh()
+                QMessageBox.warning(
+                    self,
+                    "Restore Refused",
+                    f"The selected file is not a valid pharmacy backup and "
+                    f"will NOT be restored.\n\nReason: {result['reason']}",
+                )
+                return
+
+            # 2. Strong explicit confirmation
+            answer = QMessageBox.warning(
                 self,
-                "Restore Refused",
-                f"The selected file is not a valid pharmacy backup and "
-                f"will NOT be restored.\n\nReason: {result['reason']}",
+                "Confirm Restore",
+                "RESTORE WILL REPLACE ALL CURRENT APPLICATION DATA.\n\n"
+                f"Restore from:\n{result['path']}\n\n"
+                f"Created size: {_format_size(result['size_bytes'])}\n"
+                f"SHA-256: {result['sha256']}\n\n"
+                "A safety backup of the current database will be created "
+                "automatically before restoring.\n\n"
+                "Do you want to continue?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
             )
-            return
+            if answer != QMessageBox.Yes:
+                self._refresh()
+                return
 
-        # 2. Strong explicit confirmation
-        answer = QMessageBox.warning(
-            self,
-            "Confirm Restore",
-            "RESTORE WILL REPLACE ALL CURRENT APPLICATION DATA.\n\n"
-            f"Restore from:\n{result['path']}\n\n"
-            f"Created size: {_format_size(result['size_bytes'])}\n"
-            f"SHA-256: {result['sha256']}\n\n"
-            "A safety backup of the current database will be created "
-            "automatically before restoring.\n\n"
-            "Do you want to continue?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if answer != QMessageBox.Yes:
-            return
+            # 3. Restore off UI thread (service creates pre-restore safety backup)
+            self._set_busy(True, "Restoring…")
 
-        # 3. Restore (service creates the pre-restore safety backup)
-        try:
-            outcome = restore_backup(path)
-        except BackupError as e:
-            QMessageBox.critical(self, "Restore Failed", str(e))
+            def _restored(outcome: dict):
+                self._set_busy(False)
+                QMessageBox.information(
+                    self,
+                    "Restore Complete",
+                    f"Database restored successfully.\n\n"
+                    f"Restored from: {outcome['source']}\n"
+                    f"Safety backup of the previous data: {outcome['safety_backup']}\n\n"
+                    "If the application shows outdated data, please restart the "
+                    "application.",
+                )
+                self._refresh()
+
+            def _restore_err(exc: Exception):
+                self._set_busy(False)
+                QMessageBox.critical(self, "Restore Failed", str(exc))
+                self._refresh()
+
+            run_in_background(
+                self,
+                lambda: restore_backup(path),
+                on_success=_restored,
+                on_error=_restore_err,
+            )
+
+        def _val_err(exc: Exception):
+            self._set_busy(False)
+            QMessageBox.critical(self, "Restore Failed", str(exc))
             self._refresh()
-            return
 
-        QMessageBox.information(
+        run_in_background(
             self,
-            "Restore Complete",
-            f"Database restored successfully.\n\n"
-            f"Restored from: {outcome['source']}\n"
-            f"Safety backup of the previous data: {outcome['safety_backup']}\n\n"
-            "If the application shows outdated data, please restart the "
-            "application.",
+            lambda: validate_backup(path),
+            on_success=_validated,
+            on_error=_val_err,
         )
-        self._refresh()

@@ -53,6 +53,7 @@ a = Analysis(
         "licensing.storage",
         "licensing.qt",
         "licensing.fingerprint",
+        "licensing.mobile_sync",
         "psutil",
         "httpx",
         "cryptography",

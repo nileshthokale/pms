@@ -33,6 +33,8 @@ export interface TranslationStrings {
   billsCount: string;
   viewAll: string;
   loading: string;
+  loadMore: string;
+  loadingMore: string;
 
   // Auth: Login
   loginTitle: string;
@@ -198,6 +200,8 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     billsCount: 'bills',
     viewAll: 'View all',
     loading: 'Loading...',
+    loadMore: 'Load more',
+    loadingMore: 'Loading more...',
 
     loginTitle: 'Connect Owner Mobile',
     loginSubtitle:
@@ -219,7 +223,7 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     pendingInstructionTitle: 'How to approve',
     pendingInstructionBody:
       'Approve this phone on your Desktop PMS app (Popup or Master -> User Management -> Mobile App Sync).',
-    checkingEvery4s: 'Checking automatically every 4 seconds...',
+    checkingEvery4s: 'Checking automatically every 2 seconds...',
     checkStatusNow: 'Check Status',
     checkingStatus: 'Checking...',
     cancelUseAnotherKey: 'Cancel / Use another key',
@@ -357,6 +361,8 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     billsCount: 'बिले',
     viewAll: 'सर्व पहा',
     loading: 'लोड होत आहे...',
+    loadMore: 'आणखी पहा',
+    loadingMore: 'लोड होत आहे...',
 
     loginTitle: 'मालकाचा मोबाईल जोडा',
     loginSubtitle:
@@ -378,7 +384,7 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     pendingInstructionTitle: 'मंजुरी कशी द्यावी',
     pendingInstructionBody:
       'तुमच्या डेस्कटॉप PMS अ‍ॅपवर या फोनला मंजुरी द्या (पॉपअप किंवा Master -> User Management -> Mobile App Sync).',
-    checkingEvery4s: 'दर ४ सेकंदांनी आपोआप तपासत आहे...',
+    checkingEvery4s: 'दर २ सेकंदांनी आपोआप तपासत आहे...',
     checkStatusNow: 'स्थिती तपासा',
     checkingStatus: 'तपासत आहे...',
     cancelUseAnotherKey: 'रद्द करा / दुसरी की वापरा',

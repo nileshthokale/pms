@@ -210,6 +210,7 @@ export interface StoredDeviceMeta {
   device_id: string;
   device_name: string;
   shop_name: string;
+  status?: 'pending' | 'approved' | 'revoked';
 }
 
 export interface CachedEnvelope<T> {

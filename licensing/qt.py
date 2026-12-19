@@ -11,9 +11,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from database.sync_events import register_sync_listener, unregister_sync_listener
 from licensing.gate import OperationGate, install_gate
 from licensing.mobile_sync import (
     POLL_INTERVAL_SECONDS,
+    SYNC_DEBOUNCE_SECONDS,
     SYNC_INTERVAL_SECONDS,
     MobileSyncClient,
 )
@@ -283,6 +285,7 @@ class LicenseController(QObject):
     mobile_sync_updated = Signal(object)
     mobile_devices_updated = Signal(object)
     mobile_action_completed = Signal(object)
+    data_changed = Signal(str)
 
     def __init__(self, client, parent=None):
         super().__init__(parent)
@@ -303,6 +306,13 @@ class LicenseController(QObject):
         self.decision = None
         self._shutting_down = False
         self._last_validate_ts = 0.0
+        self._resync_after_current = False
+        self._sync_debounce_ms = int(SYNC_DEBOUNCE_SECONDS * 1000)
+        self._debounced_sync_timer = QTimer(self)
+        self._debounced_sync_timer.setSingleShot(True)
+        self._debounced_sync_timer.timeout.connect(self._on_debounced_sync_timeout)
+        self.data_changed.connect(self._schedule_debounced_sync, Qt.QueuedConnection)
+        register_sync_listener(self._on_db_data_changed)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(1000)
@@ -323,8 +333,8 @@ class LicenseController(QObject):
         if decision and decision.allowed:
             self.decision = decision
             self.gate.set_access(True, decision.message)
-            # Defer background validation slightly so the login dialog renders instantly
-            QTimer.singleShot(250, self.validate)
+            # Defer background validation slightly so the login dialog renders cleanly
+            QTimer.singleShot(1200, self.validate)
             return True
 
         self.dialog = LicenseDialog()
@@ -447,6 +457,41 @@ class LicenseController(QObject):
             self._mobile_sync_worker = None
         if worker is not None:
             worker.deleteLater()
+        if (
+            self._resync_after_current
+            and not self._shutting_down
+            and self.window is not None
+            and self._can_run_mobile_network()
+            and self.mobile_sync.is_enabled()
+        ):
+            self._resync_after_current = False
+            self._debounced_sync_timer.start(500)
+
+    def _on_db_data_changed(self, reason: str = "db_commit") -> None:
+        if self._shutting_down:
+            return
+        try:
+            self.data_changed.emit(str(reason or "db_commit"))
+        except RuntimeError:
+            pass
+
+    def _schedule_debounced_sync(self, _reason: str = "db_commit") -> None:
+        if (
+            self._shutting_down
+            or self.window is None
+            or not self._can_run_mobile_network()
+            or not self.mobile_sync.is_enabled()
+        ):
+            return
+        if self._mobile_sync_worker and self._mobile_sync_worker.isRunning():
+            self._resync_after_current = True
+            return
+        self._debounced_sync_timer.start(self._sync_debounce_ms)
+
+    def _on_debounced_sync_timeout(self) -> None:
+        if self._shutting_down or self.window is None:
+            return
+        self.trigger_mobile_sync()
 
     def _on_mobile_synced(self, result):
         try:
@@ -571,6 +616,8 @@ class LicenseController(QObject):
         if self._shutting_down:
             return
         self._shutting_down = True
+        unregister_sync_listener(self._on_db_data_changed)
+        self._debounced_sync_timer.stop()
         self.timer.stop()
         if self._pending_mobile_dialog is not None:
             try:

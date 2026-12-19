@@ -1,4 +1,4 @@
-import { API_BASE } from '../config';
+import { API_BASE, LIST_PAGE_SIZE } from '../config';
 import type {
   BillDetailResponse,
   BillsResponse,
@@ -152,7 +152,7 @@ export async function logoutOwnerPhone(token: string): Promise<void> {
 
 async function fetchOwnerWithCache<T>(
   path: string,
-  cacheKey: string,
+  cacheKey: string | null,
   token: string,
   options: { allowCacheFallback?: boolean } = {}
 ): Promise<FetchResult<T>> {
@@ -168,7 +168,7 @@ async function fetchOwnerWithCache<T>(
       },
     });
   } catch {
-    if (allowCacheFallback) {
+    if (allowCacheFallback && cacheKey) {
       const cached = readEndpointCache<T>(cacheKey);
       if (cached) {
         return {
@@ -192,7 +192,7 @@ async function fetchOwnerWithCache<T>(
   }
 
   if (!res.ok) {
-    if (allowCacheFallback && res.status >= 500) {
+    if (allowCacheFallback && cacheKey && res.status >= 500) {
       const cached = readEndpointCache<T>(cacheKey);
       if (cached) {
         return {
@@ -207,7 +207,9 @@ async function fetchOwnerWithCache<T>(
   }
 
   const data = (await res.json()) as T;
-  writeEndpointCache(cacheKey, data);
+  if (cacheKey) {
+    writeEndpointCache(cacheKey, data);
+  }
   return {
     data,
     fromCache: false,
@@ -226,10 +228,13 @@ export function getOwnerStock(
   const sp = new URLSearchParams();
   if (params.q?.trim()) sp.set('q', params.q.trim());
   sp.set('filter', params.filter || 'all');
-  sp.set('limit', String(params.limit ?? 200));
+  sp.set('limit', String(params.limit ?? LIST_PAGE_SIZE));
   sp.set('offset', String(params.offset ?? 0));
   const query = sp.toString();
-  const cacheKey = `stock_${params.filter || 'all'}_${params.q?.trim() || ''}`;
+  const cacheKey =
+    params.offset && params.offset > 0
+      ? null
+      : `stock_${params.filter || 'all'}_${params.q?.trim() || ''}`;
   return fetchOwnerWithCache<StockResponse>(`/owner/stock?${query}`, cacheKey, token);
 }
 
@@ -274,10 +279,13 @@ export function getOwnerBills(
   const sp = new URLSearchParams();
   if (params.q?.trim()) sp.set('q', params.q.trim());
   sp.set('sale_type', params.saleType || 'all');
-  sp.set('limit', String(params.limit ?? 100));
+  sp.set('limit', String(params.limit ?? LIST_PAGE_SIZE));
   sp.set('offset', String(params.offset ?? 0));
   const query = sp.toString();
-  const cacheKey = `bills_${params.saleType || 'all'}_${params.q?.trim() || ''}`;
+  const cacheKey =
+    params.offset && params.offset > 0
+      ? null
+      : `bills_${params.saleType || 'all'}_${params.q?.trim() || ''}`;
   return fetchOwnerWithCache<BillsResponse>(`/owner/bills?${query}`, cacheKey, token);
 }
 

@@ -94,6 +94,21 @@ def get_db_path() -> str:
 class _LicensedConnection(sqlite3.Connection):
     """A license lease covers the connection lifetime, including its transaction."""
     _license_gate = None
+    _suppress_sync_notify = False
+    _last_notified_changes = 0
+
+    def commit(self):
+        changes_before = self._last_notified_changes
+        super().commit()
+        try:
+            current_changes = self.total_changes
+        except sqlite3.Error:
+            return
+        if current_changes > changes_before:
+            self._last_notified_changes = current_changes
+            if not self._suppress_sync_notify:
+                from database.sync_events import notify_data_changed
+                notify_data_changed("db_commit")
 
     def close(self):
         try:
@@ -236,6 +251,7 @@ def _open_connection() -> sqlite3.Connection:
 
 def init_database():
     conn = get_connection()
+    conn._suppress_sync_notify = True
     try:
         conn.execute(
             """
@@ -1148,6 +1164,34 @@ def init_database():
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sii_item_batch_qty "
             "ON sales_invoice_items(item_id, batch_no, sale_qty)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_customers_ledger_id "
+            "ON customers(ledger_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_suppliers_ledger_id "
+            "ON suppliers(ledger_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pi_supplier_voucher_date "
+            "ON purchase_invoices(supplier_id, voucher_date)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_si_date_time_id "
+            "ON sales_invoices(sale_date, sale_time, id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_stock_batches_item_qty "
+            "ON stock_batches(item_id, stock_qty)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sii_invoice_line_id "
+            "ON sales_invoice_items(sales_invoice_id, id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_name_nocase "
+            "ON items(item_name COLLATE NOCASE)"
         )
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_id_map'"

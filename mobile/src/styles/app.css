@@ -874,3 +874,63 @@ button {
   text-align: right;
   word-break: break-word;
 }
+
+/* Skeleton Loaders (prevent layout jump while fetching) */
+@keyframes skeletonShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.skeleton-card {
+  overflow: hidden;
+}
+
+.skeleton-line {
+  height: 14px;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    #e2e8f0 25%,
+    #f1f5f9 50%,
+    #e2e8f0 75%
+  );
+  background-size: 200% 100%;
+  animation: skeletonShimmer 1.3s ease-in-out infinite;
+}
+
+.skeleton-line.sm {
+  height: 11px;
+}
+
+.skeleton-line.lg {
+  height: 22px;
+}
+
+.skeleton-line.w-35 {
+  width: 35%;
+}
+.skeleton-line.w-40 {
+  width: 40%;
+}
+.skeleton-line.w-45 {
+  width: 45%;
+}
+.skeleton-line.w-50 {
+  width: 50%;
+}
+.skeleton-line.w-60 {
+  width: 60%;
+}
+.skeleton-line.w-65 {
+  width: 65%;
+}
+.skeleton-line.w-70 {
+  width: 70%;
+}
+.skeleton-line.w-75 {
+  width: 75%;
+}

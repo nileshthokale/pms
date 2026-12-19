@@ -15,6 +15,7 @@ Security & Reliability guarantees:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import gzip
 import json
 import logging
 import os
@@ -33,7 +34,8 @@ log = logging.getLogger("pharmacy.licensing.mobile_sync")
 
 SETTINGS_FILENAME = "mobile_sync_settings.json"
 MAX_SNAPSHOT_BYTES = 5_000_000
-SYNC_INTERVAL_SECONDS = 900
+SYNC_INTERVAL_SECONDS = 900  # 15 minutes periodic backup sync
+SYNC_DEBOUNCE_SECONDS = 5  # Coalesce rapid desktop edits into one background sync
 POLL_INTERVAL_SECONDS = 25
 
 _VALID_STATUSES = {"never", "ok", "error"}
@@ -250,12 +252,22 @@ class MobileSyncClient:
             raise ValueError("Licensing server URL is not configured securely.")
         return url
 
-    def _headers(self, device_id: str, device_secret: str) -> dict[str, str]:
-        return {
+    def _headers(
+        self,
+        device_id: str,
+        device_secret: str,
+        *,
+        gzip_encoded: bool = False,
+    ) -> dict[str, str]:
+        headers = {
             "X-Device-Id": device_id,
             "X-Device-Secret": device_secret,
             "Content-Type": "application/json",
+            "Accept-Encoding": "gzip",
         }
+        if gzip_encoded:
+            headers["Content-Encoding"] = "gzip"
+        return headers
 
     def _record_sync_result(
         self,
@@ -282,6 +294,7 @@ class MobileSyncClient:
         *,
         force: bool = False,
         db_path: str | os.PathLike[str] | None = None,
+        compress: bool = True,
     ) -> dict[str, Any]:
         """Build read-only snapshot and upload to ``/owner/desktop/sync``."""
         current = self._read_settings()
@@ -300,8 +313,10 @@ class MobileSyncClient:
             url = self._server_url()
             device_id, device_secret = self._credentials()
             payload = self._snapshot_builder(db_path=db_path, today=today)
-            body_bytes = json.dumps(payload, allow_nan=False).encode("utf-8")
-            if len(body_bytes) > MAX_SNAPSHOT_BYTES:
+            raw_bytes = json.dumps(
+                payload, allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
+            if len(raw_bytes) > MAX_SNAPSHOT_BYTES:
                 msg = "Snapshot payload exceeds 5 MB limit."
                 self._record_sync_result(status="error", message=msg)
                 return {
@@ -312,6 +327,13 @@ class MobileSyncClient:
                     "message": msg,
                 }
 
+            if compress:
+                upload_bytes = gzip.compress(raw_bytes, compresslevel=6)
+                gzip_encoded = True
+            else:
+                upload_bytes = raw_bytes
+                gzip_encoded = False
+
             with httpx.Client(
                 timeout=httpx.Timeout(12.0, connect=5.0),
                 verify=True,
@@ -320,8 +342,10 @@ class MobileSyncClient:
             ) as http:
                 response = http.post(
                     f"{url}/owner/desktop/sync",
-                    content=body_bytes,
-                    headers=self._headers(device_id, device_secret),
+                    content=upload_bytes,
+                    headers=self._headers(
+                        device_id, device_secret, gzip_encoded=gzip_encoded
+                    ),
                 )
 
             if response.status_code == 200:
@@ -338,7 +362,13 @@ class MobileSyncClient:
                     message=msg,
                     synced_at=synced_at,
                 )
-                log.info("mobile_sync outcome=OK bills=%d stock=%d", bills_n, stock_n)
+                log.info(
+                    "mobile_sync outcome=OK bills=%d stock=%d raw_bytes=%d upload_bytes=%d",
+                    bills_n,
+                    stock_n,
+                    len(raw_bytes),
+                    len(upload_bytes),
+                )
                 return {
                     "ok": True,
                     "skipped": False,
@@ -346,6 +376,8 @@ class MobileSyncClient:
                     "status_code": 200,
                     "synced_at": synced_at,
                     "message": msg,
+                    "raw_bytes": len(raw_bytes),
+                    "compressed_bytes": len(upload_bytes),
                     "data": resp_data,
                 }
 
@@ -494,3 +526,68 @@ class MobileSyncClient:
 
     def revoke_mobile(self, mobile_id: str) -> dict[str, Any]:
         return self._post_device_action(mobile_id, "revoke")
+
+
+class DebouncedSyncTrigger:
+    """Thread-safe debouncer coalescing rapid DB edits into one sync call."""
+
+    def __init__(
+        self,
+        callback: Callable[[], Any],
+        *,
+        delay_seconds: float = SYNC_DEBOUNCE_SECONDS,
+    ) -> None:
+        self._callback = callback
+        self.delay_seconds = max(0.01, float(delay_seconds))
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+        self._running = False
+        self._dirty_during_run = False
+        self._closed = False
+        self.trigger_count = 0
+        self.execution_count = 0
+
+    def trigger(self, _reason: str = "db_commit") -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self.trigger_count += 1
+            if self._running:
+                self._dirty_during_run = True
+                return
+            self._arm_locked(self.delay_seconds)
+
+    def _arm_locked(self, delay: float) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+        timer = threading.Timer(delay, self._fire)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def _fire(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._timer = None
+            self._running = True
+            self._dirty_during_run = False
+        try:
+            self._callback()
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self.execution_count += 1
+                self._running = False
+                if self._dirty_during_run and not self._closed:
+                    self._dirty_during_run = False
+                    self._arm_locked(self.delay_seconds)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._dirty_during_run = False
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None

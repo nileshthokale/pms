@@ -1,19 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { API_BASE } from '../config';
+import { API_BASE, AUTO_REFRESH_INTERVAL_MS, LIST_PAGE_SIZE, STATUS_POLL_INTERVAL_MS } from '../config';
 import { TRANSLATIONS, t } from '../i18n/translations';
 import { detectDeviceDefaults, formatINR, formatNumberIN } from '../utils/format';
 import { buildBillWhatsAppText, buildWhatsAppShareUrl } from '../utils/whatsapp';
 import {
   clearAuthAndCache,
+  getStoredDeviceMeta,
   getStoredLang,
   getStoredToken,
   readEndpointCache,
   setStoredLang,
   setStoredSession,
+  updateStoredDeviceMeta,
   type StorageLike,
   writeEndpointCache,
 } from '../utils/storage';
-import { ApiError, getOwnerSummary } from '../services/api';
+import { ApiError, getOwnerBills, getOwnerStock, getOwnerSummary } from '../services/api';
 
 class MemoryStorage implements StorageLike {
   private map = new Map<string, string>();
@@ -194,6 +196,75 @@ describe('API config & revocation cache wiping', () => {
 
       await expect(getOwnerSummary('tok_123')).rejects.toBeInstanceOf(ApiError);
       expect(readEndpointCache('summary', store)).toBeNull();
+    } finally {
+      globalThis.fetch = originalFetch;
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+  });
+
+  it('persists approved status for instant cached boot and keeps pagination cache clean', async () => {
+    expect(STATUS_POLL_INTERVAL_MS).toBe(2000);
+    expect(AUTO_REFRESH_INTERVAL_MS).toBe(30000);
+    expect(LIST_PAGE_SIZE).toBe(50);
+
+    const store = new MemoryStorage();
+    setStoredSession(
+      'tok_approved_1',
+      {
+        device_id: 'dev-approved',
+        device_name: 'Owner Phone',
+        shop_name: 'Shree Medical',
+        status: 'approved',
+      },
+      store
+    );
+    expect(getStoredDeviceMeta(store)?.status).toBe('approved');
+    updateStoredDeviceMeta({ status: 'revoked' }, store);
+    expect(getStoredDeviceMeta(store)?.status).toBe('revoked');
+
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const originalFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = { localStorage: store };
+    const requestedUrls: string[] = [];
+
+    try {
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.includes('/owner/stock')) {
+          return new Response(
+            JSON.stringify({
+              has_snapshot: true,
+              total: 120,
+              counts: { all: 120 },
+              items: [{ item_name: url.includes('offset=50') ? 'Page2Med' : 'Page1Med', qty: 10 }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            has_snapshot: true,
+            total: 90,
+            bills: [{ id: 1, bill_no: url.includes('offset=50') ? 'B-051' : 'B-001', total_amount: 100 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      const page1 = await getOwnerStock('tok_approved_1');
+      expect(page1.data.items[0].item_name).toBe('Page1Med');
+      expect(requestedUrls[0]).toContain('limit=50');
+      expect(requestedUrls[0]).toContain('offset=0');
+
+      const page2 = await getOwnerStock('tok_approved_1', { offset: 50 });
+      expect(page2.data.items[0].item_name).toBe('Page2Med');
+      // Page 2 must not overwrite the cached page 0 list
+      expect(readEndpointCache<{ items: Array<{ item_name: string }> }>('stock_all_', store)?.data.items[0].item_name).toBe('Page1Med');
+
+      const bills1 = await getOwnerBills('tok_approved_1');
+      expect(bills1.data.bills[0].bill_no).toBe('B-001');
+      expect(requestedUrls[2]).toContain('limit=50');
     } finally {
       globalThis.fetch = originalFetch;
       (globalThis as { window?: unknown }).window = originalWindow;
