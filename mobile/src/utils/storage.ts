@@ -1,0 +1,181 @@
+import type { CachedEnvelope, Lang, StoredDeviceMeta } from '../types';
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+  key(index: number): string | null;
+  readonly length: number;
+}
+
+export const STORAGE_KEYS = {
+  MOBILE_TOKEN: 'pms_owner_mobile_token',
+  DEVICE_META: 'pms_owner_device_meta',
+  LANG: 'pms_owner_lang',
+  CACHE_PREFIX: 'pms_owner_cache_',
+} as const;
+
+function getDefaultStorage(): StorageLike | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredToken(storage: StorageLike | null = getDefaultStorage()): string | null {
+  if (!storage) return null;
+  try {
+    const token = storage.getItem(STORAGE_KEYS.MOBILE_TOKEN);
+    return token && token.trim() ? token : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredSession(
+  token: string,
+  meta: StoredDeviceMeta,
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  storage.setItem(STORAGE_KEYS.MOBILE_TOKEN, token);
+  storage.setItem(
+    STORAGE_KEYS.DEVICE_META,
+    JSON.stringify({
+      device_id: meta.device_id,
+      device_name: meta.device_name,
+      shop_name: meta.shop_name,
+    })
+  );
+}
+
+export function getStoredDeviceMeta(
+  storage: StorageLike | null = getDefaultStorage()
+): StoredDeviceMeta | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(STORAGE_KEYS.DEVICE_META);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredDeviceMeta>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      device_id: String(parsed.device_id || ''),
+      device_name: String(parsed.device_name || ''),
+      shop_name: String(parsed.shop_name || ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function updateStoredDeviceMeta(
+  patch: Partial<StoredDeviceMeta>,
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  const current = getStoredDeviceMeta(storage) || {
+    device_id: '',
+    device_name: '',
+    shop_name: '',
+  };
+  storage.setItem(
+    STORAGE_KEYS.DEVICE_META,
+    JSON.stringify({
+      device_id: patch.device_id ?? current.device_id,
+      device_name: patch.device_name ?? current.device_name,
+      shop_name: patch.shop_name ?? current.shop_name,
+    })
+  );
+}
+
+export function getStoredLang(
+  storage: StorageLike | null = getDefaultStorage()
+): Lang {
+  if (!storage) return 'en';
+  try {
+    const v = storage.getItem(STORAGE_KEYS.LANG);
+    return v === 'mr' ? 'mr' : 'en';
+  } catch {
+    return 'en';
+  }
+}
+
+export function setStoredLang(
+  lang: Lang,
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(STORAGE_KEYS.LANG, lang);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function writeEndpointCache<T>(
+  cacheKey: string,
+  data: T,
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  const envelope: CachedEnvelope<T> = {
+    cachedAt: new Date().toISOString(),
+    data,
+  };
+  try {
+    storage.setItem(`${STORAGE_KEYS.CACHE_PREFIX}${cacheKey}`, JSON.stringify(envelope));
+  } catch {
+    // Ignore storage quota errors for large responses
+  }
+}
+
+export function readEndpointCache<T>(
+  cacheKey: string,
+  storage: StorageLike | null = getDefaultStorage()
+): CachedEnvelope<T> | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(`${STORAGE_KEYS.CACHE_PREFIX}${cacheKey}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedEnvelope<T>;
+    if (!parsed || typeof parsed !== 'object' || !('data' in parsed)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearEndpointCaches(
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  const keysToDelete: string[] = [];
+  for (let i = 0; i < storage.length; i += 1) {
+    const k = storage.key(i);
+    if (k && k.startsWith(STORAGE_KEYS.CACHE_PREFIX)) {
+      keysToDelete.push(k);
+    }
+  }
+  keysToDelete.forEach((k) => storage.removeItem(k));
+}
+
+export function clearAuthAndCache(
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  storage.removeItem(STORAGE_KEYS.MOBILE_TOKEN);
+  storage.removeItem(STORAGE_KEYS.DEVICE_META);
+  clearEndpointCaches(storage);
+
+  if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
+    try {
+      navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_OWNER_CACHE' });
+    } catch {
+      // Best-effort SW cache purge
+    }
+  }
+}
