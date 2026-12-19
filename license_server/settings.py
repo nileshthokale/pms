@@ -9,6 +9,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
+DEFAULT_MOBILE_LIMIT = 2
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -22,6 +25,11 @@ class Settings:
     admin_origin: str = ""
     environment: str = "development"
     vercel: bool = False
+    owner_mobile_limit: int = DEFAULT_MOBILE_LIMIT
+
+    def __post_init__(self):
+        if self.owner_mobile_limit < 1:
+            raise ValueError("OWNER_MOBILE_LIMIT must be at least 1")
 
     @classmethod
     def from_env(cls):
@@ -124,7 +132,15 @@ class Settings:
                 raise ValueError("LICENSE_ADMIN_ORIGIN must be an exact HTTPS origin" if vercel else "LICENSE_ADMIN_ORIGIN must be an exact HTTP/HTTPS origin")
         if vercel and not origin:
             origin = "https://pms-zeta-livid.vercel.app"
+        raw_mobile_limit = os.environ.get("OWNER_MOBILE_LIMIT", str(DEFAULT_MOBILE_LIMIT)).strip()
+        try:
+            owner_mobile_limit = int(raw_mobile_limit)
+        except ValueError as exc:
+            raise ValueError("OWNER_MOBILE_LIMIT must be an integer >= 1") from exc
+        if owner_mobile_limit < 1:
+            raise ValueError("OWNER_MOBILE_LIMIT must be at least 1")
         return cls(url, key, pepper, os.environ.get("LICENSE_KEY_ID", "primary"), threshold,
                    recent_threshold=recent_threshold,
                    cookie_name="license_admin_" + environment if vercel else "license_admin",
-                   admin_origin=origin, environment=environment, vercel=vercel)
+                   admin_origin=origin, environment=environment, vercel=vercel,
+                   owner_mobile_limit=owner_mobile_limit)

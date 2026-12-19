@@ -1,0 +1,757 @@
+"""Comprehensive tests for Owner Mobile App API, Desktop Sync, Tenant Isolation, and Super Admin controls."""
+from dataclasses import replace
+from datetime import timedelta
+import json
+import secrets
+import uuid
+
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import create_engine, func, select
+
+from license_server.app import create_app, ensure_schema_compatibility
+from license_server.models import (
+    Audit,
+    Customer,
+    Device,
+    License,
+    MobileDevice,
+    OwnerAuditLog,
+    ShopSyncSnapshot,
+)
+from license_server.security import digest, utc
+from license_server.settings import DEFAULT_MOBILE_LIMIT, Settings
+from licensing.client import LicenseClient
+from tests.licensing.conftest import MemoryStore, ServiceTransport, admin_login
+
+
+def _sample_snapshot(shop_name="Meera Medical Store", *, today="2026-12-19"):
+    return {
+        "schema_version": 1,
+        "generated_at": f"{today}T12:00:00+00:00",
+        "business_date": today,
+        "shop": {
+            "name": shop_name,
+            "address": "MG Road, Pune",
+            "phone": "9876543210",
+            "gstin": "27AABCU9603R1ZM",
+            "licence": "MH-PZ2-12345",
+            "financial_year": "2026-2027",
+        },
+        "summary": {
+            "today_sales": 15250.50,
+            "today_sales_count": 18,
+            "today_purchase": 8400.00,
+            "today_purchase_count": 3,
+            "cash_balance": 12000.0,
+            "bank_balance": 45000.0,
+            "cash_plus_bank": 57000.0,
+            "customer_outstanding_total": 4200.0,
+            "supplier_outstanding_total": 9100.0,
+            "expired_count": 1,
+            "expiring_30_count": 1,
+            "expiring_60_count": 2,
+            "expiring_90_count": 3,
+            "low_stock_count": 2,
+            "total_stock_items": 5,
+            "total_stock_value_mrp": 12500.0,
+            "top_items": [
+                {"item_id": 1, "item_name": "Dolo 650mg", "qty": 40, "amount": 1200.0},
+                {"item_id": 2, "item_name": "Azithral 500", "qty": 10, "amount": 1150.0},
+            ],
+        },
+        "stock": [
+            {
+                "batch_id": 1,
+                "item_id": 1,
+                "item_name": "Dolo 650mg",
+                "company_name": "Micro Labs",
+                "unit_name": "Strip",
+                "pack_size": "15",
+                "batch_no": "DL101",
+                "expiry": "11/26",
+                "expiry_iso": "2026-11-30",
+                "days_to_expiry": -19,
+                "expiry_bucket": "expired",
+                "qty": 5,
+                "reorder_level": 10,
+                "is_low_stock": True,
+                "mrp": 35.0,
+            },
+            {
+                "batch_id": 2,
+                "item_id": 2,
+                "item_name": "Azithral 500",
+                "company_name": "Alembic",
+                "unit_name": "Strip",
+                "pack_size": "5",
+                "batch_no": "AZ202",
+                "expiry": "01/27",
+                "expiry_iso": "2027-01-10",
+                "days_to_expiry": 22,
+                "expiry_bucket": "30",
+                "qty": 3,
+                "reorder_level": 10,
+                "is_low_stock": True,
+                "mrp": 120.0,
+            },
+            {
+                "batch_id": 3,
+                "item_id": 3,
+                "item_name": "Pan 40",
+                "company_name": "Alkem",
+                "unit_name": "Strip",
+                "pack_size": "15",
+                "batch_no": "PN303",
+                "expiry": "02/27",
+                "expiry_iso": "2027-02-05",
+                "days_to_expiry": 48,
+                "expiry_bucket": "60",
+                "qty": 50,
+                "reorder_level": 10,
+                "is_low_stock": False,
+                "mrp": 155.0,
+            },
+            {
+                "batch_id": 4,
+                "item_id": 4,
+                "item_name": "Augmentin 625",
+                "company_name": "GSK",
+                "unit_name": "Strip",
+                "pack_size": "10",
+                "batch_no": "AG404",
+                "expiry": "03/27",
+                "expiry_iso": "2027-03-10",
+                "days_to_expiry": 81,
+                "expiry_bucket": "90",
+                "qty": 25,
+                "reorder_level": 5,
+                "is_low_stock": False,
+                "mrp": 210.0,
+            },
+            {
+                "batch_id": 5,
+                "item_id": 5,
+                "item_name": "Shelcal 500",
+                "company_name": "Torrent",
+                "unit_name": "Strip",
+                "pack_size": "15",
+                "batch_no": "SH505",
+                "expiry": "12/27",
+                "expiry_iso": "2027-12-31",
+                "days_to_expiry": 377,
+                "expiry_bucket": "ok",
+                "qty": 80,
+                "reorder_level": 10,
+                "is_low_stock": False,
+                "mrp": 140.0,
+            },
+        ],
+        "outstanding": {
+            "customers": [
+                {
+                    "party_id": 101,
+                    "party_type": "customer",
+                    "name": "Ramesh Kulkarni",
+                    "phone": "9822001122",
+                    "city": "Pune",
+                    "balance": 4200.0,
+                    "balance_type": "Dr",
+                    "ledger": [
+                        {
+                            "date": "2026-12-18",
+                            "voucher_no": "BILL-101",
+                            "voucher_type": "Sales",
+                            "description": "Credit bill",
+                            "debit": 4200.0,
+                            "credit": 0.0,
+                            "balance": 4200.0,
+                        }
+                    ],
+                }
+            ],
+            "suppliers": [
+                {
+                    "party_id": 201,
+                    "party_type": "supplier",
+                    "name": "Sahyadri Pharma Distributors",
+                    "phone": "9811223344",
+                    "city": "Mumbai",
+                    "balance": 9100.0,
+                    "balance_type": "Cr",
+                    "ledger": [
+                        {
+                            "date": "2026-12-15",
+                            "voucher_no": "PUR-55",
+                            "voucher_type": "Purchase",
+                            "description": "Stock invoice",
+                            "debit": 0.0,
+                            "credit": 9100.0,
+                            "balance": 9100.0,
+                        }
+                    ],
+                }
+            ],
+        },
+        "bills": [
+            {
+                "id": 501,
+                "bill_no": "INV-501",
+                "sale_date": today,
+                "sale_time": "10:15",
+                "sale_type": "Cash",
+                "customer_name": "Walk-in",
+                "patient_name": "Anita Patil",
+                "doctor_name": "Dr. Joshi",
+                "total_amount": 350.0,
+                "discount": 0.0,
+                "round_off": 0.0,
+                "net_amount": 350.0,
+                "paid_amount": 350.0,
+                "items_count": 2,
+                "items": [
+                    {
+                        "item_name": "Dolo 650mg",
+                        "batch_no": "DL101",
+                        "expiry": "11/26",
+                        "qty": 5,
+                        "mrp": 35.0,
+                        "discount": 0.0,
+                        "amount": 175.0,
+                    },
+                    {
+                        "item_name": "Pan 40",
+                        "batch_no": "PN303",
+                        "expiry": "02/27",
+                        "qty": 1,
+                        "mrp": 175.0,
+                        "discount": 0.0,
+                        "amount": 175.0,
+                    },
+                ],
+            },
+            {
+                "id": 502,
+                "bill_no": "INV-502",
+                "sale_date": today,
+                "sale_time": "11:20",
+                "sale_type": "Credit",
+                "customer_name": "Ramesh Kulkarni",
+                "patient_name": "Ramesh Kulkarni",
+                "doctor_name": "Dr. Deshmukh",
+                "total_amount": 1200.0,
+                "discount": 0.0,
+                "round_off": 0.0,
+                "net_amount": 1200.0,
+                "paid_amount": 0.0,
+                "items_count": 1,
+                "items": [
+                    {
+                        "item_name": "Azithral 500",
+                        "batch_no": "AZ202",
+                        "expiry": "01/27",
+                        "qty": 10,
+                        "mrp": 120.0,
+                        "discount": 0.0,
+                        "amount": 1200.0,
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def _desktop_headers(client: LicenseClient) -> dict[str, str]:
+    return {
+        "X-Device-Id": client.state["device_id"],
+        "X-Device-Secret": client.state["device_secret"],
+    }
+
+
+def _create_second_tenant(env):
+    cust_id = str(uuid.uuid4())
+    lic_id = str(uuid.uuid4())
+    activation = secrets.token_urlsafe(48)
+    with env["app"].state.sessions() as session:
+        session.add(Customer(id=cust_id, name="Tenant B Pharmacy"))
+        session.flush()
+        session.add(
+            License(
+                id=lic_id,
+                customer_id=cust_id,
+                activation_hash=digest(activation, env["settings"].pepper),
+                expires_at=env["clock"].now() + timedelta(days=30),
+                max_devices=2,
+                status="ACTIVE",
+            )
+        )
+        session.commit()
+    client_b = LicenseClient(
+        env["config"],
+        MemoryStore(),
+        clock=env["clock"],
+        transport=ServiceTransport(env["api"]),
+    )
+    assert client_b.validate(activation_key=activation).allowed
+    return {"customer_id": cust_id, "license_id": lic_id, "activation": activation, "client": client_b}
+
+
+def test_settings_mobile_limit_and_schema_compatibility(env, monkeypatch, tmp_path):
+    assert DEFAULT_MOBILE_LIMIT == 2
+    assert env["settings"].owner_mobile_limit == 2
+
+    with pytest.raises(ValueError):
+        Settings("postgresql+psycopg://u:p@h/db", env["key"], env["settings"].pepper, owner_mobile_limit=0)
+
+    monkeypatch.setenv("LICENSE_DATABASE_URL", "postgresql+psycopg://u:p@h/db")
+    monkeypatch.setenv("LICENSE_SECRET_PEPPER", "p" * 40)
+    monkeypatch.setenv("OWNER_MOBILE_LIMIT", "0")
+    with pytest.raises(ValueError):
+        Settings.from_env()
+
+    monkeypatch.setenv("OWNER_MOBILE_LIMIT", "3")
+    loaded = Settings.from_env()
+    assert loaded.owner_mobile_limit == 3
+
+    fresh_engine = create_engine("sqlite:///" + str(tmp_path / "compat_check.db"))
+    ensure_schema_compatibility(fresh_engine)
+    from sqlalchemy import inspect
+
+    tables = set(inspect(fresh_engine).get_table_names())
+    assert {"mobile_devices", "shop_sync_snapshot", "owner_audit_log"} <= tables
+    fresh_engine.dispose()
+
+
+def test_owner_connect_flow_cors_status_and_desktop_approval_and_data_endpoints(activated):
+    env = activated
+    api = env["api"]
+    desk_hdrs = _desktop_headers(env["client"])
+
+    # CORS preflight on /owner/* and NO CORS on /admin/* or /v1/*
+    opt = api.options("/owner/connect", headers={"Origin": "https://owner.example.test"})
+    assert opt.status_code == 204
+    assert opt.headers.get("access-control-allow-origin") == "*"
+    assert opt.headers.get("access-control-allow-methods") == "GET, POST, OPTIONS"
+    assert opt.headers.get("access-control-allow-headers") == "Authorization, Content-Type"
+
+    admin_res = api.get("/admin/summary")
+    assert admin_res.status_code == 401
+    assert "access-control-allow-origin" not in {k.lower() for k in admin_res.headers}
+
+    # Unknown key -> 401 + CORS header present on error response
+    bad = api.post("/owner/connect", json={"license_key": "invalid-key-value", "device_name": "Phone"})
+    assert bad.status_code == 401
+    assert bad.headers.get("access-control-allow-origin") == "*"
+
+    # Connect with case-insensitive License UUID
+    conn = api.post(
+        "/owner/connect",
+        json={
+            "license_key": env["license_id"].upper(),
+            "device_name": "Owner iPhone",
+            "device_model": "iPhone 15",
+            "platform": "ios",
+        },
+    )
+    assert conn.status_code == 200
+    cdata = conn.json()
+    assert cdata["status"] == "pending"
+    assert cdata["shop_name"] == "Test pharmacy"
+    assert cdata["mobile_limit"] == 2
+    assert cdata["message"] == "Waiting for approval on desktop app"
+    mobile_id = cdata["device_id"]
+    token = cdata["mobile_token"]
+    mob_hdrs = {"Authorization": f"Bearer {token}"}
+
+    # Token hash stored, raw key/token never stored in audit
+    with env["app"].state.sessions() as session:
+        row = session.get(MobileDevice, mobile_id)
+        assert row is not None and row.token_hash == digest(token, env["settings"].pepper)
+        assert row.token_hash != token
+        audit_text = " ".join(
+            (a.detail or "") for a in session.scalars(select(OwnerAuditLog))
+        )
+        assert token not in audit_text
+        assert env["activation"] not in audit_text
+
+    # Pending mobile sees status=pending, updates last_seen, cannot access data (403)
+    st_pending = api.get("/owner/status", headers=mob_hdrs)
+    assert st_pending.status_code == 200
+    assert st_pending.json()["status"] == "pending"
+    assert st_pending.json()["license_valid"] is True
+    assert api.get("/owner/summary", headers=mob_hdrs).status_code == 403
+
+    # Desktop lists pending
+    dpend = api.get("/owner/desktop/pending", headers=desk_hdrs)
+    assert dpend.status_code == 200
+    assert dpend.json()["approved_count"] == 0
+    assert len(dpend.json()["pending"]) == 1
+    assert dpend.json()["pending"][0]["device_id"] == mobile_id
+
+    # Desktop approves mobile
+    allow = api.post(f"/owner/desktop/devices/{mobile_id}/allow", headers=desk_hdrs)
+    assert allow.status_code == 200
+    assert allow.json()["status"] == "approved"
+
+    # Before first sync -> has_snapshot=False and no fake numbers
+    empty_sum = api.get("/owner/summary", headers=mob_hdrs)
+    assert empty_sum.status_code == 200
+    assert empty_sum.json()["has_snapshot"] is False
+    assert empty_sum.json()["summary"] is None
+    assert api.get("/owner/stock", headers=mob_hdrs).json()["has_snapshot"] is False
+    assert api.get("/owner/outstanding", headers=mob_hdrs).json()["has_snapshot"] is False
+    assert api.get("/owner/bills", headers=mob_hdrs).json()["has_snapshot"] is False
+
+    # Desktop pushes snapshot -> count(ShopSyncSnapshot) == 1 even after multiple syncs
+    env["clock"].advance(30)
+    payload1 = _sample_snapshot("Meera Medical Store")
+    sync1 = api.post("/owner/desktop/sync", headers=desk_hdrs, json=payload1)
+    assert sync1.status_code == 200
+    assert sync1.json()["ok"] is True
+
+    env["clock"].advance(30)
+    payload2 = _sample_snapshot("Meera Medical Store Updated")
+    sync2 = api.post("/owner/desktop/sync", headers=desk_hdrs, json=payload2)
+    assert sync2.status_code == 200
+
+    with env["app"].state.sessions() as session:
+        snap_count = session.scalar(
+            select(func.count()).select_from(ShopSyncSnapshot).where(ShopSyncSnapshot.license_id == env["license_id"])
+        )
+        assert snap_count == 1
+        snap = session.get(ShopSyncSnapshot, env["license_id"])
+        assert snap.shop_name == "Meera Medical Store Updated"
+        desk_row = session.get(Device, env["client"].state["device_id"])
+        assert utc(desk_row.last_seen) >= env["clock"].now() - timedelta(seconds=1)
+
+    # Verify /owner/summary
+    sdata = api.get("/owner/summary", headers=mob_hdrs).json()
+    assert sdata["has_snapshot"] is True
+    assert sdata["shop"]["name"] == "Meera Medical Store Updated"
+    assert sdata["summary"]["today_sales"] == 15250.50
+
+    # Verify /owner/stock filters (0<=30, 0<=60, 0<=90, <0, low_stock, search)
+    st_all = api.get("/owner/stock", headers=mob_hdrs).json()
+    assert st_all["counts"] == {
+        "all": 5,
+        "low_stock": 2,
+        "expiring_30": 1,
+        "expiring_60": 2,
+        "expiring_90": 3,
+        "expired": 1,
+    }
+    assert api.get("/owner/stock?filter=expired", headers=mob_hdrs).json()["items"][0]["item_name"] == "Dolo 650mg"
+    assert len(api.get("/owner/stock?filter=expiring_60", headers=mob_hdrs).json()["items"]) == 2
+    assert len(api.get("/owner/stock?filter=expiring_90", headers=mob_hdrs).json()["items"]) == 3
+    assert len(api.get("/owner/stock?filter=low_stock", headers=mob_hdrs).json()["items"]) == 2
+    assert api.get("/owner/stock?q=alembic", headers=mob_hdrs).json()["total"] == 1
+
+    # Verify /owner/outstanding and ledger detail
+    out_all = api.get("/owner/outstanding", headers=mob_hdrs).json()
+    assert out_all["totals"] == {"customer_receivable": 4200.0, "supplier_payable": 9100.0}
+    assert "ledger" not in out_all["customers"][0]
+    assert out_all["customers"][0]["ledger_count"] == 1
+    assert len(api.get("/owner/outstanding?type=customer", headers=mob_hdrs).json()["suppliers"]) == 0
+    assert len(api.get("/owner/outstanding?type=supplier&q=sahyadri", headers=mob_hdrs).json()["suppliers"]) == 1
+
+    ledger_res = api.get("/owner/outstanding/customer/101", headers=mob_hdrs)
+    assert ledger_res.status_code == 200
+    assert len(ledger_res.json()["ledger"]) == 1
+    assert api.get("/owner/outstanding/customer/9999", headers=mob_hdrs).status_code == 404
+
+    # Verify /owner/bills and bill detail
+    bills_res = api.get("/owner/bills?sale_type=Credit", headers=mob_hdrs).json()
+    assert bills_res["total"] == 1
+    assert "items" not in bills_res["bills"][0]
+    assert bills_res["bills"][0]["bill_no"] == "INV-502"
+
+    # Pagination on /owner/stock and /owner/bills
+    paged_stock = api.get("/owner/stock?limit=2&offset=1", headers=mob_hdrs).json()
+    assert paged_stock["total"] == 5 and len(paged_stock["items"]) == 2
+    paged_bills = api.get("/owner/bills?limit=1&offset=1", headers=mob_hdrs).json()
+    assert paged_bills["total"] == 2 and len(paged_bills["bills"]) == 1
+
+    # Blank connect key -> 422, and CORS absent on /v1/*
+    assert api.post("/owner/connect", json={"license_key": "   "}).status_code == 422
+    v1_res = api.post("/v1/devices/register", json={"device_id": "invalid", "device_secret": "short"})
+    assert "access-control-allow-origin" not in {k.lower() for k in v1_res.headers}
+
+    bdetail = api.get("/owner/bills/501", headers=mob_hdrs)
+    assert bdetail.status_code == 200
+    assert len(bdetail.json()["bill"]["items"]) == 2
+    assert api.get("/owner/bills/9999", headers=mob_hdrs).status_code == 404
+
+
+def test_connect_rate_limiting_and_pending_cap(env):
+    # 1. IP rate limit: 10 requests per 900s -> 11th returns 429
+    for i in range(10):
+        resp = env["api"].post("/owner/connect", json={"license_key": f"bad-key-{i}"})
+        assert resp.status_code == 401
+    blocked_ip = env["api"].post("/owner/connect", json={"license_key": "bad-key-10"})
+    assert blocked_ip.status_code == 429
+
+    # 2. Key rate limit across distinct IPs (Vercel x-vercel-forwarded-for path)
+    vercel_settings = replace(env["settings"], vercel=True, admin_origin="https://testserver")
+    app_v = create_app(vercel_settings, engine=env["app"].state.engine, clock=env["clock"].now)
+    with TestClient(app_v, base_url="https://testserver") as api_v:
+        same_key = "shared-unknown-key-check"
+        for i in range(10):
+            r = api_v.post(
+                "/owner/connect",
+                headers={"x-vercel-forwarded-for": f"203.0.113.{10 + i}"},
+                json={"license_key": same_key},
+            )
+            assert r.status_code == 401
+        blocked_key = api_v.post(
+            "/owner/connect",
+            headers={"x-vercel-forwarded-for": "203.0.113.99"},
+            json={"license_key": same_key},
+        )
+        assert blocked_key.status_code == 429
+
+    # 3. Pending cap: up to 5 pending requests allowed, 6th returns 429
+    env["clock"].advance(901)
+    for i in range(5):
+        r = env["api"].post(
+            "/owner/connect",
+            json={"activation_key": env["activation"], "device_name": f"Phone {i}"},
+        )
+        assert r.status_code == 200
+    r6 = env["api"].post(
+        "/owner/connect",
+        json={"activation_key": env["activation"], "device_name": "Phone 6"},
+    )
+    assert r6.status_code == 429
+
+
+def test_mobile_limit_enforcement_and_desktop_deny_and_revoke(activated):
+    env = activated
+    desk_hdrs = _desktop_headers(env["client"])
+
+    # Connect 3 mobiles (limit = 2)
+    tokens = []
+    ids = []
+    for i in range(3):
+        res = env["api"].post(
+            "/owner/connect",
+            json={"license_key": env["activation"], "device_name": f"Mobile {i}"},
+        )
+        assert res.status_code == 200
+        ids.append(res.json()["device_id"])
+        tokens.append(res.json()["mobile_token"])
+
+    # Approve 2 -> succeed; 3rd -> 409 conflict
+    assert env["api"].post(f"/owner/desktop/devices/{ids[0]}/allow", headers=desk_hdrs).status_code == 200
+    assert env["api"].post(f"/owner/desktop/devices/{ids[1]}/allow", headers=desk_hdrs).status_code == 200
+    assert env["api"].post(f"/owner/desktop/devices/{ids[2]}/allow", headers=desk_hdrs).status_code == 409
+
+    # New connect when approved == 2 -> 409
+    assert env["api"].post("/owner/connect", json={"license_key": env["activation"]}).status_code == 409
+
+    # Deny the pending 3rd mobile -> status=revoked
+    deny = env["api"].post(f"/owner/desktop/devices/{ids[2]}/deny", headers=desk_hdrs)
+    assert deny.status_code == 200
+    st2 = env["api"].get("/owner/status", headers={"Authorization": f"Bearer {tokens[2]}"}).json()
+    assert st2["status"] == "revoked"
+    assert st2["reason"] == "Denied on desktop"
+
+    # Revoke approved mobile #1 from desktop -> frees slot & blocks mobile #1 immediately
+    rev = env["api"].post(f"/owner/desktop/devices/{ids[0]}/revoke", headers=desk_hdrs)
+    assert rev.status_code == 200
+    assert env["api"].get("/owner/summary", headers={"Authorization": f"Bearer {tokens[0]}"}).status_code == 403
+
+    # Verify revoked status does not update last_seen
+    with env["app"].state.sessions() as session:
+        before_ls = utc(session.get(MobileDevice, ids[0]).last_seen)
+    env["clock"].advance(120)
+    st0 = env["api"].get("/owner/status", headers={"Authorization": f"Bearer {tokens[0]}"}).json()
+    assert st0["status"] == "revoked"
+    with env["app"].state.sessions() as session:
+        assert utc(session.get(MobileDevice, ids[0]).last_seen) == before_ls
+
+    # Now a new mobile can connect because approved dropped to 1 < 2
+    res_new = env["api"].post("/owner/connect", json={"license_key": env["activation"], "device_name": "Replacement"})
+    assert res_new.status_code == 200
+    new_id = res_new.json()["device_id"]
+    new_tok = res_new.json()["mobile_token"]
+    assert env["api"].post(f"/owner/desktop/devices/{new_id}/allow", headers=desk_hdrs).status_code == 200
+
+    # Mobile logout revokes itself
+    out = env["api"].post("/owner/logout", headers={"Authorization": f"Bearer {new_tok}"})
+    assert out.status_code == 200 and out.json() == {"ok": True}
+    assert env["api"].get("/owner/summary", headers={"Authorization": f"Bearer {new_tok}"}).status_code == 403
+
+
+def test_tenant_isolation_between_licenses(activated):
+    env = activated
+    tenant_b = _create_second_tenant(env)
+    desk_a = _desktop_headers(env["client"])
+    desk_b = _desktop_headers(tenant_b["client"])
+
+    # Connect + approve mobile A and mobile B
+    con_a = env["api"].post("/owner/connect", json={"license_key": env["activation"], "device_name": "A-Phone"}).json()
+    con_b = env["api"].post("/owner/connect", json={"license_key": tenant_b["activation"], "device_name": "B-Phone"}).json()
+    mob_a_id, mob_a_tok = con_a["device_id"], con_a["mobile_token"]
+    mob_b_id, mob_b_tok = con_b["device_id"], con_b["mobile_token"]
+
+    # Desktop A CANNOT allow/deny/revoke Mobile B
+    assert env["api"].post(f"/owner/desktop/devices/{mob_b_id}/allow", headers=desk_a).status_code == 404
+    assert env["api"].post(f"/owner/desktop/devices/{mob_b_id}/deny", headers=desk_a).status_code == 404
+    assert env["api"].post(f"/owner/desktop/devices/{mob_b_id}/revoke", headers=desk_a).status_code == 404
+
+    assert env["api"].post(f"/owner/desktop/devices/{mob_a_id}/allow", headers=desk_a).status_code == 200
+    assert env["api"].post(f"/owner/desktop/devices/{mob_b_id}/allow", headers=desk_b).status_code == 200
+
+    # Desktop B pushes Tenant B snapshot; Desktop A pushes Tenant A snapshot
+    snap_a = _sample_snapshot("Shop Alpha")
+    snap_b = _sample_snapshot("Shop Beta")
+    snap_b["summary"]["today_sales"] = 99999.0
+    snap_b["stock"][0]["item_name"] = "Secret Beta Med"
+    snap_b["outstanding"]["customers"][0]["party_id"] = 888
+    snap_b["outstanding"]["customers"][0]["name"] = "Beta Customer"
+    snap_b["bills"][0]["id"] = 999
+    snap_b["bills"][0]["bill_no"] = "BETA-999"
+
+    assert env["api"].post("/owner/desktop/sync", headers=desk_a, json=snap_a).status_code == 200
+    assert env["api"].post("/owner/desktop/sync", headers=desk_b, json=snap_b).status_code == 200
+
+    hdr_a = {"Authorization": f"Bearer {mob_a_tok}"}
+    hdr_b = {"Authorization": f"Bearer {mob_b_tok}"}
+
+    # Mobile A sees ONLY Alpha, never Beta
+    api_get_shop = env["api"].get("/owner/summary", headers=hdr_a).json()
+    assert api_get_shop["shop"]["name"] == "Shop Alpha"
+    assert api_get_shop["summary"]["today_sales"] == 15250.50
+    stock_a_text = json.dumps(env["api"].get("/owner/stock", headers=hdr_a).json())
+    assert "Secret Beta Med" not in stock_a_text
+    assert env["api"].get("/owner/outstanding/customer/888", headers=hdr_a).status_code == 404
+    bills_a_text = json.dumps(env["api"].get("/owner/bills", headers=hdr_a).json())
+    assert "BETA-999" not in bills_a_text
+    assert env["api"].get("/owner/bills/999", headers=hdr_a).status_code == 404
+
+    # Mobile B sees ONLY Beta
+    assert env["api"].get("/owner/summary", headers=hdr_b).json()["shop"]["name"] == "Shop Beta"
+    assert env["api"].get("/owner/bills/999", headers=hdr_b).status_code == 200
+
+
+def test_revoked_and_expired_license_blocks_mobile_and_desktop_and_sync_validation(activated):
+    env = activated
+    desk_hdrs = _desktop_headers(env["client"])
+
+    con = env["api"].post("/owner/connect", json={"license_key": env["activation"], "device_name": "Owner Phone"}).json()
+    mob_id, mob_tok = con["device_id"], con["mobile_token"]
+    mob_hdrs = {"Authorization": f"Bearer {mob_tok}"}
+    assert env["api"].post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+    assert env["api"].post("/owner/desktop/sync", headers=desk_hdrs, json=_sample_snapshot()).status_code == 200
+
+    # Sync validation: invalid schema -> 422; >5MB -> 413
+    assert env["api"].post("/owner/desktop/sync", headers=desk_hdrs, json={"schema_version": 2}).status_code == 422
+    oversized = b'{"schema_version":1,"shop":{},"summary":{},"stock":[],"outstanding":{},"bills":["' + (b"x" * (5 * 1024 * 1024)) + b'"]}'
+    assert env["api"].post("/owner/desktop/sync", headers={**desk_hdrs, "Content-Type": "application/json"}, content=oversized).status_code == 413
+
+    # Disable license -> mobile gets 403 and NO data, /owner/status reports license_valid=False, connect gets 403
+    with env["app"].state.sessions() as session:
+        session.get(License, env["license_id"]).status = "DISABLED"
+        session.commit()
+
+    for path in ["/owner/summary", "/owner/stock", "/owner/outstanding", "/owner/outstanding/customer/101", "/owner/bills", "/owner/bills/501"]:
+        r = env["api"].get(path, headers=mob_hdrs)
+        assert r.status_code == 403
+        assert "Meera Medical Store" not in r.text
+    st = env["api"].get("/owner/status", headers=mob_hdrs).json()
+    assert st["license_valid"] is False and st["license_status"] == "REVOKED"
+    assert env["api"].post("/owner/connect", json={"license_key": env["activation"]}).status_code == 403
+    assert env["api"].get("/owner/desktop/pending", headers=desk_hdrs).status_code == 403
+
+    # Archive license -> connect gets 403
+    with env["app"].state.sessions() as session:
+        session.get(License, env["license_id"]).status = "ARCHIVED"
+        session.commit()
+    assert env["api"].post("/owner/connect", json={"license_key": env["activation"]}).status_code == 403
+
+    # Expire license -> mobile gets 403, /owner/status reports license_valid=False & EXPIRED
+    with env["app"].state.sessions() as session:
+        lic = session.get(License, env["license_id"])
+        lic.status = "ACTIVE"
+        lic.expires_at = env["clock"].now() - timedelta(minutes=1)
+        session.commit()
+    assert env["api"].get("/owner/summary", headers=mob_hdrs).status_code == 403
+    st_exp = env["api"].get("/owner/status", headers=mob_hdrs).json()
+    assert st_exp["license_valid"] is False and st_exp["license_status"] == "EXPIRED"
+    assert env["api"].post("/owner/connect", json={"license_key": env["activation"]}).status_code == 403
+
+
+def test_admin_and_mobile_auth_isolation_and_super_admin_controls(activated):
+    env = activated
+    desk_hdrs = _desktop_headers(env["client"])
+
+    con = env["api"].post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "Galaxy S24", "device_model": "SM-S921B", "platform": "android"},
+    ).json()
+    mob_id, mob_tok = con["device_id"], con["mobile_token"]
+    mob_hdrs = {"Authorization": f"Bearer {mob_tok}"}
+    assert env["api"].post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+    assert env["api"].post("/owner/desktop/sync", headers=desk_hdrs, json=_sample_snapshot()).status_code == 200
+
+    # Mobile token CANNOT access /admin/*
+    assert env["api"].get("/admin/summary", headers=mob_hdrs).status_code == 401
+    assert env["api"].get(f"/admin/licenses/{env['license_id']}/devices", headers=mob_hdrs).status_code == 401
+
+    # Admin cookie CANNOT access /owner/*
+    admin_hdrs = admin_login(env)
+    assert env["api"].get("/owner/summary").status_code == 401
+    assert env["api"].get("/owner/status").status_code == 401
+    assert env["api"].get("/owner/desktop/pending").status_code == 401
+
+    # Super Admin /admin/summary and /admin/licenses expose additive mobile fields cleanly
+    summary = env["api"].get("/admin/summary").json()
+    assert summary["mobile_approved"] == 1
+    assert summary["mobile_pending"] == 0
+
+    licenses = env["api"].get("/admin/licenses").json()["licenses"]
+    assert licenses[0]["mobile_authorized_count"] == 1
+    assert licenses[0]["mobile_pending_count"] == 0
+    assert licenses[0]["mobile_limit"] == 2
+    assert licenses[0]["last_synced_at"] is not None
+
+    # Super Admin GET /admin/licenses/{license_id}/devices
+    assert env["api"].get(f"/admin/licenses/{uuid.uuid4()}/devices").status_code == 404
+    dev_res = env["api"].get(f"/admin/licenses/{env['license_id']}/devices")
+    assert dev_res.status_code == 200
+    assert "access-control-allow-origin" not in {k.lower() for k in dev_res.headers}
+    dev_payload = dev_res.json()
+    assert len(dev_payload["desktop_devices"]) == 1
+    assert len(dev_payload["mobile_devices"]) == 1
+    m = dev_payload["mobile_devices"][0]
+    assert m["mobile_id"] == mob_id
+    assert m["device_name"] == "Galaxy S24"
+    assert m["device_model"] == "SM-S921B"
+    assert m["platform"] == "android"
+    assert m["status"] == "approved"
+    assert m["last_seen"] and m["created_at"] and m["approved_at"]
+    assert "token_hash" not in dev_res.text
+    assert mob_tok not in dev_res.text
+
+    # Super Admin POST /admin/mobile-devices/{mobile_id}/revoke validation & security
+    revoke_path = f"/admin/mobile-devices/{mob_id}/revoke"
+    assert env["api"].post(revoke_path, headers={}, json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "No CSRF"}).status_code == 403
+    assert env["api"].post(revoke_path, headers={**admin_hdrs, "Origin": "https://evil.test"}, json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "Bad origin"}).status_code == 403
+    assert env["api"].post(revoke_path, headers=admin_hdrs, json={"confirm": False, "confirmed_mobile_id": mob_id, "reason": "Valid reason"}).status_code == 422
+    assert env["api"].post(revoke_path, headers=admin_hdrs, json={"confirm": True, "confirmed_mobile_id": str(uuid.uuid4()), "reason": "Mismatch"}).status_code == 400
+    assert env["api"].post(revoke_path, headers=admin_hdrs, json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "no"}).status_code == 422
+
+    # Valid Super Admin mobile revoke
+    ok_rev = env["api"].post(
+        revoke_path,
+        headers=admin_hdrs,
+        json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "Phone lost by owner"},
+    )
+    assert ok_rev.status_code == 200
+    assert ok_rev.json()["status"] == "revoked"
+    assert env["api"].get("/owner/summary", headers=mob_hdrs).status_code == 403
+    assert env["api"].get("/owner/status", headers=mob_hdrs).json()["status"] == "revoked"
+
+    with env["app"].state.sessions() as session:
+        assert session.scalar(select(Audit).where(Audit.event == "mobile_device_revoked", Audit.device_id == mob_id)) is not None
+        assert session.scalar(select(OwnerAuditLog).where(OwnerAuditLog.event == "mobile_revoked_by_admin", OwnerAuditLog.mobile_device_id == mob_id)) is not None

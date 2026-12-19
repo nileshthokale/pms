@@ -107,7 +107,7 @@ class Registration(DeviceRequest):
 
 
 def ensure_schema_compatibility(engine):
-    """Idempotently ensure database schema exists and constraints allow ARCHIVED status."""
+    """Idempotently ensure database schema exists (including owner mobile tables) and constraints allow ARCHIVED status."""
     try:
         from license_server.models import Base
         Base.metadata.create_all(engine)
@@ -132,6 +132,19 @@ def ensure_schema_compatibility(engine):
                 """))
                 conn.execute(text("ALTER TABLE devices ADD COLUMN IF NOT EXISTS ip_address VARCHAR(45);"))
                 conn.execute(text("ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_info JSONB;"))
+                conn.execute(text("""
+                    DO $$
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM pg_constraint WHERE conname = 'mobile_devices_status_check'
+                        ) THEN
+                            ALTER TABLE mobile_devices DROP CONSTRAINT mobile_devices_status_check;
+                        END IF;
+                        ALTER TABLE mobile_devices ADD CONSTRAINT mobile_devices_status_check CHECK (status IN ('pending', 'approved', 'revoked'));
+                    EXCEPTION WHEN OTHERS THEN
+                        NULL;
+                    END $$;
+                """))
         except Exception:
             pass
 
@@ -200,6 +213,10 @@ def create_app(settings=None, *, engine=None, clock=utcnow):
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        if request.url.path == "/owner" or request.url.path.startswith("/owner/"):
+            response.headers["Access-Control-Allow-Origin"] = "*"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
         return response
 
     def db():
@@ -387,6 +404,9 @@ def create_app(settings=None, *, engine=None, clock=utcnow):
         audit(session, "device_shutdown", "device", device.id, "Graceful application shutdown")
         session.commit()
         return {"status": "offline", "device_id": device.id, "timestamp": now.isoformat()}
+
+    from license_server.owner_routes import create_owner_router
+    app.include_router(create_owner_router(settings, sessions, clock, throttle, request_ip, shutdown_registry=shutdown_registry))
 
     from super_admin.backend.routes import create_admin_router
     app.include_router(create_admin_router(settings, sessions, clock, audit, throttle, request_ip, shutdown_registry=shutdown_registry))

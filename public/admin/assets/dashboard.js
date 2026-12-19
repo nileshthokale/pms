@@ -418,11 +418,25 @@ function renderLicenses(data) {
     }
     row.append(status, expTd);
     const usage = node('td',null,'capacity'), label = node('div',null,'capacity-label'); label.append(node('span',`${l.authorized_devices} / ${l.max_devices}`),node('span','authorized'));
-    const track = node('div',null,'capacity-track'), fill = node('div',null,'capacity-fill');fill.style.width = `${Math.min(100,l.authorized_devices/l.max_devices*100)}%`;track.append(fill);usage.append(label,track);row.append(usage);
+    const track = node('div',null,'capacity-track'), fill = node('div',null,'capacity-fill');fill.style.width = `${Math.min(100,l.authorized_devices/l.max_devices*100)}%`;track.append(fill);usage.append(label,track);
+    const mobApproved = l.mobile_authorized_count ?? 0;
+    const mobLimit = l.mobile_limit ?? 2;
+    const mobPending = l.mobile_pending_count ?? 0;
+    const mobRow = node('div', null, 'mobile-capacity-row');
+    mobRow.append(node('span', `Mobiles: ${mobApproved}/${mobLimit}`, 'mobile-usage-pill'));
+    if (mobPending > 0) {
+      mobRow.append(node('span', `${mobPending} pending`, 'badge pending mobile-pending-pill'));
+    }
+    usage.append(mobRow);
+    if (l.last_synced_at) {
+      usage.append(node('small', `Owner sync: ${timeAgo(l.last_synced_at)}`, 'sub-label mobile-sync-sub'));
+    }
+    row.append(usage);
     const actions = node('td',null,'actions');
     const actionBtns = node('div', null, 'action-cell-buttons');
     const isInactive = l.status === 'REVOKED' || l.status === 'ARCHIVED';
     actionBtns.append(
+      button('Devices', () => showLicense(l), 'secondary'),
       button('Renew', () => openRenewDialog(l)),
       button('Edit', () => openEditLicenseDialog(l)),
       button(isInactive ? 'Reactivate' : 'Revoke', () => confirmAction('licenses', l.license_id, isInactive), isInactive ? 'secondary' : 'danger')
@@ -1423,17 +1437,24 @@ async function showDevice(id) {
 
 async function showLicense(l) {
   const version = ++detailVersion;
-  openDetail('License details', 'SOFTWARE AUTHORIZATION');
+  openDetail('License & devices', 'SOFTWARE AUTHORIZATION');
   const identity = node('div', null, 'detail-identity');
   identity.append(icon('shield'), node('h3', l.customer), badge(l.status), node('p', l.license_id, 'mono'));
   const associations = node('div', null, 'associated-devices');
-  associations.append(node('h3', 'Associated installations'), node('p', 'Loading devices…', 'detail-note'));
+  associations.append(node('h3', 'Desktop workstations'), node('p', 'Loading devices…', 'detail-note'));
+  const mobileSection = node('div', null, 'associated-mobile-devices');
+  mobileSection.append(node('h3', 'Owner mobile devices'), node('p', 'Loading mobile devices…', 'detail-note'));
+  const mobApproved = l.mobile_authorized_count ?? 0;
+  const mobLimit = l.mobile_limit ?? 2;
+  const mobPending = l.mobile_pending_count ?? 0;
+  const mobileSummaryTxt = `${mobApproved} / ${mobLimit} approved${mobPending ? ` (${mobPending} pending)` : ''}`;
   el('detail-body').replaceChildren(identity, detailFields([
     ['Customer ID', l.customer_id],
     ['Expires', stamp(l.expires_at)],
-    ['Authorized', `${l.authorized_devices} devices`],
-    ['Device limit', l.max_devices]
-  ]), associations);
+    ['Desktop authorized', `${l.authorized_devices} / ${l.max_devices} devices`],
+    ['Mobile access', mobileSummaryTxt],
+    ['Last owner sync', l.last_synced_at ? `${stampExact(l.last_synced_at)} (${timeAgo(l.last_synced_at)})` : 'Never synced']
+  ]), associations, mobileSection);
   const isInactive = l.status === 'REVOKED' || l.status === 'ARCHIVED';
   const licenseDetailActions = [
     button('Renew license', () => { el('detail-dialog').close(); openRenewDialog(l); }),
@@ -1446,26 +1467,73 @@ async function showLicense(l) {
   }
   el('detail-actions').replaceChildren(...licenseDetailActions);
   try {
-    const data = await api('/devices?' + new URLSearchParams({license_id: l.license_id, limit: 20}));
+    const data = await api(`/licenses/${encodeURIComponent(l.license_id)}/devices`);
     if (version !== detailVersion || !el('detail-dialog').open) return;
-    associations.replaceChildren(node('h3', 'Associated installations'));
-    for (const d of data.devices) {
+    const desktopDevices = data.desktop_devices || [];
+    associations.replaceChildren(node('h3', `Desktop workstations (${desktopDevices.length})`));
+    for (const d of desktopDevices) {
       const b = button(null, () => showDevice(d.device_id), '');
-      b.append(node('span', d.device_id.slice(0, 8) + ' · App ' + d.app_version), badge(d.effective_status));
+      b.append(node('span', `${d.device_id.slice(0, 8)} · App ${d.app_version}${d.ip_address ? ' · ' + d.ip_address : ''}`), badge(d.effective_status));
       associations.append(b);
     }
-    associations.append(node('p', data.total ? `Showing ${data.devices.length} of ${data.total} associated devices. Search the license ID in the device inventory to browse all.` : 'No associated devices.', 'detail-note'));
+    associations.append(node('p', desktopDevices.length ? `Showing ${desktopDevices.length} registered desktop workstation${desktopDevices.length === 1 ? '' : 's'}.` : 'No associated desktop workstations.', 'detail-note'));
+
+    const mobileDevices = data.mobile_devices || [];
+    mobileSection.replaceChildren(node('h3', `Owner mobile devices (${data.mobile_authorized_count ?? 0}/${data.mobile_limit ?? mobLimit})`));
+    if (!mobileDevices.length) {
+      mobileSection.append(node('p', 'No mobile devices linked to this license.', 'detail-note'));
+    } else {
+      for (const m of mobileDevices) {
+        const card = node('div', null, 'mobile-device-card');
+        const head = node('div', null, 'mobile-device-head');
+        const titleWrap = node('div', null, 'mobile-device-title');
+        titleWrap.append(icon('mobile'), node('strong', m.device_name || 'Owner Mobile'));
+        if (m.device_model || m.platform) {
+          const modelStr = [m.device_model, m.platform].filter(Boolean).join(' · ');
+          titleWrap.append(node('span', modelStr, 'mobile-device-model'));
+        }
+        head.append(titleWrap, badge(m.status));
+        const meta = node('div', null, 'mobile-device-meta');
+        meta.append(
+          node('span', `Last seen: ${stampExact(m.last_seen)} (${timeAgo(m.last_seen)})`),
+          node('span', `Requested: ${stamp(m.created_at)}`),
+          node('span', `Approved: ${m.approved_at ? stamp(m.approved_at) : '—'}`),
+          node('span', `IP: ${m.ip_address || 'Not recorded'}`, 'mono')
+        );
+        if (m.status_reason) {
+          meta.append(node('span', `Note: ${m.status_reason}`));
+        }
+        card.append(head, meta);
+        if (m.status !== 'revoked') {
+          const revokeRow = node('div', null, 'mobile-device-actions');
+          revokeRow.append(
+            button('Revoke', () => confirmAction('mobile-devices', m.mobile_id, false, {label: m.device_name || m.mobile_id}), 'danger')
+          );
+          card.append(revokeRow);
+        }
+        mobileSection.append(card);
+      }
+    }
   } catch (error) {
-    if (version === detailVersion) associations.replaceChildren(node('p', error.message, 'error'));
+    if (version === detailVersion) {
+      associations.replaceChildren(node('p', error.message, 'error'));
+      mobileSection.replaceChildren();
+    }
   }
 }
 
-function confirmAction(kind, id, reactivate) {
+function confirmAction(kind, id, reactivate, meta = null) {
   el('detail-dialog').close();
-  pending = {kind, id, action: reactivate ? 'reactivate' : 'revoke'};
-  el('action-title').textContent = `${reactivate ? 'Reactivate' : 'Revoke'} ${kind === 'licenses' ? 'license' : 'device'}`;
-  el('action-device').textContent = id;
-  el('action-description').textContent = reactivate ? 'Access resumes after a successful signed validation. License reactivation keeps individually revoked devices revoked.' : `Revocation applies to ${kind === 'licenses' ? 'all associated devices' : 'this device'} after the next successful validation. Active database transactions finish safely.`;
+  pending = {kind, id, action: reactivate ? 'reactivate' : 'revoke', meta};
+  if (kind === 'mobile-devices') {
+    el('action-title').textContent = 'Revoke mobile device';
+    el('action-device').textContent = meta?.label ? `${meta.label} · ${id}` : id;
+    el('action-description').textContent = 'Revocation immediately blocks this owner mobile session on its next API call. Re-connecting requires desktop approval.';
+  } else {
+    el('action-title').textContent = `${reactivate ? 'Reactivate' : 'Revoke'} ${kind === 'licenses' ? 'license' : 'device'}`;
+    el('action-device').textContent = id;
+    el('action-description').textContent = reactivate ? 'Access resumes after a successful signed validation. License reactivation keeps individually revoked devices revoked.' : `Revocation applies to ${kind === 'licenses' ? 'all associated devices' : 'this device'} after the next successful validation. Active database transactions finish safely.`;
+  }
   el('reason').value = '';
   el('confirm').checked = false;
   el('action-error').textContent = '';
@@ -1495,7 +1563,11 @@ el('action').onsubmit = async event => {
   el('apply').disabled = true;
   el('cancel').disabled = true;
   try {
-    const match = pending.kind === 'licenses' ? {confirmed_license_id: pending.id} : {confirmed_device_id: pending.id};
+    const match = pending.kind === 'licenses'
+      ? {confirmed_license_id: pending.id}
+      : pending.kind === 'mobile-devices'
+        ? {confirmed_mobile_id: pending.id}
+        : {confirmed_device_id: pending.id};
     const result = await api(`/${pending.kind}/${encodeURIComponent(pending.id)}/${pending.action}`, {confirm: el('confirm').checked, ...match, reason: el('reason').value});
     el('result').textContent = result.message;
     el('confirmation').close();

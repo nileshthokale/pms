@@ -42,7 +42,19 @@ def test_vercel_manifest_and_server_only_dependencies():
     dependencies = " ".join(project["project"]["dependencies"])
     assert "PySide6" not in dependencies and "openpyxl" not in dependencies
     assert config["functions"]["super_admin/backend/app.py"]["maxDuration"] == 30
-    assert set(Base.metadata.tables) == {"license_customers","licenses","devices","new_device_alerts","administrators","admin_sessions","license_rate_limits","license_audit"}
+    assert set(Base.metadata.tables) == {
+        "license_customers",
+        "licenses",
+        "devices",
+        "new_device_alerts",
+        "administrators",
+        "admin_sessions",
+        "license_rate_limits",
+        "license_audit",
+        "mobile_devices",
+        "shop_sync_snapshot",
+        "owner_audit_log",
+    }
 
 
 def test_vercel_environment_signing_secret_and_connection_pool(env,monkeypatch):

@@ -85,3 +85,45 @@ class Audit(Base):
     device_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     reason: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class MobileDevice(Base):
+    __tablename__ = "mobile_devices"
+    __table_args__ = (CheckConstraint("status IN ('pending', 'approved', 'revoked')"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    license_id: Mapped[str] = mapped_column(ForeignKey("licenses.id"), index=True, nullable=False)
+    device_name: Mapped[str] = mapped_column(String(120), default="")
+    device_model: Mapped[str] = mapped_column(String(120), default="")
+    platform: Mapped[str] = mapped_column(String(30), default="web")
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), index=True, default="pending")
+    status_reason: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_by_device_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
+
+
+class ShopSyncSnapshot(Base):
+    __tablename__ = "shop_sync_snapshot"
+    license_id: Mapped[str] = mapped_column(ForeignKey("licenses.id"), primary_key=True)
+    source_device_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    shop_name: Mapped[str] = mapped_column(String(200), default="")
+    payload: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=False)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class OwnerAuditLog(Base):
+    __tablename__ = "owner_audit_log"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    license_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    mobile_device_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    desktop_device_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    event: Mapped[str] = mapped_column(String(80), index=True)
+    actor: Mapped[str] = mapped_column(String(100))
+    detail: Mapped[str] = mapped_column(Text, default="")
+    ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

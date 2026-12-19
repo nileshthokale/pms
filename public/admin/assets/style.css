@@ -2471,6 +2471,31 @@ td.actions .action-cell-buttons {
   }
 }
 
+/* ==========================================================================
+   Owner Mobile Devices Capacity & Drawer Styles
+   ========================================================================== */
+.badge.approved{color:var(--green);border-color:#36574d}
+.badge.revoked{color:var(--red);border-color:#653c45}
+.badge.pending{color:var(--amber);border-color:#60513b}
+.badge.approved:before,.badge.revoked:before,.badge.pending:before{content:"";width:4px;height:4px;border-radius:50%;background:currentColor}
+.mobile-capacity-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}
+.mobile-usage-pill{font-size:11px;color:#bdf2e4;border:1px solid #1f3b33;background:#091713;border-radius:4px;padding:2px 7px;white-space:nowrap}
+.mobile-pending-pill{font-size:10px;padding:2px 6px}
+.mobile-sync-sub{margin-top:5px;color:var(--soft)}
+.associated-mobile-devices{margin-top:28px}
+.associated-mobile-devices h3{font-size:18px;margin-bottom:14px}
+.mobile-device-card{border:1px solid var(--line);border-radius:6px;padding:14px 16px;background:#060606;margin-bottom:10px;display:flex;flex-direction:column;gap:10px}
+.mobile-device-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.mobile-device-title{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}
+.mobile-device-title .icon{width:16px;height:16px;color:var(--cyan);flex-shrink:0}
+.mobile-device-title strong{font-size:13px;font-weight:500;color:#fff}
+.mobile-device-model{font-size:11px;color:var(--soft);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
+.mobile-device-meta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 14px;font-size:11px;color:var(--soft)}
+.mobile-device-actions{display:flex;justify-content:flex-end;gap:8px;padding-top:6px;border-top:1px solid var(--line)}
+.mobile-device-actions button{min-height:32px;padding:5px 12px;font-size:12px}
+@media(max-width:600px){.mobile-device-meta{grid-template-columns:1fr}}
+
+
 
 
 

@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import case, delete, func, or_, select, text
 from sqlalchemy.orm import Session
 
-from license_server.models import AdminSession, Administrator, Alert, Audit, Customer, Device, License
+from license_server.models import AdminSession, Administrator, Alert, Audit, Customer, Device, License, MobileDevice, OwnerAuditLog, ShopSyncSnapshot
 from license_server.security import digest, utc
 
 class Login(BaseModel):
@@ -188,6 +188,17 @@ class LicenseRegenerateKey(BaseModel):
         if len(value.strip()) < 3:
             raise ValueError("A meaningful reason is required")
         return value.strip()
+
+
+class MobileDeviceAction(BaseModel):
+    confirm: Literal[True]
+    confirmed_mobile_id: uuid.UUID
+    reason: str = Field(min_length=3, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def nonblank(cls, value):
+        return DeviceAction.nonblank(value)
 
 
 def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, shutdown_registry=None):
@@ -412,6 +423,8 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
                 "new_alerts": count(Alert, Alert.acknowledged_at.is_(None)), "revoked": count(Device, Device.status == "REVOKED"),
                 "active_licenses": count(License, License.status == "ACTIVE", License.expires_at > now),
                 "revoked_licenses": count(License, License.status == "DISABLED"),
+                "mobile_approved": count(MobileDevice, MobileDevice.status == "approved"),
+                "mobile_pending": count(MobileDevice, MobileDevice.status == "pending"),
                 "heartbeat_threshold_seconds": settings.heartbeat_threshold, "recent_threshold_seconds": settings.recent_threshold}
 
     def _query_alerts(session: Session) -> list[dict]:
@@ -652,11 +665,35 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             query = query.where(License.status == "ACTIVE", License.expires_at <= now)
         rows = session.execute(query.order_by(License.id).offset(offset).limit(limit)).all()
         usage = dict(session.execute(select(Device.license_id, func.count()).where(Device.status == "AUTHORIZED").group_by(Device.license_id)).all())
+        license_ids = [l.id for l, _ in rows]
+        mobile_approved_map: dict[str, int] = {}
+        mobile_pending_map: dict[str, int] = {}
+        sync_map: dict[str, str] = {}
+        if license_ids:
+            mobile_counts = session.execute(
+                select(MobileDevice.license_id, MobileDevice.status, func.count())
+                .where(MobileDevice.license_id.in_(license_ids), MobileDevice.status.in_(("approved", "pending")))
+                .group_by(MobileDevice.license_id, MobileDevice.status)
+            ).all()
+            for lid, st, cnt in mobile_counts:
+                if st == "approved":
+                    mobile_approved_map[lid] = cnt
+                elif st == "pending":
+                    mobile_pending_map[lid] = cnt
+            sync_rows = session.execute(
+                select(ShopSyncSnapshot.license_id, ShopSyncSnapshot.synced_at)
+                .where(ShopSyncSnapshot.license_id.in_(license_ids))
+            ).all()
+            sync_map = {lid: utc(ts).isoformat() for lid, ts in sync_rows if ts is not None}
         total = session.scalar(select(func.count()).select_from(query.with_only_columns(License.id).subquery()))
         return {"total": total, "licenses": [{"license_id": l.id, "customer_id": c.id, "customer": c.name,
                  "status": "ARCHIVED" if l.status == "ARCHIVED" else ("REVOKED" if l.status == "DISABLED" else ("EXPIRED" if utc(l.expires_at) <= now else "ACTIVE")),
                  "expires_at": utc(l.expires_at).isoformat(), "max_devices": l.max_devices,
-                 "authorized_devices": usage.get(l.id, 0)} for l, c in rows]}
+                 "authorized_devices": usage.get(l.id, 0),
+                 "mobile_authorized_count": mobile_approved_map.get(l.id, 0),
+                 "mobile_pending_count": mobile_pending_map.get(l.id, 0),
+                 "mobile_limit": settings.owner_mobile_limit,
+                 "last_synced_at": sync_map.get(l.id)} for l, c in rows]}
 
     @router.get("/admin/licenses")
     def licenses(offset: int = 0, limit: int = 100, q: str = Query(default="", max_length=200),
@@ -666,6 +703,87 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         result = _query_licenses(session, clock(), offset, limit, q, status)
         record_view(session, auth[0], "admin_licenses_viewed", token_hash=auth[1].token_hash)
         return result
+
+    @router.get("/admin/licenses/{license_id}/devices")
+    def license_devices(license_id: uuid.UUID, auth=Depends(admin), session: Session = Depends(db)):
+        lic = session.get(License, str(license_id))
+        if not lic:
+            raise HTTPException(404, "License not found")
+        now = clock()
+        customer = session.get(Customer, lic.customer_id)
+        desktop_rows = session.execute(
+            device_query().where(Device.license_id == lic.id).order_by(Device.first_seen.desc(), Device.id)
+        ).all()
+        mobile_rows = list(session.scalars(
+            select(MobileDevice).where(MobileDevice.license_id == lic.id).order_by(MobileDevice.created_at.desc(), MobileDevice.id)
+        ))
+        snap = session.get(ShopSyncSnapshot, lic.id)
+        record_view(session, auth[0], "admin_license_devices_viewed", token_hash=auth[1].token_hash)
+        return {
+            "license_id": lic.id,
+            "customer": customer.name if customer else None,
+            "mobile_limit": settings.owner_mobile_limit,
+            "mobile_authorized_count": sum(1 for m in mobile_rows if m.status == "approved"),
+            "mobile_pending_count": sum(1 for m in mobile_rows if m.status == "pending"),
+            "last_synced_at": utc(snap.synced_at).isoformat() if snap else None,
+            "desktop_devices": [device_record(d, l, c, a, now) for d, l, c, a in desktop_rows],
+            "mobile_devices": [
+                {
+                    "mobile_id": m.id,
+                    "id": m.id,
+                    "device_name": m.device_name,
+                    "device_model": m.device_model,
+                    "platform": m.platform,
+                    "status": m.status,
+                    "status_reason": m.status_reason,
+                    "created_at": utc(m.created_at).isoformat(),
+                    "approved_at": utc(m.approved_at).isoformat() if m.approved_at else None,
+                    "approved_by_device_id": m.approved_by_device_id,
+                    "revoked_at": utc(m.revoked_at).isoformat() if m.revoked_at else None,
+                    "last_seen": utc(m.last_seen).isoformat(),
+                    "ip_address": m.ip_address,
+                }
+                for m in mobile_rows
+            ],
+        }
+
+    @router.post("/admin/mobile-devices/{mobile_id}/revoke")
+    def revoke_mobile_device(
+        mobile_id: uuid.UUID,
+        body: MobileDeviceAction,
+        request: Request,
+        auth=Depends(admin),
+        session: Session = Depends(db),
+    ):
+        if str(body.confirmed_mobile_id) != str(mobile_id):
+            raise HTTPException(400, "Mobile device confirmation does not match")
+        mobile = session.scalar(select(MobileDevice).where(MobileDevice.id == str(mobile_id)).with_for_update())
+        if not mobile:
+            raise HTTPException(404, "Mobile device not found")
+        now = clock()
+        mobile.status = "revoked"
+        mobile.status_reason = body.reason
+        mobile.revoked_at = now
+        audit(session, "mobile_device_revoked", auth[0].username, mobile.id, body.reason)
+        session.add(
+            OwnerAuditLog(
+                id=str(uuid.uuid4()),
+                license_id=mobile.license_id,
+                mobile_device_id=mobile.id,
+                event="mobile_revoked_by_admin",
+                actor=auth[0].username,
+                detail=body.reason,
+                ip_address=request_ip(request),
+                created_at=now,
+            )
+        )
+        session.commit()
+        return {
+            "mobile_id": mobile.id,
+            "license_id": mobile.license_id,
+            "status": mobile.status,
+            "message": "Mobile device revoked. Owner mobile access terminated.",
+        }
 
     def license_action(license_id, body, auth, session, reactivate):
         if str(body.confirmed_license_id) != str(license_id):
