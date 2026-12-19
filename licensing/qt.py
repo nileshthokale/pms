@@ -1,9 +1,153 @@
 """UI integration only. Networking is off the Qt thread; locks never exit the app."""
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Qt
-from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+)
 
 from licensing.gate import OperationGate, install_gate
+from licensing.mobile_sync import (
+    POLL_INTERVAL_SECONDS,
+    SYNC_INTERVAL_SECONDS,
+    MobileSyncClient,
+)
 from licensing.storage import StorageError
+
+
+class MobileSyncThread(QThread):
+    synced = Signal(object)
+
+    def __init__(self, mobile_sync, *, force: bool = False, today=None, parent=None):
+        super().__init__(parent)
+        self.mobile_sync = mobile_sync
+        self.force = force
+        self.today = today
+
+    def run(self):
+        result = self.mobile_sync.push_snapshot(today=self.today, force=self.force)
+        self.synced.emit(result)
+
+
+class MobilePollThread(QThread):
+    polled = Signal(object)
+
+    def __init__(self, mobile_sync, parent=None):
+        super().__init__(parent)
+        self.mobile_sync = mobile_sync
+
+    def run(self):
+        result = self.mobile_sync.fetch_pending_mobiles()
+        self.polled.emit(result)
+
+
+class MobileDeviceActionThread(QThread):
+    completed = Signal(object)
+
+    def __init__(self, mobile_sync, action: str, mobile_id: str, parent=None):
+        super().__init__(parent)
+        self.mobile_sync = mobile_sync
+        self.action = action
+        self.mobile_id = mobile_id
+
+    def run(self):
+        if self.action == "allow":
+            result = self.mobile_sync.allow_mobile(self.mobile_id)
+        elif self.action == "deny":
+            result = self.mobile_sync.deny_mobile(self.mobile_id)
+        elif self.action == "revoke":
+            result = self.mobile_sync.revoke_mobile(self.mobile_id)
+        else:
+            result = {"ok": False, "action": self.action, "mobile_id": self.mobile_id, "error": "Unsupported action."}
+        self.completed.emit(result)
+
+
+class MobileApprovalDialog(QDialog):
+    """Non-blocking popup prompting the shop owner to allow or deny a mobile app request."""
+
+    decision_made = Signal(str, str)
+
+    def __init__(self, device: dict, parent=None):
+        super().__init__(parent)
+        self.mobile_id = str(device.get("id") or device.get("device_id") or "")
+        device_name = str(device.get("device_name") or "Owner Mobile").strip()
+        device_model = str(device.get("device_model") or "").strip()
+        platform = str(device.get("platform") or "").strip()
+
+        self.setWindowTitle("Mobile App Connection Request")
+        self.setWindowModality(Qt.NonModal)
+        self.setMinimumWidth(440)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        header_text = (
+            f"Mobile App Connection Request — {device_name} ({device_model})"
+            if device_model
+            else f"Mobile App Connection Request — {device_name}"
+        )
+        title = QLabel(header_text)
+        title.setWordWrap(True)
+        title.setStyleSheet("font-weight: bold; font-size: 13px;")
+        layout.addWidget(title)
+
+        meta_parts = []
+        if platform:
+            meta_parts.append(f"Platform: {platform}")
+        ip_addr = str(device.get("ip_address") or "").strip()
+        if ip_addr:
+            meta_parts.append(f"IP: {ip_addr}")
+        if meta_parts:
+            meta = QLabel(" · ".join(meta_parts))
+            meta.setStyleSheet("font-size: 11px; color: #555;")
+            layout.addWidget(meta)
+
+        desc = QLabel(
+            "Allowing grants this phone read-only access to shop summaries, "
+            "stock, outstanding balances, and recent bills when Mobile App Sync is enabled."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("font-size: 12px;")
+        layout.addWidget(desc)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        self.later_btn = QPushButton("Decide Later")
+        self.later_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.later_btn)
+
+        self.deny_btn = QPushButton("Deny")
+        self.deny_btn.setStyleSheet("padding: 6px 14px; color: #b91c1c;")
+        self.deny_btn.clicked.connect(self._on_deny)
+        btn_row.addWidget(self.deny_btn)
+
+        self.allow_btn = QPushButton("Allow")
+        self.allow_btn.setStyleSheet(
+            "font-weight: bold; padding: 6px 16px; background-color: #0f766e; color: white;"
+        )
+        self.allow_btn.clicked.connect(self._on_allow)
+        btn_row.addWidget(self.allow_btn)
+
+        layout.addLayout(btn_row)
+
+    def _on_allow(self):
+        self.allow_btn.setEnabled(False)
+        self.deny_btn.setEnabled(False)
+        self.decision_made.emit("allow", self.mobile_id)
+        self.accept()
+
+    def _on_deny(self):
+        self.allow_btn.setEnabled(False)
+        self.deny_btn.setEnabled(False)
+        self.decision_made.emit("deny", self.mobile_id)
+        self.accept()
 
 
 class ValidationThread(QThread):
@@ -136,6 +280,9 @@ def get_license_info() -> dict:
 
 class LicenseController(QObject):
     validation_updated = Signal(object)
+    mobile_sync_updated = Signal(object)
+    mobile_devices_updated = Signal(object)
+    mobile_action_completed = Signal(object)
 
     def __init__(self, client, parent=None):
         super().__init__(parent)
@@ -144,9 +291,15 @@ class LicenseController(QObject):
         self.client = client
         self.gate = OperationGate()
         install_gate(self.gate)
+        self.mobile_sync = MobileSyncClient(client)
         self.window = None
         self.dialog = None
         self.worker = None
+        self._mobile_sync_worker = None
+        self._mobile_poll_worker = None
+        self._mobile_action_workers = []
+        self._seen_pending_mobile_ids = set()
+        self._pending_mobile_dialog = None
         self.decision = None
         self._shutting_down = False
         self._last_validate_ts = 0.0
@@ -197,6 +350,15 @@ class LicenseController(QObject):
         import time
         if not (self.worker and self.worker.isRunning()) and (time.monotonic() - self._last_validate_ts) >= 30.0:
             self.validate()
+        if not self._shutting_down:
+            QTimer.singleShot(2500, self._on_attached_mobile_check)
+
+    def _on_attached_mobile_check(self):
+        if self._shutting_down or self.window is None or not self._can_run_mobile_network():
+            return
+        self.poll_pending_mobiles()
+        if self.mobile_sync.is_enabled():
+            self.trigger_mobile_sync()
 
     def validate(self, activation_key=None):
         if self._shutting_down:
@@ -257,6 +419,134 @@ class LicenseController(QObject):
             self.dialog.show()
             self.dialog.raise_()
 
+    def _can_run_mobile_network(self) -> bool:
+        return (
+            not self._shutting_down
+            and bool(self.gate.allowed)
+            and self.decision is not None
+            and bool(self.decision.allowed)
+        )
+
+    def trigger_mobile_sync(self, *, force: bool = False) -> bool:
+        if not self._can_run_mobile_network():
+            return False
+        if not force and not self.mobile_sync.is_enabled():
+            return False
+        if self._mobile_sync_worker and self._mobile_sync_worker.isRunning():
+            return False
+        worker = MobileSyncThread(self.mobile_sync, force=force, parent=self)
+        worker.synced.connect(self._on_mobile_synced)
+        worker.finished.connect(self._mobile_sync_finished)
+        self._mobile_sync_worker = worker
+        worker.start()
+        return True
+
+    def _mobile_sync_finished(self):
+        worker = self.sender()
+        if self._mobile_sync_worker is worker:
+            self._mobile_sync_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_mobile_synced(self, result):
+        try:
+            self.mobile_sync_updated.emit(result)
+        except Exception:
+            pass
+
+    def poll_pending_mobiles(self) -> bool:
+        if not self._can_run_mobile_network():
+            return False
+        if self._mobile_poll_worker and self._mobile_poll_worker.isRunning():
+            return False
+        worker = MobilePollThread(self.mobile_sync, parent=self)
+        worker.polled.connect(self._on_mobile_polled)
+        worker.finished.connect(self._mobile_poll_finished)
+        self._mobile_poll_worker = worker
+        worker.start()
+        return True
+
+    def _mobile_poll_finished(self):
+        worker = self.sender()
+        if self._mobile_poll_worker is worker:
+            self._mobile_poll_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_mobile_polled(self, result):
+        try:
+            self.mobile_devices_updated.emit(result)
+        except Exception:
+            pass
+        if (
+            self._shutting_down
+            or self.window is None
+            or not self._can_run_mobile_network()
+            or not isinstance(result, dict)
+            or not result.get("ok")
+        ):
+            return
+        if self._pending_mobile_dialog is not None and self._pending_mobile_dialog.isVisible():
+            return
+        for item in result.get("pending") or []:
+            mobile_id = str(item.get("id") or item.get("device_id") or "").strip()
+            if not mobile_id or mobile_id in self._seen_pending_mobile_ids:
+                continue
+            self._seen_pending_mobile_ids.add(mobile_id)
+            dlg = MobileApprovalDialog(item, parent=self.window)
+            dlg.decision_made.connect(self._on_popup_mobile_decision)
+            dlg.finished.connect(self._on_popup_dialog_closed)
+            self._pending_mobile_dialog = dlg
+            dlg.show()
+            dlg.raise_()
+            break
+
+    def _on_popup_dialog_closed(self, _code):
+        dlg = self.sender()
+        if self._pending_mobile_dialog is dlg:
+            self._pending_mobile_dialog = None
+        if dlg is not None:
+            dlg.deleteLater()
+
+    def _on_popup_mobile_decision(self, action: str, mobile_id: str):
+        self.perform_mobile_action(action, mobile_id, from_popup=True)
+
+    def perform_mobile_action(self, action: str, mobile_id: str, *, from_popup: bool = False) -> bool:
+        if not self._can_run_mobile_network():
+            return False
+        worker = MobileDeviceActionThread(self.mobile_sync, action, mobile_id, parent=self)
+        worker._from_popup = from_popup
+        worker.completed.connect(self._on_mobile_action_completed)
+        worker.finished.connect(self._mobile_action_finished)
+        self._mobile_action_workers.append(worker)
+        worker.start()
+        return True
+
+    def _mobile_action_finished(self):
+        worker = self.sender()
+        if worker in self._mobile_action_workers:
+            self._mobile_action_workers.remove(worker)
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_mobile_action_completed(self, result):
+        sender = self.sender()
+        from_popup = bool(getattr(sender, "_from_popup", False))
+        try:
+            self.mobile_action_completed.emit(result)
+        except Exception:
+            pass
+        if isinstance(result, dict) and result.get("ok"):
+            if result.get("action") == "allow" and self.mobile_sync.is_enabled():
+                self.trigger_mobile_sync()
+            self.poll_pending_mobiles()
+        elif from_popup and isinstance(result, dict) and self.window is not None and not self._shutting_down:
+            QMessageBox.warning(
+                self.window,
+                "Mobile Device Approval",
+                str(result.get("error") or "Could not update mobile device."),
+            )
+
     def _tick(self):
         if self._shutting_down:
             return
@@ -271,12 +561,24 @@ class LicenseController(QObject):
             self._present()
         if self.ticks % self.period == 0:
             self.validate()
+        if self.window is not None and self._can_run_mobile_network():
+            if self.ticks % POLL_INTERVAL_SECONDS == 0:
+                self.poll_pending_mobiles()
+            if self.ticks % SYNC_INTERVAL_SECONDS == 0 and self.mobile_sync.is_enabled():
+                self.trigger_mobile_sync()
 
     def shutdown(self):
         if self._shutting_down:
             return
         self._shutting_down = True
         self.timer.stop()
+        if self._pending_mobile_dialog is not None:
+            try:
+                self._pending_mobile_dialog.close()
+                self._pending_mobile_dialog.deleteLater()
+            except Exception:
+                pass
+            self._pending_mobile_dialog = None
         if hasattr(self.client, "abort_pending"):
             try:
                 self.client.abort_pending()
@@ -284,6 +586,9 @@ class LicenseController(QObject):
                 pass
         if self.worker and self.worker.isRunning():
             self.worker.wait(350)
+        for mobile_worker in [self._mobile_sync_worker, self._mobile_poll_worker, *list(self._mobile_action_workers)]:
+            if mobile_worker is not None and mobile_worker.isRunning():
+                mobile_worker.wait(350)
         try:
             self.client.close()
         except Exception:

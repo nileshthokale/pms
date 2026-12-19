@@ -1,0 +1,991 @@
+"""Tests for read-only owner snapshot builder, MobileSyncClient, and desktop Qt UI."""
+
+from __future__ import annotations
+
+import base64
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import sqlite3
+import time
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+import httpx
+import pytest
+from PySide6.QtWidgets import QApplication
+
+from database.account_roles import ensure_system_ledgers
+from database.bank_book_dao import BankBookDAO
+from database.cash_book_dao import CashBookDAO
+from database.company_dao import CompanyDAO
+from database.connection import init_database
+from database.customer_dao import CustomerDAO
+from database.customer_receipt_dao import CustomerReceiptDAO
+from database.financial_year import create_financial_year
+from database.item_dao import ItemDAO
+from database.ledger_dao import LedgerDAO
+from database.owner_sync_dao import build_owner_snapshot
+from database.party_wise_report_dao import PartyWiseReportDAO
+from database.purchase_dao import PurchaseDAO
+from database.sales_dao import SalesDAO
+from database.stock_dao import StockDAO
+from database.supplier_dao import SupplierDAO
+from database.supplier_payment_dao import SupplierPaymentDAO
+from database.unit_dao import UnitDAO
+from licensing.client import LicenseClient
+from licensing.gate import OperationGate, install_gate
+from licensing.mobile_sync import MobileSyncClient
+from licensing.protocol import sign_license
+from licensing.qt import LicenseController, MobileApprovalDialog
+from screens.user_management import LicenseValidityPanel
+from tests.licensing.conftest import MemoryStore
+
+
+class MockOwnerDesktopTransport(httpx.BaseTransport):
+    """In-memory transport recording desktop sync/approval requests."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.failure: str | None = None
+        self.status_override: int | None = None
+        self.pending_devices: list[dict] = [
+            {
+                "id": "mob-pending-1",
+                "device_id": "mob-pending-1",
+                "device_name": "Owner Pixel 8",
+                "device_model": "Pixel 8",
+                "platform": "android",
+                "status": "pending",
+                "created_at": "2026-12-19T10:00:00+00:00",
+                "last_seen": "2026-12-19T10:00:00+00:00",
+                "ip_address": "127.0.0.1",
+            }
+        ]
+        self.approved_devices: list[dict] = [
+            {
+                "id": "mob-approved-1",
+                "device_id": "mob-approved-1",
+                "device_name": "Owner iPhone",
+                "device_model": "iPhone 15",
+                "platform": "ios",
+                "status": "approved",
+                "created_at": "2026-12-18T09:00:00+00:00",
+                "approved_at": "2026-12-18T09:05:00+00:00",
+                "last_seen": "2026-12-19T09:30:00+00:00",
+            }
+        ]
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        body = None
+        if request.content:
+            try:
+                body = json.loads(request.content.decode("utf-8"))
+            except Exception:
+                body = request.content.decode("utf-8", errors="replace")
+
+        self.requests.append(
+            {
+                "method": request.method,
+                "path": request.url.path,
+                "headers": dict(request.headers),
+                "body": body,
+            }
+        )
+
+        if self.failure == "timeout":
+            raise httpx.ReadTimeout("simulated timeout", request=request)
+        if self.failure == "connect":
+            raise httpx.ConnectError("simulated offline", request=request)
+        if self.status_override is not None:
+            return httpx.Response(
+                self.status_override,
+                json={"detail": "Forced error"},
+                request=request,
+            )
+
+        path = request.url.path
+        if request.method == "POST" and path == "/owner/desktop/sync":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "license_id": "test-license-uuid-5678",
+                    "synced_at": "2026-12-19T11:45:00+00:00",
+                },
+                request=request,
+            )
+        if request.method == "GET" and path == "/owner/desktop/pending":
+            return httpx.Response(
+                200,
+                json={
+                    "license_id": "test-license-uuid-5678",
+                    "mobile_limit": 2,
+                    "approved_count": len(self.approved_devices),
+                    "pending": list(self.pending_devices),
+                    "approved": list(self.approved_devices),
+                },
+                request=request,
+            )
+        if request.method == "POST" and path.startswith("/owner/desktop/devices/"):
+            parts = path.split("/")
+            mobile_id = parts[-2]
+            action = parts[-1]
+            if action == "allow":
+                for i, d in enumerate(self.pending_devices):
+                    if d["id"] == mobile_id:
+                        moved = dict(d)
+                        moved["status"] = "approved"
+                        self.pending_devices.pop(i)
+                        self.approved_devices.append(moved)
+                        break
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "device_id": mobile_id, "status": "approved"},
+                    request=request,
+                )
+            if action in ("deny", "revoke"):
+                self.pending_devices = [
+                    d for d in self.pending_devices if d["id"] != mobile_id
+                ]
+                self.approved_devices = [
+                    d for d in self.approved_devices if d["id"] != mobile_id
+                ]
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "device_id": mobile_id, "status": "revoked"},
+                    request=request,
+                )
+        return httpx.Response(404, json={"detail": "Not found"}, request=request)
+
+
+def _make_licensed_client(
+    tmp_path: Path,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    status: str = "AUTHORIZED",
+) -> LicenseClient:
+    priv = Ed25519PrivateKey.generate()
+    pub = base64.b64encode(
+        priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    ).decode()
+    config = {
+        "server_url": "https://license.test",
+        "activation_mode": "ALERT",
+        "offline_grace_hours": 48,
+        "public_keys": {"primary": pub},
+    }
+    now = time.time()
+    payload = {
+        "schema": 1,
+        "issuer": "pharmacy-license-service",
+        "audience": "pharmacy-desktop",
+        "device_id": "desktop-device-uuid-1111",
+        "license_id": "test-license-uuid-5678",
+        "customer_id": "test-customer-uuid-9999",
+        "status": status,
+        "issued_at": now,
+        "offline_until": now + 172800,
+        "license_expires_at": now + 30 * 86400,
+        "revision": 1,
+        "nonce": "nonce-1",
+    }
+    envelope = sign_license(priv, "primary", payload)
+    store = MemoryStore()
+    store.directory = tmp_path / "licensing"
+    store.write(
+        {
+            "device_id": "desktop-device-uuid-1111",
+            "device_secret": "super-secret-device-token-xyz",
+            "registered": True,
+            "license": envelope,
+            "trusted_time": now,
+            "wall_high": now,
+        }
+    )
+    client = LicenseClient(config, store, transport=transport)
+    client.connectivity = "ONLINE"
+    return client
+
+
+def _seed_isolated_pharmacy_db(db_path: Path, monkeypatch) -> Path:
+    """Create a rich, isolated SQLite pharmacy DB for snapshot verification."""
+    monkeypatch.setenv("PHARMACY_DB", str(db_path))
+    monkeypatch.setenv("PHARMACY_TEST_PROTECTED_DB", str(Path("data/pharmacy.db").resolve()))
+    monkeypatch.setenv("PHARMACY_TEST_SAFE_DB", str(db_path))
+    init_database()
+    ensure_system_ledgers()
+    create_financial_year("2026-2027", "2026-04-01", "2027-03-31", activate=True)
+
+    # Set opening Cash & Bank balances cleanly
+    cash_ledger = LedgerDAO.get_by_system_role("CASH")
+    bank_ledger = LedgerDAO.get_by_system_role("BANK")
+    LedgerDAO.update_ledger(
+        cash_ledger["id"],
+        cash_ledger["ledger_name"],
+        account_group=cash_ledger["account_group"],
+        opening_balance=1000.0,
+        opening_balance_type="Debit",
+        account_group_id=cash_ledger["account_group_id"],
+    )
+    LedgerDAO.update_ledger(
+        bank_ledger["id"],
+        bank_ledger["ledger_name"],
+        account_group=bank_ledger["account_group"],
+        opening_balance=5000.0,
+        opening_balance_type="Debit",
+        account_group_id=bank_ledger["account_group_id"],
+    )
+
+    comp_id = CompanyDAO.insert("ACME PHARMA", "AP")
+    unit_id = UnitDAO.insert("TAB")
+    sup_id = SupplierDAO.insert(
+        "SUNRISE DISTRIBUTORS",
+        city="Pune",
+        contact_no="9822001122",
+    )
+    cust_open_id = CustomerDAO.insert(
+        "RAMESH PATIL",
+        city="Rahuri",
+        contact_no="9890011223",
+    )
+    cust_settled_id = CustomerDAO.insert(
+        "SURESH JOSHI",
+        city="Ahmednagar",
+        contact_no="9890099887",
+    )
+    walkin_id = CustomerDAO.get_or_create_walkin()
+
+    # 7 items to test top-5 ranking, pack conversion, low-stock, and expiry buckets
+    items_spec = [
+        ("ITEM A ALPHA", "10", 5),
+        ("ITEM B BETA", "10", 50),
+        ("ITEM C GAMMA", "10", 5),
+        ("ITEM D DELTA", "10", 5),
+        ("ITEM E EPSILON", "10", 5),
+        ("ITEM F ZETA", "10", 5),
+        ("ITEM G OMEGA", "10", 5),
+    ]
+    item_ids = []
+    for name, pack_sz, reorder in items_spec:
+        item_ids.append(
+            ItemDAO.insert(
+                item_name=name,
+                unit_id=unit_id,
+                company_id=comp_id,
+                pack_size=pack_sz,
+                reorder_stock_level=reorder,
+            )
+        )
+
+    # Purchase on 2026-12-19 (today) for 5 items + earlier purchases for expired/buckets
+    # Item 0: expired (11/26 -> 2026-11-01 < 2026-12-19)
+    # Item 1: expiring in 17 days (2027-01-05) & low stock (qty 20 <= reorder 50)
+    # Item 2: expiring in 53 days (2027-02-10)
+    # Item 3: expiring in 81 days (2027-03-10)
+    # Item 4..6: ok (12/28 -> 2028-12-01)
+    PurchaseDAO.insert_invoice(
+        voucher_no="2026-2027-Credit-001",
+        voucher_date="2026-12-10",
+        voucher_time="10:00",
+        purchase_type="Credit",
+        supplier_id=sup_id,
+        invoice_no="SUP-100",
+        invoice_date="2026-12-10",
+        invoice_net_amount=1000.0,
+        bill_discount=0.0,
+        due_date="2027-01-10",
+        total_amount=1000.0,
+        gst_amount=0.0,
+        debit_note_amount=0.0,
+        other_amount=0.0,
+        paid_amount=0.0,
+        round_off=0.0,
+        net_amount=1000.0,
+        remarks="Stock setup",
+        items=[
+            {
+                "item_id": item_ids[0],
+                "pack_size": "10",
+                "pay_qty": 2,
+                "free_qty": 0,
+                "batch_no": "EXP-OLD",
+                "expiry": "11/26",
+                "rate": 50.0,
+                "mrp": 100.0,
+                "discount": 0.0,
+                "gst_percent": 0.0,
+                "gst_amount": 0.0,
+                "amount": 100.0,
+                "purchase_rate": 50.0,
+                "net_rate": 50.0,
+                "pp": 50.0,
+            },
+            {
+                "item_id": item_ids[1],
+                "pack_size": "10",
+                "pay_qty": 2,
+                "free_qty": 0,
+                "batch_no": "EXP-30",
+                "expiry": "2027-01-05",
+                "rate": 100.0,
+                "mrp": 150.0,
+                "discount": 0.0,
+                "gst_percent": 0.0,
+                "gst_amount": 0.0,
+                "amount": 200.0,
+                "purchase_rate": 100.0,
+                "net_rate": 100.0,
+                "pp": 100.0,
+            },
+            {
+                "item_id": item_ids[2],
+                "pack_size": "10",
+                "pay_qty": 4,
+                "free_qty": 0,
+                "batch_no": "EXP-60",
+                "expiry": "2027-02-10",
+                "rate": 75.0,
+                "mrp": 100.0,
+                "discount": 0.0,
+                "gst_percent": 0.0,
+                "gst_amount": 0.0,
+                "amount": 300.0,
+                "purchase_rate": 75.0,
+                "net_rate": 75.0,
+                "pp": 75.0,
+            },
+            {
+                "item_id": item_ids[3],
+                "pack_size": "10",
+                "pay_qty": 4,
+                "free_qty": 0,
+                "batch_no": "EXP-90",
+                "expiry": "2027-03-10",
+                "rate": 100.0,
+                "mrp": 120.0,
+                "discount": 0.0,
+                "gst_percent": 0.0,
+                "gst_amount": 0.0,
+                "amount": 400.0,
+                "purchase_rate": 100.0,
+                "net_rate": 100.0,
+                "pp": 100.0,
+            },
+        ],
+    )
+
+    PurchaseDAO.insert_invoice(
+        voucher_no="2026-2027-Cash-002",
+        voucher_date="2026-12-19",
+        voucher_time="11:00",
+        purchase_type="Cash",
+        supplier_id=sup_id,
+        invoice_no="SUP-101",
+        invoice_date="2026-12-19",
+        invoice_net_amount=600.0,
+        bill_discount=0.0,
+        due_date="",
+        total_amount=600.0,
+        gst_amount=0.0,
+        debit_note_amount=0.0,
+        other_amount=0.0,
+        paid_amount=600.0,
+        round_off=0.0,
+        net_amount=600.0,
+        remarks="Today cash purchase",
+        items=[
+            {
+                "item_id": item_ids[4],
+                "pack_size": "10",
+                "pay_qty": 5,
+                "free_qty": 0,
+                "batch_no": "OK-E",
+                "expiry": "12/28",
+                "rate": 40.0,
+                "mrp": 100.0,
+                "discount": 0.0,
+                "gst_percent": 0.0,
+                "gst_amount": 0.0,
+                "amount": 200.0,
+                "purchase_rate": 40.0,
+                "net_rate": 40.0,
+                "pp": 40.0,
+            },
+            {
+                "item_id": item_ids[5],
+                "pack_size": "10",
+                "pay_qty": 5,
+                "free_qty": 0,
+                "batch_no": "OK-F",
+                "expiry": "12/28",
+                "rate": 40.0,
+                "mrp": 100.0,
+                "discount": 0.0,
+                "gst_percent": 0.0,
+                "gst_amount": 0.0,
+                "amount": 200.0,
+                "purchase_rate": 40.0,
+                "net_rate": 40.0,
+                "pp": 40.0,
+            },
+            {
+                "item_id": item_ids[6],
+                "pack_size": "10",
+                "pay_qty": 5,
+                "free_qty": 0,
+                "batch_no": "OK-G",
+                "expiry": "12/28",
+                "rate": 40.0,
+                "mrp": 100.0,
+                "discount": 0.0,
+                "gst_percent": 0.0,
+                "gst_amount": 0.0,
+                "amount": 200.0,
+                "purchase_rate": 40.0,
+                "net_rate": 40.0,
+                "pp": 40.0,
+            },
+        ],
+    )
+
+    batches = {
+        idx: StockDAO.get_stock_batches_for_item(iid)[0]
+        for idx, iid in enumerate(item_ids)
+    }
+
+    # Historical bill 91 days before 2026-12-19 -> 2026-09-19 (must be EXCLUDED)
+    SalesDAO.insert_invoice(
+        bill_no="2026-2027-001",
+        sale_date="2026-09-19",
+        sale_time="09:00",
+        sale_type="Cash",
+        customer_id=walkin_id,
+        patient_name="OLD PATIENT",
+        doctor_id=None,
+        discount=0.0,
+        paid_amount=50.0,
+        total_amount=50.0,
+        round_off=0.0,
+        net_amount=50.0,
+        remarks="",
+        items=[
+            {
+                "item_id": item_ids[4],
+                "stock_batch_id": batches[4]["id"],
+                "pack_size": "10",
+                "location": "",
+                "batch_no": batches[4]["batch_no"],
+                "expiry": batches[4]["expiry"],
+                "mrp": 100.0,
+                "sale_qty": 5.0,
+                "discount_amount": 0.0,
+                "amount": 50.0,
+            }
+        ],
+    )
+
+    # Bill exactly 90 days before 2026-12-19 -> 2026-09-20 (must be INCLUDED)
+    SalesDAO.insert_invoice(
+        bill_no="2026-2027-002",
+        sale_date="2026-09-20",
+        sale_time="10:30",
+        sale_type="Credit",
+        customer_id=cust_settled_id,
+        patient_name="SURESH JOSHI",
+        doctor_id=None,
+        discount=0.0,
+        paid_amount=0.0,
+        total_amount=100.0,
+        round_off=0.0,
+        net_amount=100.0,
+        remarks="",
+        items=[
+            {
+                "item_id": item_ids[5],
+                "stock_batch_id": batches[5]["id"],
+                "pack_size": "10",
+                "location": "",
+                "batch_no": batches[5]["batch_no"],
+                "expiry": batches[5]["expiry"],
+                "mrp": 100.0,
+                "sale_qty": 10.0,
+                "discount_amount": 0.0,
+                "amount": 100.0,
+            }
+        ],
+    )
+    # Settle SURESH JOSHI completely via Bank receipt -> balance becomes 0
+    CustomerReceiptDAO.insert_receipt(
+        {
+            "voucher_no": "CR-001",
+            "receipt_date": "2026-10-01",
+            "receipt_time": "11:00",
+            "customer_id": cust_settled_id,
+            "receipt_mode": "Bank",
+            "amount": 100.0,
+            "reference_no": "UPI-99",
+            "remarks": "Full settlement",
+        }
+    )
+
+    # Today (2026-12-19) sales across 6 items to test Top 5 & Credit/Cash bills
+    SalesDAO.insert_invoice(
+        bill_no="2026-2027-003",
+        sale_date="2026-12-19",
+        sale_time="14:00",
+        sale_type="Credit",
+        customer_id=cust_open_id,
+        patient_name="RAMESH PATIL",
+        doctor_id=None,
+        discount=0.0,
+        paid_amount=100.0,
+        total_amount=520.0,
+        round_off=0.0,
+        net_amount=520.0,
+        remarks="",
+        items=[
+            {
+                "item_id": item_ids[4],
+                "stock_batch_id": batches[4]["id"],
+                "pack_size": "10",
+                "location": "",
+                "batch_no": batches[4]["batch_no"],
+                "expiry": batches[4]["expiry"],
+                "mrp": 100.0,
+                "sale_qty": 20.0,
+                "discount_amount": 0.0,
+                "amount": 200.0,
+            },
+            {
+                "item_id": item_ids[5],
+                "stock_batch_id": batches[5]["id"],
+                "pack_size": "10",
+                "location": "",
+                "batch_no": batches[5]["batch_no"],
+                "expiry": batches[5]["expiry"],
+                "mrp": 100.0,
+                "sale_qty": 15.0,
+                "discount_amount": 0.0,
+                "amount": 150.0,
+            },
+            {
+                "item_id": item_ids[6],
+                "stock_batch_id": batches[6]["id"],
+                "pack_size": "10",
+                "location": "",
+                "batch_no": batches[6]["batch_no"],
+                "expiry": batches[6]["expiry"],
+                "mrp": 100.0,
+                "sale_qty": 10.0,
+                "discount_amount": 0.0,
+                "amount": 100.0,
+            },
+            {
+                "item_id": item_ids[2],
+                "stock_batch_id": batches[2]["id"],
+                "pack_size": "10",
+                "location": "",
+                "batch_no": batches[2]["batch_no"],
+                "expiry": batches[2]["expiry"],
+                "mrp": 100.0,
+                "sale_qty": 5.0,
+                "discount_amount": 0.0,
+                "amount": 50.0,
+            },
+            {
+                "item_id": item_ids[3],
+                "stock_batch_id": batches[3]["id"],
+                "pack_size": "10",
+                "location": "",
+                "batch_no": batches[3]["batch_no"],
+                "expiry": batches[3]["expiry"],
+                "mrp": 120.0,
+                "sale_qty": 1.0,
+                "discount_amount": 0.0,
+                "amount": 12.0,
+            },
+            {
+                "item_id": item_ids[1],
+                "stock_batch_id": batches[1]["id"],
+                "pack_size": "10",
+                "location": "",
+                "batch_no": batches[1]["batch_no"],
+                "expiry": batches[1]["expiry"],
+                "mrp": 150.0,
+                "sale_qty": 0.5,
+                "discount_amount": 0.0,
+                "amount": 8.0,
+            },
+        ],
+    )
+
+    # Supplier payment of 250 via Cash on 2026-12-19 -> Supplier balance becomes 750 Cr
+    SupplierPaymentDAO.insert_payment(
+        {
+            "voucher_no": "SP-001",
+            "payment_date": "2026-12-19",
+            "payment_time": "15:00",
+            "supplier_id": sup_id,
+            "payment_mode": "Cash",
+            "amount": 250.0,
+            "reference_no": "",
+            "remarks": "Partial payment",
+        }
+    )
+
+    # Insert 35 small ledger transactions on RAMESH PATIL's ledger (sum = 0 net) to test 30-row cap
+    cust_ledger_id = CustomerDAO.get_ledger_id(cust_open_id)
+    for idx in range(35):
+        LedgerDAO.add_transaction(
+            {
+                "ledger_id": cust_ledger_id,
+                "transaction_date": "2026-12-19",
+                "transaction_time": f"16:{idx:02d}",
+                "voucher_type": "Adjustment",
+                "voucher_no": f"ADJ-{idx+1:02d}",
+                "description": f"Note {idx+1}",
+                "debit": 10.0 if idx % 2 == 0 else 0.0,
+                "credit": 10.0 if idx % 2 == 1 else 0.0,
+            }
+        )
+    # Balance out the extra odd 10.0 debit so net receivable stays exact: 420 + 10 = 430
+    LedgerDAO.add_transaction(
+        {
+            "ledger_id": cust_ledger_id,
+            "transaction_date": "2026-12-19",
+            "transaction_time": "16:59",
+            "voucher_type": "Adjustment",
+            "voucher_no": "ADJ-36",
+            "description": "Offset",
+            "debit": 0.0,
+            "credit": 10.0,
+        }
+    )
+
+    return db_path
+
+
+def test_snapshot_empty_db_returns_zero_and_empty_lists(tmp_path, monkeypatch):
+    empty_db = tmp_path / "empty_pharmacy.db"
+    monkeypatch.setenv("PHARMACY_DB", str(empty_db))
+    monkeypatch.setenv("PHARMACY_TEST_PROTECTED_DB", str(Path("data/pharmacy.db").resolve()))
+    monkeypatch.setenv("PHARMACY_TEST_SAFE_DB", str(empty_db))
+    init_database()
+
+    snap = build_owner_snapshot(today="2026-12-19")
+    assert snap["schema_version"] == 1
+    assert snap["business_date"] == "2026-12-19"
+    assert snap["shop"]["name"]
+    assert snap["shop"]["financial_year"] == ""
+
+    s = snap["summary"]
+    assert s["today_sales"] == 0.0
+    assert s["today_sales_count"] == 0
+    assert s["today_purchase"] == 0.0
+    assert s["today_purchase_count"] == 0
+    assert s["cash_balance"] == 0.0
+    assert s["bank_balance"] == 0.0
+    assert s["cash_plus_bank"] == 0.0
+    assert s["customer_outstanding_total"] == 0.0
+    assert s["supplier_outstanding_total"] == 0.0
+    assert s["expired_count"] == 0
+    assert s["expiring_30_count"] == 0
+    assert s["expiring_60_count"] == 0
+    assert s["expiring_90_count"] == 0
+    assert s["low_stock_count"] == 0
+    assert s["total_stock_items"] == 0
+    assert s["total_stock_value_mrp"] == 0.0
+    assert s["top_items"] == []
+
+    assert snap["stock"] == []
+    assert snap["outstanding"] == {"customers": [], "suppliers": []}
+    assert snap["bills"] == []
+
+
+def test_snapshot_contract_accuracy_and_read_only(tmp_path, monkeypatch):
+    db_path = _seed_isolated_pharmacy_db(tmp_path / "seeded_pharmacy.db", monkeypatch)
+
+    gate = OperationGate()
+    gate.set_access(True, "Authorized")
+    install_gate(gate)
+    try:
+        # Both get_connection() path and explicit db_path must match cleanly
+        snap = build_owner_snapshot(today="2026-12-19")
+        snap_via_path = build_owner_snapshot(db_path=db_path, today="2026-12-19")
+        assert gate.active == 0
+    finally:
+        install_gate(None)
+
+    assert snap["schema_version"] == 1
+    assert snap["business_date"] == "2026-12-19"
+    assert snap["shop"]["financial_year"] == "2026-2027"
+    assert snap["shop"]["licence"]
+
+    # Sales & purchases today
+    s = snap["summary"]
+    assert s["today_sales"] == 520.0
+    assert s["today_sales_count"] == 1
+    assert s["today_purchase"] == 600.0
+    assert s["today_purchase_count"] == 1
+
+    # Cash & Bank closing balances match CashBookDAO / BankBookDAO
+    assert s["cash_balance"] == CashBookDAO.get_closing_balance("2026-12-19", "2026-12-19")
+    assert s["bank_balance"] == BankBookDAO.get_closing_balance("2026-12-19", "2026-12-19")
+    assert s["cash_plus_bank"] == round(s["cash_balance"] + s["bank_balance"], 2)
+
+    # Top 5 sold items today by amount (6 items sold today -> only top 5 returned)
+    assert len(s["top_items"]) == 5
+    assert [it["item_name"] for it in s["top_items"]] == [
+        "ITEM E EPSILON",
+        "ITEM F ZETA",
+        "ITEM G OMEGA",
+        "ITEM C GAMMA",
+        "ITEM D DELTA",
+    ]
+    assert s["top_items"][0]["amount"] == 200.0
+    assert s["top_items"][0]["qty"] == 20.0
+
+    # Expiry & low stock counts
+    assert s["expired_count"] == 1
+    assert s["expiring_30_count"] == 1
+    assert s["expiring_60_count"] == 2
+    assert s["expiring_90_count"] == 3
+    assert s["low_stock_count"] == 1
+    assert s["total_stock_items"] == 7
+    assert s["total_stock_value_mrp"] > 0
+
+    buckets = {row["batch_no"]: row["expiry_bucket"] for row in snap["stock"]}
+    assert buckets["EXP-OLD"] == "expired"
+    assert buckets["EXP-30"] == "30"
+    assert buckets["EXP-60"] == "60"
+    assert buckets["EXP-90"] == "90"
+    assert buckets["OK-E"] == "ok"
+
+    low_flags = {row["batch_no"]: row["is_low_stock"] for row in snap["stock"]}
+    assert low_flags["EXP-30"] is True
+    assert low_flags["OK-E"] is False
+
+    # Outstanding matches PartyWiseReportDAO, excludes settled zero-balance parties, caps ledger at 30
+    cust_summary = PartyWiseReportDAO.get_customer_summary()
+    sup_summary = PartyWiseReportDAO.get_supplier_summary()
+    assert s["customer_outstanding_total"] == cust_summary["total_outstanding"]
+    assert s["supplier_outstanding_total"] == sup_summary["total_outstanding"]
+
+    customers = snap["outstanding"]["customers"]
+    suppliers = snap["outstanding"]["suppliers"]
+    assert [c["name"] for c in customers] == ["RAMESH PATIL"]
+    assert customers[0]["balance"] == 420.0
+    assert customers[0]["balance_type"] == "Dr"
+    assert len(customers[0]["ledger"]) == 30
+    assert customers[0]["ledger"][-1]["balance"] == 420.0
+
+    assert [sp["name"] for sp in suppliers] == ["SUNRISE DISTRIBUTORS"]
+    assert suppliers[0]["balance"] == 750.0
+    assert suppliers[0]["balance_type"] == "Cr"
+
+    # Bills strictly from last 90 days relative to 2026-12-19 (2026-09-19 excluded, 2026-09-20 included)
+    bill_nos = [b["bill_no"] for b in snap["bills"]]
+    assert bill_nos == ["2026-2027-003", "2026-2027-002"]
+    assert snap["bills"][0]["items_count"] == 6
+    assert len(snap["bills"][0]["items"]) == 6
+
+    # On a date with 0 sales, top_items must be [] (no fake numbers)
+    snap_idle = build_owner_snapshot(db_path=db_path, today="2026-12-20")
+    assert snap_idle["summary"]["today_sales"] == 0.0
+    assert snap_idle["summary"]["today_sales_count"] == 0
+    assert snap_idle["summary"]["top_items"] == []
+    assert snap_via_path["bills"] == snap["bills"]
+
+
+def test_mobile_sync_client_opt_in_headers_errors_and_no_secret_leak(
+    tmp_path, monkeypatch, caplog
+):
+    db_path = _seed_isolated_pharmacy_db(tmp_path / "sync_test.db", monkeypatch)
+    transport = MockOwnerDesktopTransport()
+    client = _make_licensed_client(tmp_path, transport=transport)
+    sync = MobileSyncClient(client)
+
+    # Default opt-in is False; file is not created until mutated
+    assert sync.is_enabled() is False
+    assert sync.get_settings()["last_sync_status"] == "never"
+
+    # Disabled sync skips network call unless force=True
+    skipped = sync.push_snapshot(today="2026-12-19", db_path=db_path)
+    assert skipped["ok"] is False and skipped["skipped"] is True
+    assert len(transport.requests) == 0
+
+    # Force push works and sends X-Device-Id / X-Device-Secret
+    forced = sync.push_snapshot(today="2026-12-19", force=True, db_path=db_path)
+    assert forced["ok"] is True
+    assert len(transport.requests) == 1
+    req = transport.requests[0]
+    assert req["path"] == "/owner/desktop/sync"
+    assert req["headers"]["x-device-id"] == "desktop-device-uuid-1111"
+    assert req["headers"]["x-device-secret"] == "super-secret-device-token-xyz"
+    assert req["body"]["schema_version"] == 1
+    assert req["body"]["summary"]["today_sales"] == 520.0
+
+    # Enable sync -> subsequent push runs automatically
+    sync.set_enabled(True)
+    assert sync.is_enabled() is True
+    with caplog.at_level(logging.INFO, logger="pharmacy.licensing.mobile_sync"):
+        ok_res = sync.push_snapshot(today="2026-12-19", db_path=db_path)
+    assert ok_res["ok"] is True
+    assert sync.get_settings()["last_sync_status"] == "ok"
+
+    # Network / server failures never raise and record safe error status
+    transport.failure = "timeout"
+    err_timeout = sync.push_snapshot(today="2026-12-19", db_path=db_path)
+    assert err_timeout["ok"] is False and err_timeout["status"] == "error"
+
+    transport.failure = "connect"
+    err_conn = sync.push_snapshot(today="2026-12-19", db_path=db_path)
+    assert err_conn["ok"] is False and err_conn["status"] == "error"
+
+    transport.failure = None
+    transport.status_override = 500
+    err_500 = sync.push_snapshot(today="2026-12-19", db_path=db_path)
+    assert err_500["ok"] is False and err_500["status_code"] == 500
+    transport.status_override = None
+
+    # Pending, Allow, Deny, Revoke device calls + path traversal guard
+    pending_res = sync.fetch_pending_mobiles()
+    assert pending_res["ok"] is True
+    assert len(pending_res["pending"]) == 1
+    assert len(pending_res["approved"]) == 1
+
+    allow_res = sync.allow_mobile("mob-pending-1")
+    assert allow_res["ok"] is True
+    assert sync.revoke_mobile("mob-approved-1")["ok"] is True
+    assert sync.deny_mobile("mob-pending-1")["ok"] is True
+    assert sync.allow_mobile("../bad")["ok"] is False
+
+    # Settings file and logs must never contain device_secret or activation keys
+    settings_text = sync.settings_path.read_text(encoding="utf-8")
+    assert "super-secret-device-token-xyz" not in settings_text
+    assert "super-secret-device-token-xyz" not in caplog.text
+
+
+def test_desktop_ui_panel_and_pending_approval_popup(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    app = QApplication.instance() or QApplication([])
+
+    transport = MockOwnerDesktopTransport()
+    client = _make_licensed_client(tmp_path, transport=transport)
+    ctrl = LicenseController(client, app)
+    try:
+        ctrl.decision = client.decision()
+        ctrl.gate.set_access(True, "Authorized")
+
+        panel = LicenseValidityPanel()
+        assert panel._mobile_sync_toggle.isChecked() is False
+        assert panel._mobile_sync_now_btn.isEnabled() is False
+        assert "Never" in panel._mobile_sync_status_label.text()
+
+        # Toggling opt-in enables Sync now button and persists setting
+        panel._mobile_sync_toggle.setChecked(True)
+        assert ctrl.mobile_sync.is_enabled() is True
+        assert panel._mobile_sync_now_btn.isEnabled() is True
+
+        # Device table updates cleanly from poll payload
+        poll_res = ctrl.mobile_sync.fetch_pending_mobiles()
+        panel._on_mobile_devices_updated(poll_res)
+        assert panel._mobile_devices_table.rowCount() == 2
+        assert panel._mobile_devices_table.item(0, 0).text() == "Owner Pixel 8"
+        assert panel._mobile_devices_table.item(0, 2).text() == "Pending Approval"
+        assert "1 / 2" in panel._mobile_limit_label.text()
+
+        # Non-blocking approval popup opens once per unseen pending mobile device
+        from PySide6.QtWidgets import QMainWindow
+
+        win = QMainWindow()
+        ctrl.window = win
+        ctrl._on_mobile_polled(poll_res)
+        assert isinstance(ctrl._pending_mobile_dialog, MobileApprovalDialog)
+        assert ctrl._pending_mobile_dialog.isVisible()
+
+        # Repeat poll for the same mobile ID must NOT open another dialog
+        first_dlg = ctrl._pending_mobile_dialog
+        ctrl._on_mobile_polled(poll_res)
+        assert ctrl._pending_mobile_dialog is first_dlg
+
+        # Clicking Allow triggers allow action (and immediate snapshot push if enabled)
+        called = []
+        monkeypatch.setattr(
+            ctrl,
+            "perform_mobile_action",
+            lambda action, mid, from_popup=False: called.append((action, mid, from_popup)) or True,
+        )
+        first_dlg.allow_btn.click()
+        assert called == [("allow", "mob-pending-1", True)]
+
+        panel.close()
+        panel.deleteLater()
+        win.close()
+        win.deleteLater()
+    finally:
+        ctrl.shutdown()
+        ctrl.deleteLater()
+        app.processEvents()
+        install_gate(None)
+
+
+def test_controller_allow_triggers_sync_and_failures_do_not_block_billing(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    db_path = _seed_isolated_pharmacy_db(tmp_path / "bg_sync.db", monkeypatch)
+    app = QApplication.instance() or QApplication([])
+
+    transport = MockOwnerDesktopTransport()
+    client = _make_licensed_client(tmp_path, transport=transport)
+    ctrl = LicenseController(client, app)
+    try:
+        ctrl.decision = client.decision()
+        ctrl.gate.set_access(True, "Authorized")
+        ctrl.mobile_sync.set_enabled(True)
+
+        # Approving a mobile device when sync is enabled triggers snapshot push
+        triggered = []
+        monkeypatch.setattr(
+            ctrl, "trigger_mobile_sync", lambda force=False: triggered.append(force) or True
+        )
+        polled = []
+        monkeypatch.setattr(
+            ctrl, "poll_pending_mobiles", lambda: polled.append(True) or True
+        )
+        ctrl._on_mobile_action_completed({"ok": True, "action": "allow"})
+        assert len(triggered) == 1
+        assert len(polled) == 1
+
+        # Real background sync failure does not block OperationGate or raise
+        monkeypatch.undo()
+        transport.failure = "connect"
+        synced_results = []
+        ctrl.mobile_sync_updated.connect(lambda r: synced_results.append(r))
+        assert ctrl.trigger_mobile_sync() is True
+        assert ctrl._mobile_sync_worker is not None
+        ctrl._mobile_sync_worker.wait(5000)
+        app.processEvents()
+
+        assert len(synced_results) == 1
+        assert synced_results[0]["ok"] is False
+        assert ctrl.gate.allowed is True
+        assert ctrl.gate.active == 0
+
+        # Ensure DB still readable and untouched
+        snap = build_owner_snapshot(db_path=db_path, today="2026-12-19")
+        assert snap["summary"]["today_sales"] == 520.0
+    finally:
+        ctrl.shutdown()
+        ctrl.deleteLater()
+        app.processEvents()
+        install_gate(None)

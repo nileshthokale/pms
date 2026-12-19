@@ -12,10 +12,12 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -26,7 +28,14 @@ from database import auth
 from ui import components as ui
 from ui.input_rules import set_uppercase
 from ui.theme import palette
-from licensing.qt import get_active_controller, get_license_info
+from licensing.mobile_sync import MobileSyncClient, format_sync_timestamp
+from licensing.qt import (
+    MobileDeviceActionThread,
+    MobilePollThread,
+    MobileSyncThread,
+    get_active_controller,
+    get_license_info,
+)
 
 _ID_ROLE = 32
 _ACTIVE_ROLE = 33
@@ -219,15 +228,50 @@ class LicenseValidityPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("LicenseValidityPanel")
+        self._fallback_mobile_sync = None
+        self._local_threads = []
+        self._initial_mobile_fetch_done = False
         self._init_ui()
         self.refresh_details()
 
         ctrl = get_active_controller()
-        if ctrl is not None and hasattr(ctrl, "validation_updated"):
-            try:
-                ctrl.validation_updated.connect(lambda _dec: self.refresh_details())
-            except Exception:
-                pass
+        if ctrl is not None:
+            if hasattr(ctrl, "validation_updated"):
+                try:
+                    ctrl.validation_updated.connect(self._on_validation_updated)
+                except Exception:
+                    pass
+            if hasattr(ctrl, "mobile_sync_updated"):
+                try:
+                    ctrl.mobile_sync_updated.connect(self._on_mobile_sync_updated)
+                except Exception:
+                    pass
+            if hasattr(ctrl, "mobile_devices_updated"):
+                try:
+                    ctrl.mobile_devices_updated.connect(self._on_mobile_devices_updated)
+                except Exception:
+                    pass
+            if hasattr(ctrl, "mobile_action_completed"):
+                try:
+                    ctrl.mobile_action_completed.connect(self._on_mobile_action_completed)
+                except Exception:
+                    pass
+
+    def _on_validation_updated(self, _dec):
+        self.refresh_details()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._initial_mobile_fetch_done:
+            self._initial_mobile_fetch_done = True
+            ctrl = get_active_controller()
+            if (
+                ctrl is not None
+                and getattr(ctrl, "window", None) is not None
+                and hasattr(ctrl, "_can_run_mobile_network")
+                and ctrl._can_run_mobile_network()
+            ):
+                ctrl.poll_pending_mobiles()
 
     def _init_ui(self):
         p = palette()
@@ -380,6 +424,83 @@ class LicenseValidityPanel(QWidget):
 
         layout.addWidget(self._container)
 
+        # Mobile App Sync Card (opt-in read-only owner companion sync & approvals)
+        self._mobile_card = QFrame()
+        self._mobile_card.setObjectName("MobileSyncCard")
+        self._mobile_card.setStyleSheet(
+            f"#MobileSyncCard {{"
+            f"  background-color: {p['surface_alt']};"
+            f"  border: 1px solid {p['border']};"
+            f"  border-radius: 4px;"
+            f"}}"
+        )
+        mob_layout = QVBoxLayout(self._mobile_card)
+        mob_layout.setContentsMargins(14, 10, 14, 10)
+        mob_layout.setSpacing(8)
+
+        mob_top = QHBoxLayout()
+        mob_top.setSpacing(10)
+        mob_title = QLabel("Mobile App Sync")
+        mob_title.setStyleSheet(f"font-size: 13px; font-weight: bold; color: {p['text']};")
+        mob_top.addWidget(mob_title)
+
+        self._mobile_sync_toggle = QCheckBox(
+            "Mobile app sync (send read-only shop summary to owner mobile app)"
+        )
+        self._mobile_sync_toggle.setStyleSheet(f"font-size: 12px; color: {p['text']};")
+        self._mobile_sync_toggle.toggled.connect(self._on_mobile_sync_toggled)
+        mob_top.addWidget(self._mobile_sync_toggle, 1)
+
+        self._mobile_sync_now_btn = ui.ActionButton("Sync now", "primary")
+        self._mobile_sync_now_btn.setEnabled(False)
+        self._mobile_sync_now_btn.setToolTip(
+            "Enable Mobile app sync first to upload a read-only summary."
+        )
+        self._mobile_sync_now_btn.clicked.connect(self._on_mobile_sync_now)
+        mob_top.addWidget(self._mobile_sync_now_btn)
+
+        self._mobile_refresh_btn = ui.ActionButton("Refresh", "secondary")
+        self._mobile_refresh_btn.clicked.connect(self._on_mobile_refresh_devices)
+        mob_top.addWidget(self._mobile_refresh_btn)
+        mob_layout.addLayout(mob_top)
+
+        mob_status_row = QHBoxLayout()
+        mob_status_row.setSpacing(12)
+        self._mobile_sync_status_label = QLabel("Last synced: Never")
+        self._mobile_sync_status_label.setStyleSheet(f"font-size: 11px; color: {p['text_dim']};")
+        mob_status_row.addWidget(self._mobile_sync_status_label, 1)
+
+        self._mobile_limit_label = QLabel("")
+        self._mobile_limit_label.setStyleSheet(f"font-size: 11px; color: {p['text_dim']};")
+        mob_status_row.addWidget(self._mobile_limit_label)
+        mob_layout.addLayout(mob_status_row)
+
+        self._mobile_devices_table = QTableWidget(0, 5)
+        self._mobile_devices_table.setHorizontalHeaderLabels(
+            ["Device", "Model / Platform", "Status", "Last Seen", "Actions"]
+        )
+        ui.style_data_table(
+            self._mobile_devices_table,
+            stretch_columns=(0, 1),
+            resize_to_contents=(2, 3),
+        )
+        self._mobile_devices_table.horizontalHeader().setSectionResizeMode(
+            4, QHeaderView.Fixed
+        )
+        self._mobile_devices_table.setColumnWidth(4, 155)
+        self._mobile_devices_table.verticalHeader().setDefaultSectionSize(34)
+        self._mobile_devices_table.setMinimumHeight(96)
+        self._mobile_devices_table.setMaximumHeight(140)
+        mob_layout.addWidget(self._mobile_devices_table)
+
+        self._mobile_empty_label = QLabel(
+            "No connected or pending mobile devices. Click Refresh to check for requests."
+        )
+        self._mobile_empty_label.setStyleSheet(f"font-size: 11px; color: {p['text_dim']};")
+        mob_layout.addWidget(self._mobile_empty_label)
+
+        layout.addWidget(self._mobile_card)
+
     def _copy_license_id(self):
         text = self._license_id.text().strip()
         if text and text != "—":
@@ -490,6 +611,284 @@ class LicenseValidityPanel(QWidget):
         import datetime
         now_str = datetime.datetime.now().strftime("%d-%b-%Y %I:%M %p")
         self._sync_status.setText(f"Last updated: {now_str}")
+        self._refresh_mobile_sync_ui()
+
+    def _get_mobile_sync(self, *, create_client: bool = False) -> MobileSyncClient | None:
+        ctrl = get_active_controller()
+        if ctrl is not None and hasattr(ctrl, "mobile_sync"):
+            return ctrl.mobile_sync
+        if self._fallback_mobile_sync is not None:
+            return self._fallback_mobile_sync
+        if not create_client:
+            return None
+        try:
+            from licensing.client import desktop_client
+            self._fallback_mobile_sync = MobileSyncClient(desktop_client())
+            return self._fallback_mobile_sync
+        except Exception:
+            return None
+
+    def _refresh_mobile_sync_ui(self):
+        sync = self._get_mobile_sync(create_client=False)
+        if sync is None:
+            self._mobile_sync_toggle.blockSignals(True)
+            self._mobile_sync_toggle.setChecked(False)
+            self._mobile_sync_toggle.blockSignals(False)
+            self._mobile_sync_now_btn.setEnabled(False)
+            self._mobile_sync_status_label.setText("Last synced: Never")
+            return
+
+        settings = sync.get_settings()
+        enabled = bool(settings.get("enabled", False))
+        self._mobile_sync_toggle.blockSignals(True)
+        self._mobile_sync_toggle.setChecked(enabled)
+        self._mobile_sync_toggle.blockSignals(False)
+        self._mobile_sync_now_btn.setEnabled(enabled)
+        self._mobile_sync_now_btn.setToolTip(
+            "Upload latest read-only shop summary to owner mobile app."
+            if enabled
+            else "Enable Mobile app sync first to upload a read-only summary."
+        )
+        self._update_mobile_status_label(settings)
+
+    def _update_mobile_status_label(self, settings: dict):
+        p = palette()
+        status = settings.get("last_sync_status", "never")
+        ts_str = format_sync_timestamp(settings.get("last_sync_at"))
+        msg = str(settings.get("last_sync_message") or "").strip()
+
+        if status == "ok":
+            self._mobile_sync_status_label.setText(f"Last synced: {ts_str} (OK)")
+            self._mobile_sync_status_label.setStyleSheet(
+                f"font-size: 11px; color: {p['success']};"
+            )
+        elif status == "error":
+            note = f" — {msg}" if msg else ""
+            if settings.get("last_sync_at"):
+                text = f"Last synced: {ts_str} (Sync error{note})"
+            else:
+                text = f"Last synced: Failed{note}"
+            self._mobile_sync_status_label.setText(text)
+            self._mobile_sync_status_label.setStyleSheet(
+                f"font-size: 11px; color: {p['danger']};"
+            )
+        else:
+            self._mobile_sync_status_label.setText("Last synced: Never")
+            self._mobile_sync_status_label.setStyleSheet(
+                f"font-size: 11px; color: {p['text_dim']};"
+            )
+
+    def _on_mobile_sync_toggled(self, checked: bool):
+        sync = self._get_mobile_sync(create_client=True)
+        if sync is None:
+            return
+        settings = sync.set_enabled(checked)
+        self._mobile_sync_now_btn.setEnabled(checked)
+        self._mobile_sync_now_btn.setToolTip(
+            "Upload latest read-only shop summary to owner mobile app."
+            if checked
+            else "Enable Mobile app sync first to upload a read-only summary."
+        )
+        self._update_mobile_status_label(settings)
+        if checked:
+            ctrl = get_active_controller()
+            if (
+                ctrl is not None
+                and getattr(ctrl, "window", None) is not None
+                and hasattr(ctrl, "_can_run_mobile_network")
+                and ctrl._can_run_mobile_network()
+            ):
+                ctrl.trigger_mobile_sync()
+
+    def _start_local_thread(self, thread):
+        self._local_threads.append(thread)
+
+        def _cleanup():
+            if thread in self._local_threads:
+                self._local_threads.remove(thread)
+            thread.deleteLater()
+
+        thread.finished.connect(_cleanup)
+        thread.start()
+
+    def _on_mobile_sync_now(self):
+        sync = self._get_mobile_sync(create_client=True)
+        if sync is None:
+            return
+        if not sync.is_enabled():
+            QMessageBox.information(
+                self,
+                "Mobile App Sync",
+                "Please enable 'Mobile app sync' first to send read-only summaries.",
+            )
+            self._mobile_sync_now_btn.setEnabled(False)
+            return
+
+        self._mobile_sync_now_btn.setEnabled(False)
+        self._mobile_sync_status_label.setText("Syncing read-only summary…")
+
+        ctrl = get_active_controller()
+        if ctrl is not None and hasattr(ctrl, "trigger_mobile_sync"):
+            started = ctrl.trigger_mobile_sync()
+            if not started:
+                self._refresh_mobile_sync_ui()
+                if not (ctrl.decision and ctrl.decision.allowed):
+                    self._mobile_sync_status_label.setText(
+                        "Sync paused: Active desktop license is required."
+                    )
+        else:
+            worker = MobileSyncThread(sync, parent=self)
+            worker.synced.connect(self._on_mobile_sync_updated)
+            self._start_local_thread(worker)
+
+    def _on_mobile_sync_updated(self, result):
+        self._refresh_mobile_sync_ui()
+        if isinstance(result, dict) and not result.get("ok") and not result.get("skipped"):
+            msg = str(result.get("message") or "Sync failed.")
+            p = palette()
+            self._mobile_sync_status_label.setText(f"Sync note: {msg}")
+            self._mobile_sync_status_label.setStyleSheet(
+                f"font-size: 11px; color: {p['danger']};"
+            )
+
+    def _on_mobile_refresh_devices(self):
+        self._mobile_refresh_btn.setEnabled(False)
+        ctrl = get_active_controller()
+        if ctrl is not None and hasattr(ctrl, "poll_pending_mobiles"):
+            started = ctrl.poll_pending_mobiles()
+            if not started:
+                self._mobile_refresh_btn.setEnabled(True)
+        else:
+            sync = self._get_mobile_sync(create_client=True)
+            if sync is None:
+                self._mobile_refresh_btn.setEnabled(True)
+                return
+            worker = MobilePollThread(sync, parent=self)
+            worker.polled.connect(self._on_mobile_devices_updated)
+            self._start_local_thread(worker)
+
+    def _on_mobile_devices_updated(self, result):
+        self._mobile_refresh_btn.setEnabled(True)
+        if not isinstance(result, dict):
+            return
+        if not result.get("ok"):
+            err = str(result.get("error") or "Could not fetch mobile devices.")
+            self._mobile_empty_label.setText(f"Mobile device check: {err}")
+            self._mobile_empty_label.setVisible(True)
+            return
+
+        pending = list(result.get("pending") or [])
+        approved = list(result.get("approved") or [])
+        limit = int(result.get("mobile_limit") or 0)
+        approved_count = int(result.get("approved_count") or len(approved))
+        if limit > 0:
+            self._mobile_limit_label.setText(
+                f"Connected mobiles: {approved_count} / {limit}"
+            )
+        else:
+            self._mobile_limit_label.setText("")
+
+        rows = pending + approved
+        self._mobile_devices_table.setRowCount(len(rows))
+        if not rows:
+            self._mobile_empty_label.setText(
+                "No connected or pending mobile devices."
+            )
+            self._mobile_empty_label.setVisible(True)
+        else:
+            self._mobile_empty_label.setVisible(False)
+
+        for idx, dev in enumerate(rows):
+            mobile_id = str(dev.get("id") or dev.get("device_id") or "")
+            name = str(dev.get("device_name") or "Owner Mobile")
+            model = str(dev.get("device_model") or "")
+            platform = str(dev.get("platform") or "")
+            model_plat = " · ".join(x for x in (model, platform) if x) or "—"
+            status = str(dev.get("status") or "").lower()
+            status_text = "Pending Approval" if status == "pending" else status.title()
+            last_seen = format_sync_timestamp(
+                dev.get("last_seen") or dev.get("created_at")
+            )
+
+            self._mobile_devices_table.setItem(idx, 0, QTableWidgetItem(name))
+            self._mobile_devices_table.setItem(idx, 1, QTableWidgetItem(model_plat))
+            self._mobile_devices_table.setItem(idx, 2, QTableWidgetItem(status_text))
+            self._mobile_devices_table.setItem(idx, 3, QTableWidgetItem(last_seen))
+
+            action_cell = QWidget()
+            action_layout = QHBoxLayout(action_cell)
+            action_layout.setContentsMargins(4, 2, 4, 2)
+            action_layout.setSpacing(6)
+
+            if status == "pending":
+                allow_btn = QPushButton("Allow")
+                allow_btn.setFixedHeight(24)
+                allow_btn.setStyleSheet(
+                    "padding: 2px 8px; font-size: 11px; font-weight: bold; "
+                    "background-color: #0f766e; color: white; border-radius: 3px;"
+                )
+                allow_btn.clicked.connect(
+                    lambda _checked=False, mid=mobile_id, btn=allow_btn: self._trigger_mobile_action(
+                        "allow", mid, btn
+                    )
+                )
+                deny_btn = QPushButton("Deny")
+                deny_btn.setFixedHeight(24)
+                deny_btn.setStyleSheet(
+                    "padding: 2px 8px; font-size: 11px; color: #b91c1c; border-radius: 3px;"
+                )
+                deny_btn.clicked.connect(
+                    lambda _checked=False, mid=mobile_id, btn=deny_btn: self._trigger_mobile_action(
+                        "deny", mid, btn
+                    )
+                )
+                action_layout.addWidget(allow_btn)
+                action_layout.addWidget(deny_btn)
+            elif status == "approved":
+                revoke_btn = QPushButton("Revoke")
+                revoke_btn.setFixedHeight(24)
+                revoke_btn.setStyleSheet(
+                    "padding: 2px 8px; font-size: 11px; color: #b91c1c; border-radius: 3px;"
+                )
+                revoke_btn.clicked.connect(
+                    lambda _checked=False, mid=mobile_id, btn=revoke_btn: self._trigger_mobile_action(
+                        "revoke", mid, btn
+                    )
+                )
+                action_layout.addWidget(revoke_btn)
+            action_layout.addStretch()
+            self._mobile_devices_table.setCellWidget(idx, 4, action_cell)
+
+    def _trigger_mobile_action(self, action: str, mobile_id: str, button: QPushButton):
+        if button is not None:
+            button.setEnabled(False)
+        ctrl = get_active_controller()
+        if ctrl is not None and hasattr(ctrl, "perform_mobile_action"):
+            started = ctrl.perform_mobile_action(action, mobile_id, from_popup=False)
+            if not started and button is not None:
+                button.setEnabled(True)
+        else:
+            sync = self._get_mobile_sync(create_client=True)
+            if sync is None:
+                if button is not None:
+                    button.setEnabled(True)
+                return
+            worker = MobileDeviceActionThread(sync, action, mobile_id, parent=self)
+            worker.completed.connect(self._on_mobile_action_completed)
+            self._start_local_thread(worker)
+
+    def _on_mobile_action_completed(self, result):
+        if isinstance(result, dict) and not result.get("ok"):
+            QMessageBox.warning(
+                self,
+                "Mobile App Sync",
+                str(result.get("error") or "Could not complete mobile device action."),
+            )
+            self._on_mobile_refresh_devices()
+        elif isinstance(result, dict) and result.get("ok"):
+            ctrl = get_active_controller()
+            if ctrl is None:
+                self._on_mobile_refresh_devices()
 
 
 class UserManagementPage(QWidget):
@@ -527,9 +926,13 @@ class UserManagementPage(QWidget):
         ui.style_data_table(self._table, stretch_columns=(0, 4), resize_to_contents=(1, 2, 3))
         layout.addWidget(self._table, 1)
 
-        # Lower half: License Validity & Remaining Days
+        # Lower half: License Validity, Remaining Days & Mobile App Sync
         self._license_panel = LicenseValidityPanel(self)
-        layout.addWidget(self._license_panel, 1)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(self._license_panel)
+        layout.addWidget(scroll, 2)
 
         self._table.selectionModel().selectionChanged.connect(self._sync_action_button)
         self._refresh()
