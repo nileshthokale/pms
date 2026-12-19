@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from database.connection import get_connection
+from database.account_roles import resolve_account_group_id
 
 
 class PatientOption(str):
@@ -755,21 +756,31 @@ class CustomerDAO:
             ob_amount = abs(opening_balance)
 
             existing = cur.execute(
-                "SELECT id FROM account_ledgers WHERE ledger_name = ?",
+                "SELECT id, account_group, account_group_id FROM account_ledgers WHERE ledger_name = ?",
                 (ledger_name,),
             ).fetchone()
 
             if existing:
                 ledger_id = existing["id"]
+                if existing["account_group_id"] is None:
+                    gid = resolve_account_group_id(
+                        cur, existing["account_group"] or "Sundry Debtors"
+                    )
+                    if gid is not None:
+                        cur.execute(
+                            "UPDATE account_ledgers SET account_group_id = ? WHERE id = ?",
+                            (gid, ledger_id),
+                        )
             else:
+                gid = resolve_account_group_id(cur, "Sundry Debtors")
                 cur.execute(
                     """INSERT INTO account_ledgers
-                        (ledger_name, account_group, opening_balance,
+                        (ledger_name, account_group, account_group_id, opening_balance,
                          opening_balance_type, credit_limit, credit_period,
                          address, city, state, contact_person, contact_no)
-                    VALUES (?, 'Sundry Debtors', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    VALUES (?, 'Sundry Debtors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
-                        ledger_name, ob_amount, ob_type,
+                        ledger_name, gid, ob_amount, ob_type,
                         credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
                     ),
@@ -843,7 +854,22 @@ class CustomerDAO:
             ledger_id = row["ledger_id"] if row else None
 
             if ledger_id:
-                # Update existing ledger
+                # Update existing ledger (fill account_group_id if missing)
+                existing_ledger = cur.execute(
+                    "SELECT account_group, account_group_id FROM account_ledgers WHERE id = ?",
+                    (ledger_id,),
+                ).fetchone()
+                existing_gid = existing_ledger["account_group_id"] if existing_ledger else None
+                if existing_gid is None:
+                    grp_text = (
+                        existing_ledger["account_group"]
+                        if existing_ledger and existing_ledger["account_group"]
+                        else "Sundry Debtors"
+                    )
+                    resolved_gid = resolve_account_group_id(cur, grp_text)
+                else:
+                    resolved_gid = existing_gid
+
                 ledger_name = f"Customer - {customer_name}"
                 ob_val = float(opening_balance or 0.0)
                 ob_type = "Debit" if ob_val >= 0 else "Credit"
@@ -851,6 +877,7 @@ class CustomerDAO:
                 cur.execute(
                     """UPDATE account_ledgers SET
                         ledger_name = ?,
+                        account_group_id = ?,
                         opening_balance = ?,
                         opening_balance_type = ?,
                         credit_limit = ?,
@@ -862,7 +889,7 @@ class CustomerDAO:
                         contact_no = ?
                     WHERE id = ?""",
                     (
-                        ledger_name, ob_amount, ob_type,
+                        ledger_name, resolved_gid, ob_amount, ob_type,
                         credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
                         ledger_id,
@@ -873,15 +900,16 @@ class CustomerDAO:
                 ledger_name = f"Customer - {customer_name}"
                 ob_type = "Debit" if opening_balance >= 0 else "Credit"
                 ob_amount = abs(opening_balance)
+                gid = resolve_account_group_id(cur, "Sundry Debtors")
 
                 cur.execute(
                     """INSERT INTO account_ledgers
-                        (ledger_name, account_group, opening_balance,
+                        (ledger_name, account_group, account_group_id, opening_balance,
                          opening_balance_type, credit_limit, credit_period,
                          address, city, state, contact_person, contact_no)
-                    VALUES (?, 'Sundry Debtors', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    VALUES (?, 'Sundry Debtors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
-                        ledger_name, ob_amount, ob_type,
+                        ledger_name, gid, ob_amount, ob_type,
                         credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
                     ),

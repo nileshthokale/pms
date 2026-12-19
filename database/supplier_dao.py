@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from database.connection import get_connection
+from database.account_roles import resolve_account_group_id
 
 
 class SupplierDAO:
@@ -126,21 +127,31 @@ class SupplierDAO:
             ob_amount = abs(opening_balance)
 
             existing = cur.execute(
-                "SELECT id FROM account_ledgers WHERE ledger_name = ?",
+                "SELECT id, account_group, account_group_id FROM account_ledgers WHERE ledger_name = ?",
                 (ledger_name,),
             ).fetchone()
 
             if existing:
                 ledger_id = existing["id"]
+                if existing["account_group_id"] is None:
+                    gid = resolve_account_group_id(
+                        cur, existing["account_group"] or "Sundry Creditors"
+                    )
+                    if gid is not None:
+                        cur.execute(
+                            "UPDATE account_ledgers SET account_group_id = ? WHERE id = ?",
+                            (gid, ledger_id),
+                        )
             else:
+                gid = resolve_account_group_id(cur, "Sundry Creditors")
                 cur.execute(
                     """INSERT INTO account_ledgers
-                        (ledger_name, account_group, opening_balance,
+                        (ledger_name, account_group, account_group_id, opening_balance,
                          opening_balance_type, credit_limit, credit_period,
                          address, city, state, contact_person, contact_no)
-                    VALUES (?, 'Sundry Creditors', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    VALUES (?, 'Sundry Creditors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
-                        ledger_name, ob_amount, ob_type,
+                        ledger_name, gid, ob_amount, ob_type,
                         credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
                     ),
@@ -221,14 +232,37 @@ class SupplierDAO:
             ledger_id = row["ledger_id"] if row else None
 
             if ledger_id:
-                # Update existing ledger
-                ledger_name = f"Supplier - {supplier_name}"
+                # Update existing ledger — do NOT rename migrated ledgers that
+                # do not follow the "Supplier - " naming pattern.
+                existing_ledger = cur.execute(
+                    "SELECT ledger_name, account_group, account_group_id "
+                    "FROM account_ledgers WHERE id = ?",
+                    (ledger_id,),
+                ).fetchone()
+                current_name = existing_ledger["ledger_name"] if existing_ledger else ""
+                if current_name.startswith("Supplier - "):
+                    new_ledger_name = f"Supplier - {supplier_name}"
+                else:
+                    new_ledger_name = current_name or f"Supplier - {supplier_name}"
+
+                existing_gid = existing_ledger["account_group_id"] if existing_ledger else None
+                if existing_gid is None:
+                    grp_text = (
+                        existing_ledger["account_group"]
+                        if existing_ledger and existing_ledger["account_group"]
+                        else "Sundry Creditors"
+                    )
+                    resolved_gid = resolve_account_group_id(cur, grp_text)
+                else:
+                    resolved_gid = existing_gid
+
                 ob_val = float(opening_balance or 0.0)
                 ob_type = "Credit" if ob_val >= 0 else "Debit"
                 ob_amount = abs(ob_val)
                 cur.execute(
                     """UPDATE account_ledgers SET
                         ledger_name = ?,
+                        account_group_id = ?,
                         opening_balance = ?,
                         opening_balance_type = ?,
                         credit_limit = ?,
@@ -241,7 +275,7 @@ class SupplierDAO:
                         tax_no = ?
                     WHERE id = ?""",
                     (
-                        ledger_name, ob_amount, ob_type,
+                        new_ledger_name, resolved_gid, ob_amount, ob_type,
                         credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
                         sales_tax_no,
@@ -253,15 +287,16 @@ class SupplierDAO:
                 ledger_name = f"Supplier - {supplier_name}"
                 ob_type = "Credit" if opening_balance >= 0 else "Debit"
                 ob_amount = abs(opening_balance)
+                gid = resolve_account_group_id(cur, "Sundry Creditors")
 
                 cur.execute(
                     """INSERT INTO account_ledgers
-                        (ledger_name, account_group, opening_balance,
+                        (ledger_name, account_group, account_group_id, opening_balance,
                          opening_balance_type, credit_limit, credit_period,
                          address, city, state, contact_person, contact_no, tax_no)
-                    VALUES (?, 'Sundry Creditors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    VALUES (?, 'Sundry Creditors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
-                        ledger_name, ob_amount, ob_type,
+                        ledger_name, gid, ob_amount, ob_type,
                         credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
                         sales_tax_no,

@@ -1418,6 +1418,10 @@ class LegacyMigrator:
         states = {row[0]: _text(row[1]) for row in self.dump.iter_rows("statemst")}
         ledger_rows = list(self.dump.iter_rows("ledger"))
         stats.source_rows = len(ledger_rows)
+        group_name_to_id = {
+            r[1]: r[0]
+            for r in self.conn.execute("SELECT id, group_name FROM account_groups").fetchall()
+        }
 
         # Pick the busiest legacy bank ledger for the new BANK role.
         bank_counts: dict = defaultdict(int)
@@ -1505,14 +1509,18 @@ class LegacyMigrator:
                            f"'{name}' reused existing ledger {existing}")
                 self._note_duplicate("ledger", legacy_id, name, existing)
                 continue
+            account_group_id = account_roles.resolve_account_group_id(
+                self.conn, payload["account_group"], group_name_to_id
+            )
             cur = self.conn.execute(
                 """INSERT INTO account_ledgers (
-                       ledger_name, account_group, opening_balance,
+                       ledger_name, account_group, account_group_id, opening_balance,
                        opening_balance_type, discount, credit_limit,
                        credit_period, address, city, state, contact_person,
                        contact_no, tax_no)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (name, payload["account_group"], payload["opening_balance"],
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (name, payload["account_group"], account_group_id,
+                 payload["opening_balance"],
                  payload["opening_balance_type"], payload["discount"],
                  payload["credit_limit"], payload["credit_period"],
                  payload["address"], payload["city"], payload["state"],
@@ -1575,6 +1583,10 @@ class LegacyMigrator:
                     new_id = existing[0]
                     cust_stats.skipped += 1
                 else:
+                    # SupplierDAO convention: positive opening_balance = Credit
+                    # (we owe supplier), negative = Debit. Legacy PharmaWinner
+                    # stores Credit balances as negative, so invert the sign.
+                    sup_opening = 0.0 if opening == 0 else -opening
                     cur = self.conn.execute(
                         """INSERT INTO suppliers (
                                supplier_name, sales_tax_no, vat_or_tin, city,
@@ -1594,7 +1606,7 @@ class LegacyMigrator:
                          _number(info[5]) if info else 0.0,
                          int(_number(info[6])) if info else 0,
                          _text(info[3]) if info else "",
-                         opening,
+                         sup_opening,
                          ledger_id),
                     )
                     new_id = cur.lastrowid

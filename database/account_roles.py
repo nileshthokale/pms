@@ -236,7 +236,40 @@ _CLASSIFICATION_MAP: dict[str, str] = {
     # Phase 4B — resolved party classifications (approved decisions)
     "Sundry Debtors":    "Current Assets",
     "Sundry Creditors":  "Current Liabilities",
+    # Income / Expense / Equity mappings
+    "Direct Income":     "Income",
+    "Indirect Income":   "Income",
+    "Direct Expenses":   "Operating Expenses",
+    "Indirect Expenses": "Operating Expenses",
+    "Capital Account":   "Capital",
 }
+
+
+def resolve_account_group_id(
+    cur, account_group: str, name_to_id: dict[str, int] | None = None
+) -> int | None:
+    """Resolve a free-text account_group label to account_groups.id by name.
+
+    Never hardcodes group IDs. Returns None when the label is empty, unmapped,
+    or when the mapped group does not exist in account_groups.
+    For 'Investments', maps only if an 'Investments' group actually exists in
+    account_groups; otherwise returns None so callers leave it unmapped and report.
+    """
+    legacy_text = (account_group or "").strip()
+    if not legacy_text:
+        return None
+
+    if name_to_id is None:
+        rows = cur.execute("SELECT id, group_name FROM account_groups").fetchall()
+        name_to_id = {r[1]: r[0] for r in rows}
+
+    if legacy_text == "Investments":
+        return name_to_id.get("Investments")
+
+    structured_name = _CLASSIFICATION_MAP.get(legacy_text)
+    if structured_name and structured_name in name_to_id:
+        return name_to_id[structured_name]
+    return None
 
 
 def migrate_legacy_ledger_groups() -> dict:
@@ -289,11 +322,11 @@ def migrate_legacy_ledger_groups() -> dict:
                 skipped += 1
                 continue
 
-            structured_name = _CLASSIFICATION_MAP.get(legacy_text)
-            if structured_name and structured_name in name_to_id:
+            gid = resolve_account_group_id(cur, legacy_text, name_to_id)
+            if gid is not None:
                 cur.execute(
                     "UPDATE account_ledgers SET account_group_id = ? WHERE id = ?",
-                    (name_to_id[structured_name], lid),
+                    (gid, lid),
                 )
                 migrated += 1
             else:

@@ -1072,7 +1072,8 @@ class ImportPartyTests(_DBTestCase):
         self.assertEqual(row["city"], "PUNE")
         self.assertEqual(row["state"], "MAHARASHTRA")
         self.assertEqual(row["contact_person"], "RAM")
-        self.assertEqual(row["opening_balance"], -1500)
+        # SupplierDAO convention: positive = Credit (matches ledger Credit 1500)
+        self.assertEqual(row["opening_balance"], 1500)
 
     def test_90_customer_ledger_linked(self):
         self._import()
