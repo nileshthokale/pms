@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.vite/
+coverage/
+*.tsbuildinfo
+*.local
+.env
+.env.*
+!.env.example
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+ios/App/Pods/
+ios/App/build/

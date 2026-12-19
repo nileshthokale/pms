@@ -1,0 +1,205 @@
+import { useState } from 'react';
+import type React from 'react';
+import { Eye, EyeOff, KeyRound, ShieldCheck, Smartphone } from 'lucide-react';
+import type { ConnectResponse, Lang } from '../types';
+import { t } from '../i18n/translations';
+import { ApiError, connectOwnerPhone } from '../services/api';
+import { detectDeviceDefaults } from '../utils/format';
+import { LanguageToggle } from '../components/LanguageToggle';
+
+interface LoginScreenProps {
+  lang: Lang;
+  onChangeLang: (lang: Lang) => void;
+  onConnected: (resp: ConnectResponse, deviceName: string) => void;
+}
+
+export function LoginScreen({
+  lang,
+  onChangeLang,
+  onConnected,
+}: LoginScreenProps) {
+  const strings = t(lang);
+  const defaults = detectDeviceDefaults();
+
+  const [licenseKey, setLicenseKey] = useState('');
+  const [deviceName, setDeviceName] = useState(defaults.deviceName);
+  const [showKey, setShowKey] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedKey = licenseKey.trim();
+    if (!cleanedKey) {
+      setErrorMsg(strings.licenseRequiredError);
+      return;
+    }
+
+    const finalDeviceName = deviceName.trim() || defaults.deviceName;
+    setSubmitting(true);
+    setErrorMsg(null);
+
+    try {
+      const resp = await connectOwnerPhone({
+        license_key: cleanedKey,
+        device_name: finalDeviceName,
+        device_model: defaults.deviceModel,
+        platform: defaults.platform,
+      });
+      // Immediately clear license key from React state — never store it
+      setLicenseKey('');
+      onConnected(resp, finalDeviceName);
+    } catch (err) {
+      // Clear even if auth failed on invalid/revoked key? Better keep typed value on network error only,
+      // or clear on 401/403. Keep only on transient network error so owner can retry without re-pasting.
+      if (err instanceof ApiError) {
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg(strings.loadErrorTitle);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="auth-screen">
+      <header className="auth-hero">
+        <div className="app-header-row" style={{ marginBottom: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: 12,
+                background: 'rgba(255,255,255,0.16)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontWeight: 800,
+                fontSize: '1rem',
+              }}
+            >
+              Rx
+            </div>
+            <div>
+              <div style={{ fontWeight: 800, fontSize: '1.05rem' }}>
+                {strings.appName}
+              </div>
+              <div style={{ fontSize: '0.72rem', color: '#CCFBF1' }}>
+                {strings.phaseBadge}
+              </div>
+            </div>
+          </div>
+          <LanguageToggle lang={lang} onChange={onChangeLang} variant="header" />
+        </div>
+
+        <h1 style={{ margin: '0 0 6px', fontSize: '1.35rem', fontWeight: 800 }}>
+          {strings.loginTitle}
+        </h1>
+        <p
+          style={{
+            margin: 0,
+            fontSize: '0.86rem',
+            lineHeight: 1.45,
+            color: '#CCFBF1',
+          }}
+        >
+          {strings.loginSubtitle}
+        </p>
+      </header>
+
+      <main className="auth-body">
+        <form
+          className="card"
+          onSubmit={handleSubmit}
+          style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+          autoComplete="off"
+        >
+          {errorMsg && (
+            <div className="banner error" role="alert">
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          <div className="form-field">
+            <label htmlFor="license-key-input" className="form-label">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <KeyRound size={15} color="var(--teal-700)" />
+                {strings.licenseKeyLabel}
+              </span>
+            </label>
+            <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+              <input
+                id="license-key-input"
+                type={showKey ? 'text' : 'password'}
+                className="form-input"
+                style={{ width: '100%', paddingRight: 46 }}
+                placeholder={strings.licenseKeyPlaceholder}
+                value={licenseKey}
+                onChange={(e) => setLicenseKey(e.target.value)}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                disabled={submitting}
+              />
+              <button
+                type="button"
+                onClick={() => setShowKey((v) => !v)}
+                aria-label={showKey ? 'Hide key' : 'Show key'}
+                style={{
+                  position: 'absolute',
+                  right: 4,
+                  minWidth: 40,
+                  minHeight: 40,
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'var(--text-muted)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                {showKey ? <EyeOff size={18} /> : <Eye size={18} />}
+              </button>
+            </div>
+            <span className="form-hint">{strings.licenseKeyHint}</span>
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="device-name-input" className="form-label">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Smartphone size={15} color="var(--teal-700)" />
+                {strings.deviceNameLabel}
+              </span>
+            </label>
+            <input
+              id="device-name-input"
+              type="text"
+              className="form-input"
+              placeholder={strings.deviceNamePlaceholder}
+              value={deviceName}
+              onChange={(e) => setDeviceName(e.target.value)}
+              maxLength={80}
+              disabled={submitting}
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="btn btn-primary btn-full"
+            disabled={submitting}
+          >
+            {submitting ? strings.connectingButton : strings.connectButton}
+          </button>
+        </form>
+
+        <div className="banner teal">
+          <ShieldCheck size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>{strings.readOnlySecurityNote}</span>
+        </div>
+      </main>
+    </div>
+  );
+}

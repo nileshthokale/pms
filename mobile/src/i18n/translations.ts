@@ -1,0 +1,491 @@
+import type { Lang } from '../types';
+
+export interface TranslationStrings {
+  appName: string;
+  phaseBadge: string;
+  languageLabel: string;
+  english: string;
+  marathi: string;
+
+  // Navigation
+  navHome: string;
+  navStock: string;
+  navUdhari: string;
+  navBills: string;
+  navMore: string;
+
+  // Common & Sync
+  refresh: string;
+  refreshing: string;
+  pullToRefresh: string;
+  releaseToRefresh: string;
+  lastSynced: string;
+  cachedOfflineBanner: string;
+  neverSynced: string;
+  noSnapshotTitle: string;
+  noSnapshotDesc: string;
+  loadErrorTitle: string;
+  retry: string;
+  close: string;
+  back: string;
+  search: string;
+  itemsCount: string;
+  billsCount: string;
+  viewAll: string;
+  loading: string;
+
+  // Auth: Login
+  loginTitle: string;
+  loginSubtitle: string;
+  licenseKeyLabel: string;
+  licenseKeyPlaceholder: string;
+  licenseKeyHint: string;
+  deviceNameLabel: string;
+  deviceNamePlaceholder: string;
+  connectButton: string;
+  connectingButton: string;
+  licenseRequiredError: string;
+  readOnlySecurityNote: string;
+
+  // Auth: Pending
+  pendingTitle: string;
+  pendingShopLabel: string;
+  pendingDeviceLabel: string;
+  pendingInstructionTitle: string;
+  pendingInstructionBody: string;
+  checkingEvery4s: string;
+  checkStatusNow: string;
+  checkingStatus: string;
+  cancelUseAnotherKey: string;
+
+  // Auth: Revoked / Expired / 401 / 403
+  accessRevokedTitle: string;
+  licenseExpiredTitle: string;
+  accessDeniedTitle: string;
+  reconnectButton: string;
+  defaultRevokedReason: string;
+
+  // Home
+  todaySale: string;
+  todayPurchase: string;
+  cashPlusBank: string;
+  cashLabel: string;
+  bankLabel: string;
+  customerReceivable: string;
+  supplierPayable: string;
+  stockAlertsTitle: string;
+  expiredLabel: string;
+  expiring30Label: string;
+  expiring60Label: string;
+  expiring90Label: string;
+  lowStockLabel: string;
+  topItemsTodayTitle: string;
+  noSalesToday: string;
+  qtyUnit: string;
+  totalStockLabel: string;
+  stockMrpValueLabel: string;
+
+  // Stock
+  stockTitle: string;
+  stockSearchPlaceholder: string;
+  filterAll: string;
+  filterLowStock: string;
+  filterExp30: string;
+  filterExp60: string;
+  filterExp90: string;
+  filterExpired: string;
+  batchLabel: string;
+  expiryLabel: string;
+  qtyLabel: string;
+  reorderLabel: string;
+  mrpLabel: string;
+  expiredDaysAgo: string;
+  expiresInDays: string;
+  expiresToday: string;
+  noStockMatch: string;
+
+  // Udhari
+  udhariTitle: string;
+  customersToReceive: string;
+  suppliersToPay: string;
+  totalReceivable: string;
+  totalPayable: string;
+  udhariSearchPlaceholder: string;
+  noOutstandingParties: string;
+  ledgerTitle: string;
+  openingOrEntries: string;
+  dateCol: string;
+  voucherCol: string;
+  debitCol: string;
+  creditCol: string;
+  balanceCol: string;
+  noLedgerEntries: string;
+  loadingLedger: string;
+  toReceiveTag: string;
+  toPayTag: string;
+
+  // Bills
+  billsTitle: string;
+  billsSubtitle90d: string;
+  billsSearchPlaceholder: string;
+  filterCash: string;
+  filterCredit: string;
+  cashPill: string;
+  creditPill: string;
+  walkInCustomer: string;
+  noBillsMatch: string;
+  billDetailTitle: string;
+  loadingBill: string;
+  patientCustomerLabel: string;
+  doctorLabel: string;
+  subTotalLabel: string;
+  discountLabel: string;
+  roundOffLabel: string;
+  netAmountLabel: string;
+  paidAmountLabel: string;
+  shareWhatsApp: string;
+  sharedNotice: string;
+
+  // More
+  moreTitle: string;
+  shopDetailsTitle: string;
+  addressLabel: string;
+  phoneLabel: string;
+  gstinLabel: string;
+  drugLicenceLabel: string;
+  financialYearLabel: string;
+  syncStatusTitle: string;
+  syncStatusReady: string;
+  syncStatusPendingSnapshot: string;
+  appDeviceStatusTitle: string;
+  deviceStatusLabel: string;
+  approvedStatus: string;
+  accessModeLabel: string;
+  logoutButton: string;
+  loggingOut: string;
+}
+
+export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
+  en: {
+    appName: 'PMS Owner',
+    phaseBadge: 'Phase 1 · Read-Only',
+    languageLabel: 'Language / भाषा',
+    english: 'English',
+    marathi: 'मराठी',
+
+    navHome: 'Home',
+    navStock: 'Stock',
+    navUdhari: 'Udhari',
+    navBills: 'Bills',
+    navMore: 'More',
+
+    refresh: 'Refresh',
+    refreshing: 'Refreshing...',
+    pullToRefresh: 'Pull down to refresh',
+    releaseToRefresh: 'Release to refresh',
+    lastSynced: 'Last synced',
+    cachedOfflineBanner: 'Showing saved data (offline or slow network)',
+    neverSynced: 'Not synced yet',
+    noSnapshotTitle: 'Waiting for Desktop Sync',
+    noSnapshotDesc:
+      'Turn on Mobile App Sync in your Desktop PMS (User Management -> Mobile App Sync) and click Sync Now to view live shop data.',
+    loadErrorTitle: 'Could not load data',
+    retry: 'Retry',
+    close: 'Close',
+    back: 'Back',
+    search: 'Search',
+    itemsCount: 'items',
+    billsCount: 'bills',
+    viewAll: 'View all',
+    loading: 'Loading...',
+
+    loginTitle: 'Connect Owner Mobile',
+    loginSubtitle:
+      'View live sales, stock expiry alerts, udhari ledger, and customer bills from your pharmacy desktop.',
+    licenseKeyLabel: 'Shop License Key',
+    licenseKeyPlaceholder: 'Paste your license key (same as Desktop PMS)',
+    licenseKeyHint: 'Used once to pair this phone. Never saved on this device.',
+    deviceNameLabel: 'Device Name',
+    deviceNamePlaceholder: 'e.g. Owner Phone',
+    connectButton: 'Connect Phone',
+    connectingButton: 'Connecting...',
+    licenseRequiredError: 'Please paste your shop license key.',
+    readOnlySecurityNote:
+      'Read-only access. Your license key is cleared immediately after pairing.',
+
+    pendingTitle: 'Waiting for Desktop Approval',
+    pendingShopLabel: 'Shop',
+    pendingDeviceLabel: 'This Device',
+    pendingInstructionTitle: 'How to approve',
+    pendingInstructionBody:
+      'Approve this phone on your Desktop PMS app (Popup or Master -> User Management -> Mobile App Sync).',
+    checkingEvery4s: 'Checking automatically every 4 seconds...',
+    checkStatusNow: 'Check Status',
+    checkingStatus: 'Checking...',
+    cancelUseAnotherKey: 'Cancel / Use another key',
+
+    accessRevokedTitle: 'Mobile Access Revoked',
+    licenseExpiredTitle: 'Shop License Expired or Inactive',
+    accessDeniedTitle: 'Session Unavailable',
+    reconnectButton: 'Log out & Reconnect',
+    defaultRevokedReason:
+      'This device was revoked or the shop license is no longer active. Please reconnect or check your desktop PMS.',
+
+    todaySale: "Today's Sale",
+    todayPurchase: "Today's Purchase",
+    cashPlusBank: 'Cash + Bank Balance',
+    cashLabel: 'Cash',
+    bankLabel: 'Bank',
+    customerReceivable: 'To Receive (Customers)',
+    supplierPayable: 'To Pay (Suppliers)',
+    stockAlertsTitle: 'Expiry & Low Stock Alerts',
+    expiredLabel: 'Expired',
+    expiring30Label: 'Exp ≤ 30d',
+    expiring60Label: 'Exp ≤ 60d',
+    expiring90Label: 'Exp ≤ 90d',
+    lowStockLabel: 'Low Stock',
+    topItemsTodayTitle: 'Top 5 Items Sold Today',
+    noSalesToday: 'No sales recorded today yet.',
+    qtyUnit: 'Qty',
+    totalStockLabel: 'Active Batches',
+    stockMrpValueLabel: 'Stock MRP Value',
+
+    stockTitle: 'Stock & Expiry',
+    stockSearchPlaceholder: 'Search medicine, company, or batch...',
+    filterAll: 'All',
+    filterLowStock: 'Low Stock',
+    filterExp30: 'Exp 30d',
+    filterExp60: 'Exp 60d',
+    filterExp90: 'Exp 90d',
+    filterExpired: 'Expired',
+    batchLabel: 'Batch',
+    expiryLabel: 'Exp',
+    qtyLabel: 'Qty',
+    reorderLabel: 'Reorder',
+    mrpLabel: 'MRP',
+    expiredDaysAgo: 'Expired {n}d ago',
+    expiresInDays: '{n}d left',
+    expiresToday: 'Expires today',
+    noStockMatch: 'No matching stock items found.',
+
+    udhariTitle: 'Udhari & Ledger',
+    customersToReceive: 'Customers (To Receive)',
+    suppliersToPay: 'Suppliers (To Pay)',
+    totalReceivable: 'Total Receivable',
+    totalPayable: 'Total Payable',
+    udhariSearchPlaceholder: 'Search party name, city, or phone...',
+    noOutstandingParties: 'No outstanding balances in this category.',
+    ledgerTitle: 'Party Ledger',
+    openingOrEntries: 'Recent Entries',
+    dateCol: 'Date',
+    voucherCol: 'Voucher',
+    debitCol: 'Debit',
+    creditCol: 'Credit',
+    balanceCol: 'Balance',
+    noLedgerEntries: 'No ledger entries synced for this party.',
+    loadingLedger: 'Loading ledger...',
+    toReceiveTag: 'Receivable',
+    toPayTag: 'Payable',
+
+    billsTitle: 'Sales Bills',
+    billsSubtitle90d: 'Last 90 days',
+    billsSearchPlaceholder: 'Search bill no, patient, or customer...',
+    filterCash: 'Cash',
+    filterCredit: 'Credit',
+    cashPill: 'Cash',
+    creditPill: 'Credit',
+    walkInCustomer: 'Walk-in Customer',
+    noBillsMatch: 'No bills match your search.',
+    billDetailTitle: 'Bill Details',
+    loadingBill: 'Loading bill...',
+    patientCustomerLabel: 'Patient / Customer',
+    doctorLabel: 'Doctor',
+    subTotalLabel: 'Sub Total',
+    discountLabel: 'Discount',
+    roundOffLabel: 'Round Off',
+    netAmountLabel: 'Net Amount',
+    paidAmountLabel: 'Paid',
+    shareWhatsApp: 'Share on WhatsApp',
+    sharedNotice: 'Opening share sheet...',
+
+    moreTitle: 'Shop & Settings',
+    shopDetailsTitle: 'Shop Details',
+    addressLabel: 'Address',
+    phoneLabel: 'Phone',
+    gstinLabel: 'GSTIN',
+    drugLicenceLabel: 'Drug Licence',
+    financialYearLabel: 'Financial Year',
+    syncStatusTitle: 'Sync Status',
+    syncStatusReady: 'Synced from Desktop PMS',
+    syncStatusPendingSnapshot: 'Waiting for first desktop sync',
+    appDeviceStatusTitle: 'App & Device',
+    deviceStatusLabel: 'Device Status',
+    approvedStatus: 'Approved',
+    accessModeLabel: 'Access Mode',
+    logoutButton: 'Log out this phone',
+    loggingOut: 'Logging out...',
+  },
+  mr: {
+    appName: 'PMS मालक',
+    phaseBadge: 'टप्पा १ · फक्त पाहण्यासाठी',
+    languageLabel: 'भाषा / Language',
+    english: 'English',
+    marathi: 'मराठी',
+
+    navHome: 'मुख्य',
+    navStock: 'साठा',
+    navUdhari: 'उधारी',
+    navBills: 'बिले',
+    navMore: 'अधिक',
+
+    refresh: 'ताजे करा',
+    refreshing: 'ताजे होत आहे...',
+    pullToRefresh: 'ताजे करण्यासाठी खाली खेचा',
+    releaseToRefresh: 'ताजे करण्यासाठी सोडा',
+    lastSynced: 'शेवटचे सिंक',
+    cachedOfflineBanner: 'जतन केलेली माहिती दिसत आहे (ऑफलाइन किंवा मंद नेटवर्क)',
+    neverSynced: 'अद्याप सिंक झालेले नाही',
+    noSnapshotTitle: 'डेस्कटॉप सिंकची प्रतीक्षा आहे',
+    noSnapshotDesc:
+      'तुमच्या डेस्कटॉप PMS मध्ये Mobile App Sync सुरू करा (User Management -> Mobile App Sync) आणि Sync Now दाबा.',
+    loadErrorTitle: 'माहिती लोड होऊ शकली नाही',
+    retry: 'पुन्हा प्रयत्न करा',
+    close: 'बंद करा',
+    back: 'मागे',
+    search: 'शोधा',
+    itemsCount: 'औषधे',
+    billsCount: 'बिले',
+    viewAll: 'सर्व पहा',
+    loading: 'लोड होत आहे...',
+
+    loginTitle: 'मालकाचा मोबाईल जोडा',
+    loginSubtitle:
+      'तुमच्या मेडिकल डेस्कटॉपवरील आजची विक्री, मुदत संपणारा साठा, उधारी खाते आणि बिले थेट मोबाईलवर पहा.',
+    licenseKeyLabel: 'दुकानाची लायसन्स की',
+    licenseKeyPlaceholder: 'तुमची लायसन्स की येथे पेस्ट करा',
+    licenseKeyHint: 'ही की फक्त एकदाच जोडण्यासाठी वापरली जाते; फोनवर साठवली जात नाही.',
+    deviceNameLabel: 'डिव्हाइसचे नाव',
+    deviceNamePlaceholder: 'उदा. मालकाचा फोन',
+    connectButton: 'फोन जोडा',
+    connectingButton: 'जोडत आहे...',
+    licenseRequiredError: 'कृपया तुमची लायसन्स की टाका.',
+    readOnlySecurityNote:
+      'ही सुविधा फक्त पाहण्यासाठी आहे. जोडल्यानंतर लायसन्स की लगेच पुसली जाते.',
+
+    pendingTitle: 'डेस्कटॉप मंजुरीची प्रतीक्षा',
+    pendingShopLabel: 'दुकान',
+    pendingDeviceLabel: 'हे डिव्हाइस',
+    pendingInstructionTitle: 'मंजुरी कशी द्यावी',
+    pendingInstructionBody:
+      'तुमच्या डेस्कटॉप PMS अ‍ॅपवर या फोनला मंजुरी द्या (पॉपअप किंवा Master -> User Management -> Mobile App Sync).',
+    checkingEvery4s: 'दर ४ सेकंदांनी आपोआप तपासत आहे...',
+    checkStatusNow: 'स्थिती तपासा',
+    checkingStatus: 'तपासत आहे...',
+    cancelUseAnotherKey: 'रद्द करा / दुसरी की वापरा',
+
+    accessRevokedTitle: 'मोबाईल परवानगी रद्द केली आहे',
+    licenseExpiredTitle: 'लायसन्स मुदत संपली किंवा बंद आहे',
+    accessDeniedTitle: 'सत्र उपलब्ध नाही',
+    reconnectButton: 'लॉग आउट करा आणि पुन्हा जोडा',
+    defaultRevokedReason:
+      'या फोनची परवानगी रद्द केली गेली आहे किंवा दुकानाचे लायसन्स सक्रिय नाही. कृपया डेस्कटॉप PMS तपासा.',
+
+    todaySale: 'आजची विक्री',
+    todayPurchase: 'आजची खरेदी',
+    cashPlusBank: 'रोख + बँक शिल्लक',
+    cashLabel: 'रोख (Cash)',
+    bankLabel: 'बँक (Bank)',
+    customerReceivable: 'येणे बाकी (ग्राहक)',
+    supplierPayable: 'देणे बाकी (पुरवठादार)',
+    stockAlertsTitle: 'मुदत व कमी साठा सूचना',
+    expiredLabel: 'मुदत संपलेली',
+    expiring30Label: '३० दिवसांत मुदत',
+    expiring60Label: '६० दिवसांत मुदत',
+    expiring90Label: '९० दिवसांत मुदत',
+    lowStockLabel: 'कमी साठा',
+    topItemsTodayTitle: 'आज सर्वाधिक विकलेली ५ औषधे',
+    noSalesToday: 'आज अद्याप कोणतीही विक्री नोंदलेली नाही.',
+    qtyUnit: 'नग',
+    totalStockLabel: 'एकूण बॅचेस',
+    stockMrpValueLabel: 'साठ्याची MRP किंमत',
+
+    stockTitle: 'साठा आणि मुदत',
+    stockSearchPlaceholder: 'औषध, कंपनी किंवा बॅच शोधा...',
+    filterAll: 'सर्व',
+    filterLowStock: 'कमी साठा',
+    filterExp30: '३० दिवस',
+    filterExp60: '६० दिवस',
+    filterExp90: '९० दिवस',
+    filterExpired: 'मुदत संपलेली',
+    batchLabel: 'बॅच',
+    expiryLabel: 'मुदत',
+    qtyLabel: 'शिल्लक',
+    reorderLabel: 'रीऑर्डर',
+    mrpLabel: 'MRP',
+    expiredDaysAgo: '{n} दिवसांपूर्वी संपली',
+    expiresInDays: '{n} दिवस बाकी',
+    expiresToday: 'आज मुदत संपते',
+    noStockMatch: 'जुळणारा साठा आढळला नाही.',
+
+    udhariTitle: 'उधारी आणि खातेवही',
+    customersToReceive: 'ग्राहक (येणे बाकी)',
+    suppliersToPay: 'पुरवठादार (देणे बाकी)',
+    totalReceivable: 'एकूण येणे बाकी',
+    totalPayable: 'एकूण देणे बाकी',
+    udhariSearchPlaceholder: 'नाव, शहर किंवा मोबाईल नंबर शोधा...',
+    noOutstandingParties: 'या विभागात कोणतीही उधारी बाकी नाही.',
+    ledgerTitle: 'खातेवही (Ledger)',
+    openingOrEntries: 'अलीकडील नोंदी',
+    dateCol: 'दिनांक',
+    voucherCol: 'व्हाउचर',
+    debitCol: 'नावे (Dr)',
+    creditCol: 'जमा (Cr)',
+    balanceCol: 'शिल्लक',
+    noLedgerEntries: 'या खात्याच्या नोंदी उपलब्ध नाहीत.',
+    loadingLedger: 'खातेवही लोड होत आहे...',
+    toReceiveTag: 'येणे',
+    toPayTag: 'देणे',
+
+    billsTitle: 'विक्री बिले',
+    billsSubtitle90d: 'मागील ९० दिवस',
+    billsSearchPlaceholder: 'बिल क्र., रुग्ण किंवा ग्राहक शोधा...',
+    filterCash: 'रोख',
+    filterCredit: 'उधार',
+    cashPill: 'रोख',
+    creditPill: 'उधार',
+    walkInCustomer: 'थेट ग्राहक',
+    noBillsMatch: 'जुळणारे बिल आढळले नाही.',
+    billDetailTitle: 'बिलाचा तपशील',
+    loadingBill: 'बिल लोड होत आहे...',
+    patientCustomerLabel: 'रुग्ण / ग्राहक',
+    doctorLabel: 'डॉक्टर',
+    subTotalLabel: 'उपएकूण',
+    discountLabel: 'सवलत',
+    roundOffLabel: 'राउंड ऑफ',
+    netAmountLabel: 'निव्वळ रक्कम',
+    paidAmountLabel: 'जमा रक्कम',
+    shareWhatsApp: 'व्हॉट्सअॅपवर शेअर करा',
+    sharedNotice: 'शेअर पर्याय उघडत आहे...',
+
+    moreTitle: 'दुकान आणि सेटिंग्ज',
+    shopDetailsTitle: 'दुकानाची माहिती',
+    addressLabel: 'पत्ता',
+    phoneLabel: 'फोन',
+    gstinLabel: 'GSTIN',
+    drugLicenceLabel: 'ड्रग लायसन्स',
+    financialYearLabel: 'आर्थिक वर्ष',
+    syncStatusTitle: 'सिंक स्थिती',
+    syncStatusReady: 'डेस्कटॉप PMS मधून सिंक झाले',
+    syncStatusPendingSnapshot: 'पहिल्या डेस्कटॉप सिंकची प्रतीक्षा',
+    appDeviceStatusTitle: 'अ‍ॅप आणि डिव्हाइस',
+    deviceStatusLabel: 'डिव्हाइस स्थिती',
+    approvedStatus: 'मंजूर',
+    accessModeLabel: 'वापर प्रकार',
+    logoutButton: 'हा फोन लॉग आउट करा',
+    loggingOut: 'लॉग आउट होत आहे...',
+  },
+};
+
+export function t(lang: Lang): TranslationStrings {
+  return TRANSLATIONS[lang] || TRANSLATIONS.en;
+}
