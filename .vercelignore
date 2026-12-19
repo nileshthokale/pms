@@ -10,6 +10,7 @@
 !/license_server/__init__.py
 !/license_server/app.py
 !/license_server/models.py
+!/license_server/owner_routes.py
 !/license_server/security.py
 !/license_server/settings.py
 !/license_server/requirements.txt

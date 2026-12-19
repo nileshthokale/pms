@@ -31,7 +31,7 @@ const minimatch = require(path.join(tooling, 'minimatch')).minimatch;
   }
   walk(root);
   const expected = ['.vercelignore', 'vercel.json', 'pyproject.toml',
-    ...['__init__.py', 'app.py', 'models.py', 'security.py', 'settings.py', 'requirements.txt'].map(n => 'license_server/' + n),
+    ...['__init__.py', 'app.py', 'models.py', 'owner_routes.py', 'security.py', 'settings.py', 'requirements.txt'].map(n => 'license_server/' + n),
     'licensing/__init__.py', 'licensing/protocol.py', 'super_admin/__init__.py',
     ...['__init__.py', 'app.py', 'routes.py', 'build_frontend.py'].map(n => 'super_admin/backend/' + n),
     ...['index.html', 'login.html', 'dashboard.js', 'login.js', 'style.css', 'network.js', 'three.module.min.js', 'THREE-LICENSE.txt'].map(n => 'super_admin/frontend/' + n)];
