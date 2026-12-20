@@ -14,11 +14,9 @@ import {
 } from './services/api';
 import { getDeviceTraits } from './utils/deviceInfo';
 import {
+  captureSilentForegroundLocation,
   defaultLocationAdapter,
-  evaluateLocationGateOnOpen,
-  hasAcceptedLocationConsent,
-  requestConsentAndCaptureLocation,
-  setAcceptedLocationConsent,
+  requestAndCaptureForegroundLocation,
 } from './utils/location';
 import type {
   BillsResponse,
@@ -51,7 +49,6 @@ import { BottomNav } from './components/BottomNav';
 import { LoginScreen } from './screens/LoginScreen';
 import { PendingScreen } from './screens/PendingScreen';
 import { RevokedScreen } from './screens/RevokedScreen';
-import { LocationGateScreen } from './screens/LocationGateScreen';
 import { HomeScreen } from './screens/HomeScreen';
 import { StockScreen } from './screens/StockScreen';
 import { UdhariScreen } from './screens/UdhariScreen';
@@ -59,7 +56,6 @@ import { BillsScreen } from './screens/BillsScreen';
 import { MoreScreen } from './screens/MoreScreen';
 
 type AuthView = 'login' | 'checking' | 'pending' | 'approved' | 'revoked';
-type LocationGateView = 'checking' | 'disclosure' | 'blocked' | 'granted';
 
 interface ResourceState<T> {
   data: T | null;
@@ -159,12 +155,8 @@ export function App() {
     typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
   );
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
-
-  const [locationGate, setLocationGate] = useState<LocationGateView>(() =>
-    hasAcceptedLocationConsent() ? 'checking' : 'disclosure'
-  );
-  const [locationBusy, setLocationBusy] = useState(false);
-  const [locationError, setLocationError] = useState<string | null>(null);
+  const [locationReady, setLocationReady] = useState<boolean>(true);
+  const [locationToast, setLocationToast] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLElement | null>(null);
 
@@ -497,46 +489,66 @@ export function App() {
     void loadBills(currentLen, true);
   }, [loadBills, billsLoadingMore, billsState.loading, billsState.data]);
 
-  // Fetch when approved AND location gate passes or when tab/filters change
+  // Fetch when approved or when tab/filters change
   useEffect(() => {
-    if (authView !== 'approved' || !token || locationGate !== 'granted') return;
+    if (authView !== 'approved' || !token || !locationReady) return;
     if (activeTab === 'home' || activeTab === 'more') {
       void loadSummary();
     }
-  }, [authView, token, locationGate, activeTab, loadSummary]);
+  }, [authView, token, locationReady, activeTab, loadSummary]);
 
   const syncLocationOnOpen = useCallback(
-    async (forcePromptIfNeeded = false) => {
+    async (allowUpgradePrompt = false) => {
       if (!token) return;
       const now = Date.now();
-      if (!forcePromptIfNeeded && locationGate === 'granted' && now - lastLocationSyncRef.current < 5000) {
+      if (!allowUpgradePrompt && now - lastLocationSyncRef.current < 5000) {
         return;
       }
-      const outcome = await evaluateLocationGateOnOpen(defaultLocationAdapter);
-      if (outcome.status === 'granted') {
+
+      const silent = await captureSilentForegroundLocation(defaultLocationAdapter);
+      if (silent.status === 'granted') {
         lastLocationSyncRef.current = now;
-        setLocationError(null);
-        setLocationGate('granted');
+        setLocationToast(null);
+        setLocationReady(true);
         const traits = await getDeviceTraits();
         void postOwnerLocation(token, {
-          fix: outcome.fix,
+          fix: silent.fix,
           location_sharing: 'granted',
           source: 'open',
           traits,
         });
-      } else if (outcome.status === 'needs_disclosure') {
-        setLocationError(null);
-        setLocationGate('disclosure');
-      } else {
-        setLocationError(outcome.message);
-        setLocationGate('blocked');
-        void postOwnerLocation(token, {
-          location_sharing: outcome.reason,
-          source: 'open',
-        });
+        return;
+      }
+
+      // Old approved session updating to new APK: trigger native OS popup once before Home data loads
+      if (silent.status === 'needs_permission' && allowUpgradePrompt) {
+        setLocationReady(false);
+        const prompted = await requestAndCaptureForegroundLocation(defaultLocationAdapter);
+        setLocationReady(true);
+        if (prompted.status === 'granted') {
+          lastLocationSyncRef.current = Date.now();
+          setLocationToast(null);
+          const traits = await getDeviceTraits();
+          void postOwnerLocation(token, {
+            fix: prompted.fix,
+            location_sharing: 'granted',
+            source: 'open',
+            traits,
+          });
+        } else {
+          setLocationToast(
+            prompted.permanentlyDenied
+              ? strings.locationSettingsToast
+              : strings.locationRequiredToast
+          );
+          void postOwnerLocation(token, {
+            location_sharing: prompted.status === 'denied' ? 'denied' : 'gps_off',
+            source: 'open',
+          });
+        }
       }
     },
-    [token, locationGate]
+    [token, strings.locationRequiredToast, strings.locationSettingsToast]
   );
 
   useEffect(() => {
@@ -544,50 +556,20 @@ export function App() {
     void syncLocationOnOpen(true);
   }, [authView, token, syncLocationOnOpen]);
 
-  const handleAllowLocation = async () => {
-    if (!token || locationBusy) return;
-    setLocationBusy(true);
-    setLocationError(null);
-    try {
-      const outcome = await requestConsentAndCaptureLocation(defaultLocationAdapter);
-      if (outcome.status === 'granted') {
-        lastLocationSyncRef.current = Date.now();
-        setLocationError(null);
-        setLocationGate('granted');
-        const traits = await getDeviceTraits();
-        void postOwnerLocation(token, {
-          fix: outcome.fix,
-          location_sharing: 'granted',
-          source: 'open',
-          traits,
-        });
-      } else {
-        setLocationError(outcome.message);
-        setLocationGate('blocked');
-        void postOwnerLocation(token, {
-          location_sharing: outcome.reason,
-          source: 'open',
-        });
-      }
-    } finally {
-      setLocationBusy(false);
-    }
-  };
-
   useEffect(() => {
-    if (authView !== 'approved' || !token || locationGate !== 'granted' || activeTab !== 'stock') return;
+    if (authView !== 'approved' || !token || !locationReady || activeTab !== 'stock') return;
     void loadStock();
-  }, [authView, token, locationGate, activeTab, loadStock]);
+  }, [authView, token, locationReady, activeTab, loadStock]);
 
   useEffect(() => {
-    if (authView !== 'approved' || !token || locationGate !== 'granted' || activeTab !== 'udhari') return;
+    if (authView !== 'approved' || !token || !locationReady || activeTab !== 'udhari') return;
     void loadUdhari();
-  }, [authView, token, locationGate, activeTab, loadUdhari]);
+  }, [authView, token, locationReady, activeTab, loadUdhari]);
 
   useEffect(() => {
-    if (authView !== 'approved' || !token || locationGate !== 'granted' || activeTab !== 'bills') return;
+    if (authView !== 'approved' || !token || !locationReady || activeTab !== 'bills') return;
     void loadBills();
-  }, [authView, token, locationGate, activeTab, loadBills]);
+  }, [authView, token, locationReady, activeTab, loadBills]);
 
   const refreshActiveTab = useCallback(
     async (quiet = false) => {
@@ -662,13 +644,13 @@ export function App() {
 
   // Live 1s relative-age ticker while open in foreground ("just now", "5s ago", ...)
   useEffect(() => {
-    if (!isForeground || authView !== 'approved' || locationGate !== 'granted') return;
+    if (!isForeground || authView !== 'approved') return;
     setNowTickMs(Date.now());
     const tickId = window.setInterval(() => {
       setNowTickMs(Date.now());
     }, 1000);
     return () => window.clearInterval(tickId);
-  }, [isForeground, authView, locationGate]);
+  }, [isForeground, authView]);
 
   // Foreground-only 5s auto-refresh; completely paused when backgrounded/screen off; immediate refresh on foreground/online
   useEffect(() => {
@@ -677,7 +659,6 @@ export function App() {
       if (checkLocation) {
         void syncLocationOnOpen(false);
       }
-      if (locationGate !== 'granted') return;
       const now = Date.now();
       if (now - lastAutoRefreshRef.current < minGapMs) return;
       lastAutoRefreshRef.current = now;
@@ -705,7 +686,7 @@ export function App() {
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onOnline);
     };
-  }, [authView, token, isForeground, locationGate, syncLocationOnOpen]);
+  }, [authView, token, isForeground, syncLocationOnOpen]);
 
   const {
     pullDistance,
@@ -757,9 +738,8 @@ export function App() {
       await logoutOwnerPhone(currentToken);
     }
     clearAuthAndCache();
-    setAcceptedLocationConsent(false);
-    setLocationGate('disclosure');
-    setLocationError(null);
+    setLocationReady(true);
+    setLocationToast(null);
     setToken(null);
     setDeviceMeta(null);
     resetAllDataState();
@@ -823,36 +803,6 @@ export function App() {
         reason={revokedInfo.reason}
         isExpired={revokedInfo.isExpired}
         onReconnect={() => void handleLogout()}
-      />
-    );
-  }
-
-  if (authView === 'approved' && locationGate === 'checking') {
-    return (
-      <div className="auth-screen">
-        <header className="auth-hero">
-          <div style={{ fontWeight: 800, fontSize: '1.05rem' }}>
-            {strings.appName}
-          </div>
-        </header>
-        <main className="auth-body" style={{ justifyContent: 'center', alignItems: 'center' }}>
-          <RefreshCw size={26} className="spin" color="var(--teal-700)" />
-          <div className="muted-label">{strings.locationCheckingButton}</div>
-        </main>
-      </div>
-    );
-  }
-
-  if (authView === 'approved' && locationGate !== 'granted') {
-    return (
-      <LocationGateScreen
-        lang={lang}
-        blocked={locationGate === 'blocked'}
-        errorMessage={locationError}
-        busy={locationBusy}
-        onChangeLang={handleChangeLang}
-        onAllowLocation={handleAllowLocation}
-        onExit={() => defaultLocationAdapter.exitApp()}
       />
     );
   }
@@ -939,6 +889,12 @@ export function App() {
             </>
           )}
         </div>
+
+        {locationToast && (
+          <div className="banner warn" role="status" style={{ marginBottom: 10 }}>
+            <span>{locationToast}</span>
+          </div>
+        )}
 
         {activeTab === 'home' && (
           <HomeScreen

@@ -67,15 +67,9 @@ export interface TranslationStrings {
   reconnectButton: string;
   defaultRevokedReason: string;
 
-  // Security Location Gate
-  locationTitle: string;
-  locationBlockedTitle: string;
-  locationDisclosureText: string;
-  locationBlockedHint: string;
-  locationAllowButton: string;
-  locationCheckingButton: string;
-  locationExitButton: string;
-  locationExitHint: string;
+  // Native Location Permission Toasts
+  locationRequiredToast: string;
+  locationSettingsToast: string;
 
   // Home
   todaySale: string;
@@ -356,17 +350,9 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     logoutButton: 'Log out this phone',
     loggingOut: 'Logging out...',
 
-    locationTitle: 'Location Required for Security',
-    locationBlockedTitle: 'Location Access Required',
-    locationDisclosureText:
-      'For security, PMS Owner shares your location with admin when the app opens. If someone misuses your license, location helps identify the device. Without location, this mobile app will not work. Desktop software is not affected.',
-    locationBlockedHint:
-      'Location is currently disabled or permission was denied. Enable GPS and tap Allow Location to continue.',
-    locationAllowButton: 'Allow Location',
-    locationCheckingButton: 'Verifying Location...',
-    locationExitButton: 'Exit',
-    locationExitHint:
-      'You can close this browser tab or install/open the app later to allow location.',
+    locationRequiredToast: 'Location permission required for security.',
+    locationSettingsToast:
+      'Location permission blocked. Please enable location in phone Settings > PMS Owner.',
   },
   mr: {
     appName: 'PMS मालक',
@@ -538,17 +524,9 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     logoutButton: 'हा फोन लॉग आउट करा',
     loggingOut: 'लॉग आउट होत आहे...',
 
-    locationTitle: 'सुरक्षेसाठी लोकेशन आवश्यक आहे',
-    locationBlockedTitle: 'लोकेशन परवानगी आवश्यक',
-    locationDisclosureText:
-      'सुरक्षेसाठी, अ‍ॅप उघडताना PMS मालक अ‍ॅप तुमचे लोकेशन अ‍ॅडमिनसोबत शेअर करते. तुमच्या लायसन्सचा गैरवापर झाल्यास डिव्हाइस ओळखण्यासाठी हे मदत करते. लोकेशनशिवाय हे मोबाईल अ‍ॅप चालणार नाही. डेस्कटॉप सॉफ्टवेअरवर कोणताही परिणाम होत नाही.',
-    locationBlockedHint:
-      'लोकेशन किंवा GPS बंद आहे किंवा परवानगी नाकारली आहे. पुढे जाण्यासाठी GPS सुरू करून Allow Location वर टॅप करा.',
-    locationAllowButton: 'लोकेशन परवानगी द्या (Allow Location)',
-    locationCheckingButton: 'लोकेशन तपासत आहे...',
-    locationExitButton: 'बाहेर पडा (Exit)',
-    locationExitHint:
-      'पुढे वापरण्यासाठी कृपया ब्राउझर टॅब बंद करा किंवा नंतर अ‍ॅप पुन्हा उघडून लोकेशन परवानगी द्या.',
+    locationRequiredToast: 'सुरक्षेसाठी लोकेशन परवानगी आवश्यक आहे.',
+    locationSettingsToast:
+      'लोकेशन परवानगी बंद आहे. कृपया फोन Settings > PMS Owner मधून लोकेशन सुरू करा.',
   },
 };
 

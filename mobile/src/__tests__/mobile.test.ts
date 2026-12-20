@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { API_BASE, AUTO_REFRESH_INTERVAL_MS, LIST_PAGE_SIZE, STATUS_POLL_INTERVAL_MS } from '../config';
 import {
@@ -11,13 +13,12 @@ import {
 import { TRANSLATIONS, t } from '../i18n/translations';
 import { detectDeviceDefaults, formatClockHHMM, formatINR, formatNumberIN, formatRelativeAge } from '../utils/format';
 import { getOrCreateStableInstallId } from '../utils/deviceInfo';
+import type { ConnectPayload, ConnectResponse } from '../types';
 import {
-  LocationAccessError,
   type LocationAdapter,
-  evaluateLocationGateOnOpen,
-  hasAcceptedLocationConsent,
-  requestConsentAndCaptureLocation,
+  captureSilentForegroundLocation,
 } from '../utils/location';
+import { connectWithNativePermission } from '../screens/LoginScreen';
 import { buildBillWhatsAppText, buildWhatsAppShareUrl } from '../utils/whatsapp';
 import {
   clearAuthAndCache,
@@ -456,10 +457,12 @@ describe('A5 Bill PDF generation', () => {
   });
 });
 
-describe('Location security gate, device traits, and bill share logging', () => {
-  it('requires one-time disclosure, asks permission once, and silently sends fix on reopen', async () => {
-    const storage = new MemoryStorage();
+describe('Native location permission on connect, reopen, and bill share logging', () => {
+  it('removes LocationGateScreen and handles OS permission directly on Connect + silent reopen', async () => {
+    expect(existsSync(resolve(process.cwd(), 'src/screens/LocationGateScreen.tsx'))).toBe(false);
+
     let osPerm: 'prompt' | 'granted' | 'denied' = 'prompt';
+    let nextGrant = false;
     let requestCalls = 0;
 
     const adapter: LocationAdapter = {
@@ -467,63 +470,106 @@ describe('Location security gate, device traits, and bill share logging', () => 
       checkPermission: async () => osPerm,
       requestPermission: async () => {
         requestCalls += 1;
-        osPerm = 'granted';
+        osPerm = nextGrant ? 'granted' : 'denied';
         return osPerm;
       },
-      getCurrentPosition: async () => ({ lat: 19.3919, lng: 74.6487, accuracy_m: 14 }),
-      exitApp: async () => true,
+      getCurrentPosition: async () => ({ lat: 19.3919, lng: 74.6487, accuracy_m: 12 }),
     };
 
-    // First boot requires disclosure without popping OS permission
-    const first = await evaluateLocationGateOnOpen(adapter, storage);
-    expect(first.status).toBe('needs_disclosure');
-    expect(requestCalls).toBe(0);
-    expect(hasAcceptedLocationConsent(storage)).toBe(false);
+    const connectSpy = vi.fn(async (_payload: ConnectPayload): Promise<ConnectResponse> => ({
+      device_id: 'mob-1',
+      mobile_token: 'tok-1',
+      status: 'pending',
+      shop_name: 'Meera Medical',
+    }));
 
-    // Owner clicks [Allow Location] -> OS prompt triggered once, location captured
-    const allowed = await requestConsentAndCaptureLocation(adapter, storage);
-    expect(allowed.status).toBe('granted');
+    const fakeTraits = async () => ({
+      device_name: 'Galaxy S24',
+      device_model: 'SM-S921B',
+      manufacturer: 'Samsung',
+      platform: 'android',
+      os_version: '15',
+      app_version: '1.2.0',
+      app_build: '12',
+      install_id: 'inst-1',
+      language: 'en-IN',
+      timezone: 'Asia/Kolkata',
+    });
+
+    // 1. User taps Connect and denies OS permission -> stays on login with toast, no /owner/connect call
+    nextGrant = false;
+    const deniedRes = await connectWithNativePermission({
+      licenseKey: 'LIC-123',
+      deviceName: 'Galaxy S24',
+      lang: 'en',
+      defaults: { deviceModel: 'SM-S921B', platform: 'android' },
+      locationAdapter: adapter,
+      getTraits: fakeTraits,
+      connectFn: connectSpy,
+    });
     expect(requestCalls).toBe(1);
-    expect(hasAcceptedLocationConsent(storage)).toBe(true);
-    if (allowed.status === 'granted') {
-      expect(allowed.fix.lat).toBeCloseTo(19.3919, 4);
-      expect(allowed.fix.lng).toBeCloseTo(74.6487, 4);
+    expect(deniedRes.ok).toBe(false);
+    if (!deniedRes.ok) {
+      expect(deniedRes.toastMessage).toBe('Location permission required for security.');
     }
+    expect(connectSpy).not.toHaveBeenCalled();
 
-    // Reopening app checks silently and captures fix with NO second permission popup
-    const reopen = await evaluateLocationGateOnOpen(adapter, storage);
-    expect(reopen.status).toBe('granted');
-    expect(requestCalls).toBe(1);
-
-    // Revoking OS permission later immediately blocks access
-    osPerm = 'denied';
-    const revoked = await evaluateLocationGateOnOpen(adapter, storage);
-    expect(revoked.status).toBe('blocked');
-    if (revoked.status === 'blocked') {
-      expect(revoked.reason).toBe('denied');
+    // 2. If OS permanently denied ("Don't ask again"), toast directs owner to Settings > PMS Owner
+    const permDeniedRes = await connectWithNativePermission({
+      licenseKey: 'LIC-123',
+      deviceName: 'Galaxy S24',
+      lang: 'en',
+      defaults: { deviceModel: 'SM-S921B', platform: 'android' },
+      locationAdapter: adapter,
+      getTraits: fakeTraits,
+      connectFn: connectSpy,
+    });
+    expect(permDeniedRes.ok).toBe(false);
+    if (!permDeniedRes.ok) {
+      expect(permDeniedRes.toastMessage).toContain('Settings > PMS Owner');
     }
+    expect(connectSpy).not.toHaveBeenCalled();
 
-    // Restoring OS permission but turning GPS off still blocks until enabled
-    osPerm = 'granted';
-    adapter.getCurrentPosition = async () => {
-      throw new LocationAccessError('gps_off', 'GPS disabled');
-    };
-    const gpsOff = await evaluateLocationGateOnOpen(adapter, storage);
-    expect(gpsOff.status).toBe('blocked');
-    if (gpsOff.status === 'blocked') {
-      expect(gpsOff.reason).toBe('gps_off');
+    // 3. Owner allows OS permission -> /owner/connect sends location fix directly
+    osPerm = 'prompt';
+    nextGrant = true;
+    const okRes = await connectWithNativePermission({
+      licenseKey: 'LIC-123',
+      deviceName: 'Galaxy S24',
+      lang: 'en',
+      defaults: { deviceModel: 'SM-S921B', platform: 'android' },
+      locationAdapter: adapter,
+      getTraits: fakeTraits,
+      connectFn: connectSpy,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+    expect(connectSpy.mock.calls[0][0]).toMatchObject({
+      license_key: 'LIC-123',
+      location_sharing: 'granted',
+      lat: 19.3919,
+      lng: 74.6487,
+    });
+
+    // 4. Second app start -> silent location capture with NO permission popup
+    const reqCountBeforeReopen = requestCalls;
+    const silent = await captureSilentForegroundLocation(adapter);
+    expect(silent.status).toBe('granted');
+    expect(requestCalls).toBe(reqCountBeforeReopen);
+    if (silent.status === 'granted') {
+      expect(silent.fix.lat).toBeCloseTo(19.3919, 4);
     }
   });
 
-  it('persists a stable install_id and translates EN/MR location disclosure text', () => {
+  it('persists a stable install_id and includes EN/MR permission toasts', () => {
     const storage = new MemoryStorage();
     const first = getOrCreateStableInstallId(null, storage);
     const second = getOrCreateStableInstallId(null, storage);
     expect(first).toBeTruthy();
     expect(second).toBe(first);
 
-    expect(TRANSLATIONS.en.locationDisclosureText).toContain('Desktop software is not affected.');
-    expect(TRANSLATIONS.mr.locationDisclosureText).toContain('डेस्कटॉप सॉफ्टवेअरवर कोणताही परिणाम होत नाही.');
+    expect(TRANSLATIONS.en.locationRequiredToast).toBe('Location permission required for security.');
+    expect(TRANSLATIONS.mr.locationRequiredToast).toBeTruthy();
   });
 
   it('posts bill share audit event and stays non-blocking on network failure', async () => {

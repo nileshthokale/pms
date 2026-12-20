@@ -1,9 +1,6 @@
-import { App } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { Geolocation } from '@capacitor/geolocation';
 import type { LocationFix } from '../types';
-
-export const LOCATION_CONSENT_KEY = 'pms_owner_location_consent';
 
 export type LocationPermissionState = 'granted' | 'prompt' | 'denied';
 
@@ -12,7 +9,6 @@ export interface LocationAdapter {
   checkPermission(): Promise<LocationPermissionState>;
   requestPermission(): Promise<LocationPermissionState>;
   getCurrentPosition(): Promise<LocationFix>;
-  exitApp(): Promise<boolean>;
 }
 
 function classifyGeoError(err: unknown): 'denied' | 'gps_off' | 'timeout' {
@@ -105,7 +101,7 @@ export const defaultLocationAdapter: LocationAdapter = {
       return 'prompt';
     }
 
-    // Web browsers trigger prompt during getCurrentPosition()
+    // Web browsers trigger the native OS/browser prompt during getCurrentPosition()
     return 'prompt';
   },
 
@@ -128,11 +124,10 @@ export const defaultLocationAdapter: LocationAdapter = {
           throw new LocationAccessError(
             reason,
             reason === 'denied'
-              ? 'Location permission was denied or revoked.'
+              ? 'Location permission required for security.'
               : 'Device location / GPS is turned off.'
           );
         }
-        // Retry once with coarse/cached allowance when GPS signal is indoors
         try {
           const fallbackPos = await Geolocation.getCurrentPosition({
             enableHighAccuracy: false,
@@ -149,7 +144,7 @@ export const defaultLocationAdapter: LocationAdapter = {
           throw new LocationAccessError(
             reason2,
             reason2 === 'denied'
-              ? 'Location permission was denied or revoked.'
+              ? 'Location permission required for security.'
               : 'Unable to obtain a location fix. Please ensure GPS is enabled.'
           );
         }
@@ -178,7 +173,7 @@ export const defaultLocationAdapter: LocationAdapter = {
             new LocationAccessError(
               reason,
               reason === 'denied'
-                ? 'Location permission was denied.'
+                ? 'Location permission required for security.'
                 : 'Location / GPS is unavailable or turned off.'
             )
           );
@@ -187,73 +182,28 @@ export const defaultLocationAdapter: LocationAdapter = {
       );
     });
   },
-
-  async exitApp(): Promise<boolean> {
-    try {
-      if (this.isNativePlatform()) {
-        await App.exitApp();
-        return true;
-      }
-    } catch {
-      // Ignore on web
-    }
-    return false;
-  },
 };
 
-export function hasAcceptedLocationConsent(
-  storage: Pick<Storage, 'getItem'> | null = typeof window !== 'undefined' ? window.localStorage : null
-): boolean {
-  try {
-    return storage?.getItem(LOCATION_CONSENT_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function setAcceptedLocationConsent(
-  accepted: boolean,
-  storage: Pick<Storage, 'setItem' | 'removeItem'> | null = typeof window !== 'undefined' ? window.localStorage : null
-): void {
-  try {
-    if (!storage) return;
-    if (accepted) storage.setItem(LOCATION_CONSENT_KEY, '1');
-    else storage.removeItem(LOCATION_CONSENT_KEY);
-  } catch {
-    // Ignore storage error
-  }
-}
-
-export type GateCheckOutcome =
-  | { status: 'needs_disclosure' }
-  | { status: 'blocked'; reason: 'denied' | 'gps_off'; message: string }
-  | { status: 'granted'; fix: LocationFix };
+export type NativeLocationRequestOutcome =
+  | { status: 'granted'; fix: LocationFix }
+  | { status: 'denied'; permanentlyDenied: boolean }
+  | { status: 'gps_off'; permanentlyDenied: false };
 
 /**
- * Evaluates whether the app may proceed past the location gate.
- * - Does NOT prompt OS permission automatically; prompts ONLY inside requestConsentAndCaptureLocation().
- * - On later opens, silently refreshes OS permission + foreground fix.
+ * Triggers the native OS location permission popup directly (no custom window).
  */
-export async function evaluateLocationGateOnOpen(
-  adapter: LocationAdapter = defaultLocationAdapter,
-  storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null = typeof window !== 'undefined' ? window.localStorage : null
-): Promise<GateCheckOutcome> {
-  if (!hasAcceptedLocationConsent(storage)) {
-    return { status: 'needs_disclosure' };
-  }
-
-  const perm = await adapter.checkPermission();
-  if (perm === 'denied') {
-    return {
-      status: 'blocked',
-      reason: 'denied',
-      message: 'Location permission was revoked. Allow location to continue.',
-    };
-  }
-  if (perm === 'prompt') {
-    // Permission not yet granted cleanly (e.g., reset in OS settings) -> show disclosure again
-    setAcceptedLocationConsent(false, storage);
-    return { status: 'needs_disclosure' };
+export async function requestAndCaptureForegroundLocation(
+  adapter: LocationAdapter = defaultLocationAdapter
+): Promise<NativeLocationRequestOutcome> {
+  const initialPerm = await adapter.checkPermission();
+  if (initialPerm !== 'granted') {
+    const reqPerm = await adapter.requestPermission();
+    if (reqPerm === 'denied' || (adapter.isNativePlatform() && reqPerm !== 'granted')) {
+      return {
+        status: 'denied',
+        permanentlyDenied: initialPerm === 'denied',
+      };
+    }
   }
 
   try {
@@ -263,57 +213,39 @@ export async function evaluateLocationGateOnOpen(
     if (err instanceof LocationAccessError) {
       if (err.reason === 'denied') {
         return {
-          status: 'blocked',
-          reason: 'denied',
-          message: err.message,
+          status: 'denied',
+          permanentlyDenied: initialPerm === 'denied',
         };
       }
-      return {
-        status: 'blocked',
-        reason: 'gps_off',
-        message: err.message,
-      };
+      return { status: 'gps_off', permanentlyDenied: false };
     }
-    return {
-      status: 'blocked',
-      reason: 'gps_off',
-      message: 'Turn on location / GPS to use PMS Owner.',
-    };
+    return { status: 'gps_off', permanentlyDenied: false };
   }
 }
 
-/**
- * Triggered only when the owner taps [Allow Location] on the disclosure / blocked screen.
- */
-export async function requestConsentAndCaptureLocation(
-  adapter: LocationAdapter = defaultLocationAdapter,
-  storage: Pick<Storage, 'setItem' | 'removeItem'> | null = typeof window !== 'undefined' ? window.localStorage : null
-): Promise<{ status: 'granted'; fix: LocationFix } | { status: 'blocked'; reason: 'denied' | 'gps_off'; message: string }> {
-  const reqState = await adapter.requestPermission();
-  if (reqState === 'denied') {
-    return {
-      status: 'blocked',
-      reason: 'denied',
-      message: 'Location permission denied. PMS Owner requires foreground location for license security.',
-    };
-  }
+export type SilentLocationOutcome =
+  | { status: 'granted'; fix: LocationFix }
+  | { status: 'needs_permission' }
+  | { status: 'gps_off' };
 
+/**
+ * Silently reads one foreground location fix on app open if OS permission is already granted.
+ * Never triggers an OS popup unless caller explicitly handles `needs_permission`.
+ */
+export async function captureSilentForegroundLocation(
+  adapter: LocationAdapter = defaultLocationAdapter
+): Promise<SilentLocationOutcome> {
+  const perm = await adapter.checkPermission();
+  if (perm !== 'granted') {
+    return { status: 'needs_permission' };
+  }
   try {
     const fix = await adapter.getCurrentPosition();
-    setAcceptedLocationConsent(true, storage);
     return { status: 'granted', fix };
   } catch (err) {
-    if (err instanceof LocationAccessError) {
-      return {
-        status: 'blocked',
-        reason: err.reason === 'denied' ? 'denied' : 'gps_off',
-        message: err.message,
-      };
+    if (err instanceof LocationAccessError && err.reason === 'denied') {
+      return { status: 'needs_permission' };
     }
-    return {
-      status: 'blocked',
-      reason: 'gps_off',
-      message: 'Unable to read location. Please enable GPS and allow permission.',
-    };
+    return { status: 'gps_off' };
   }
 }

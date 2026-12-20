@@ -6,8 +6,58 @@ import { t } from '../i18n/translations';
 import { ApiError, connectOwnerPhone } from '../services/api';
 import { getDeviceTraits } from '../utils/deviceInfo';
 import { detectDeviceDefaults } from '../utils/format';
-import { hasAcceptedLocationConsent } from '../utils/location';
+import {
+  type LocationAdapter,
+  defaultLocationAdapter,
+  requestAndCaptureForegroundLocation,
+} from '../utils/location';
 import { LanguageToggle } from '../components/LanguageToggle';
+
+export async function connectWithNativePermission(params: {
+  licenseKey: string;
+  deviceName: string;
+  lang: Lang;
+  defaults: { deviceModel: string; platform: string };
+  locationAdapter?: LocationAdapter;
+  getTraits?: typeof getDeviceTraits;
+  connectFn?: typeof connectOwnerPhone;
+}): Promise<
+  | { ok: true; response: ConnectResponse }
+  | { ok: false; toastMessage: string }
+> {
+  const strings = t(params.lang);
+  const loc = await requestAndCaptureForegroundLocation(
+    params.locationAdapter || defaultLocationAdapter
+  );
+  if (loc.status !== 'granted') {
+    return {
+      ok: false,
+      toastMessage: loc.permanentlyDenied
+        ? strings.locationSettingsToast
+        : strings.locationRequiredToast,
+    };
+  }
+
+  const traits = await (params.getTraits || getDeviceTraits)();
+  const resp = await (params.connectFn || connectOwnerPhone)({
+    license_key: params.licenseKey,
+    device_name: params.deviceName,
+    device_model: traits.device_model || params.defaults.deviceModel,
+    manufacturer: traits.manufacturer,
+    platform: traits.platform || params.defaults.platform,
+    os_version: traits.os_version,
+    app_version: traits.app_version,
+    app_build: traits.app_build,
+    install_id: traits.install_id,
+    language: traits.language,
+    timezone: traits.timezone,
+    location_sharing: 'granted',
+    lat: loc.fix.lat,
+    lng: loc.fix.lng,
+    ...(loc.fix.accuracy_m != null ? { accuracy_m: loc.fix.accuracy_m } : {}),
+  });
+  return { ok: true, response: resp };
+}
 
 interface LoginScreenProps {
   lang: Lang;
@@ -42,26 +92,19 @@ export function LoginScreen({
     setErrorMsg(null);
 
     try {
-      const traits = await getDeviceTraits();
-      const resp = await connectOwnerPhone({
-        license_key: cleanedKey,
-        device_name: finalDeviceName,
-        device_model: traits.device_model || defaults.deviceModel,
-        manufacturer: traits.manufacturer,
-        platform: traits.platform || defaults.platform,
-        os_version: traits.os_version,
-        app_version: traits.app_version,
-        app_build: traits.app_build,
-        install_id: traits.install_id,
-        language: traits.language,
-        timezone: traits.timezone,
-        location_sharing: hasAcceptedLocationConsent()
-          ? 'granted'
-          : 'pending_permission',
+      const result = await connectWithNativePermission({
+        licenseKey: cleanedKey,
+        deviceName: finalDeviceName,
+        lang,
+        defaults,
       });
+      if (!result.ok) {
+        setErrorMsg(result.toastMessage);
+        return;
+      }
       // Immediately clear license key from React state — never store it
       setLicenseKey('');
-      onConnected(resp, finalDeviceName);
+      onConnected(result.response, finalDeviceName);
     } catch (err) {
       // Clear even if auth failed on invalid/revoked key? Better keep typed value on network error only,
       // or clear on 401/403. Keep only on transient network error so owner can retry without re-pasting.
