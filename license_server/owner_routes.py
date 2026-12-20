@@ -3,6 +3,7 @@ from datetime import datetime
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 from typing import Literal
 import uuid
@@ -23,6 +24,8 @@ from license_server.models import (
     ShopSyncSnapshot,
 )
 from license_server.security import digest, utc
+
+log = logging.getLogger("license_server.owner_routes")
 
 MAX_SYNC_PAYLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_PENDING_PER_LICENSE = 5
@@ -420,6 +423,9 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
     def owner_connect(body: OwnerConnectRequest, request: Request, session: Session = Depends(db)):
         client_ip = request_ip(request)
         raw_key = body.resolved_key()
+        resolved_license_id: str | None = None
+        resolved_mobile_id: str | None = None
+        issued_token: str | None = None
 
         def _check_throttle_and_audit(throttle_key: str, limit: int, reason_tag: str, *, license_id: str | None = None):
             try:
@@ -437,248 +443,291 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
                     session.commit()
                 raise
 
-        # Generous IP abuse protection; valid-key reconnects are never key-throttled.
-        _check_throttle_and_audit(f"owner-connect-ip:{client_ip}", 60, "IP safety limit")
-        key_for_throttle = str(uuid.UUID(raw_key)).lower() if _is_uuid(raw_key) else raw_key
+        try:
+            # Generous IP abuse protection; valid-key reconnects are never key-throttled.
+            _check_throttle_and_audit(f"owner-connect-ip:{client_ip}", 60, "IP safety limit")
+            key_for_throttle = str(uuid.UUID(raw_key)).lower() if _is_uuid(raw_key) else raw_key
 
-        clean_key = raw_key.lower()
-        lic = session.scalar(
-            select(License).where(func.lower(License.id) == clean_key).with_for_update()
-        )
-        if not lic:
+            clean_key = raw_key.lower()
             lic = session.scalar(
-                select(License)
-                .where(License.activation_hash == digest(raw_key, settings.pepper))
-                .with_for_update()
+                select(License).where(func.lower(License.id) == clean_key).with_for_update()
             )
-        if not lic:
-            _check_throttle_and_audit(f"owner-connect-fail-ip:{client_ip}", 10, "failed connect IP limit")
-            _check_throttle_and_audit(
-                f"owner-connect-fail-key:{digest(key_for_throttle, settings.pepper)}",
-                10,
-                "failed connect key limit",
-            )
-            owner_audit(
-                session,
-                event="mobile_connect_failed",
-                actor="mobile",
-                detail="Unknown license key",
-                ip_address=client_ip,
-            )
-            session.commit()
-            raise HTTPException(401, "Invalid license key")
-
-        now = clock()
-        valid, lic_status = _license_validity(lic, now)
-        if not valid:
-            _check_throttle_and_audit(
-                f"owner-connect-fail-ip:{client_ip}", 10, "invalid license IP limit", license_id=lic.id
-            )
-            _check_throttle_and_audit(
-                f"owner-connect-fail-key:{digest(key_for_throttle, settings.pepper)}",
-                10,
-                "invalid license key limit",
-                license_id=lic.id,
-            )
-            owner_audit(
-                session,
-                license_id=lic.id,
-                event="mobile_connect_rejected",
-                actor="mobile",
-                detail=f"License status {lic_status}",
-                ip_address=client_ip,
-            )
-            session.commit()
-            raise HTTPException(403, f"License is {lic_status.lower()}")
-
-        fp_hash = compute_mobile_fingerprint(
-            manufacturer=body.manufacturer,
-            device_model=body.device_model,
-            platform=body.platform,
-            os_version=body.os_version,
-            install_id=body.install_id,
-        )
-        existing_same_install: MobileDevice | None = None
-        if body.install_id:
-            existing_same_install = session.scalar(
-                select(MobileDevice)
-                .where(
-                    MobileDevice.license_id == lic.id,
-                    MobileDevice.install_id == body.install_id,
+            if not lic:
+                lic = session.scalar(
+                    select(License)
+                    .where(License.activation_hash == digest(raw_key, settings.pepper))
+                    .with_for_update()
                 )
-                .order_by(MobileDevice.created_at.desc())
-                .with_for_update()
-            )
-
-        revoked_fp_match = False
-        if existing_same_install and (existing_same_install.status == "revoked" or existing_same_install.revoked_at is not None):
-            revoked_fp_match = True
-        elif fp_hash:
-            revoked_fp_match = (
-                session.scalar(
-                    select(MobileDevice.id)
-                    .where(
-                        MobileDevice.fingerprint_hash == fp_hash,
-                        or_(MobileDevice.status == "revoked", MobileDevice.revoked_at.is_not(None)),
-                    )
-                    .limit(1)
+            if not lic:
+                _check_throttle_and_audit(f"owner-connect-fail-ip:{client_ip}", 10, "failed connect IP limit")
+                _check_throttle_and_audit(
+                    f"owner-connect-fail-key:{digest(key_for_throttle, settings.pepper)}",
+                    10,
+                    "failed connect key limit",
                 )
-                is not None
-            )
-
-        limit = settings.owner_mobile_limit
-        approved_query = select(func.count()).select_from(MobileDevice).where(
-            MobileDevice.license_id == lic.id,
-            MobileDevice.status == "approved",
-        )
-        if existing_same_install and existing_same_install.status == "approved":
-            approved_query = approved_query.where(MobileDevice.id != existing_same_install.id)
-        approved_count = session.scalar(approved_query) or 0
-        if approved_count >= limit:
-            owner_audit(
-                session,
-                license_id=lic.id,
-                event="mobile_connect_limit_reached",
-                actor="mobile",
-                detail=f"{approved_count}/{limit} mobile devices approved",
-                ip_address=client_ip,
-            )
-            session.commit()
-            raise HTTPException(409, f"Mobile device limit reached ({approved_count}/{limit})")
-
-        pending_query = select(func.count()).select_from(MobileDevice).where(
-            MobileDevice.license_id == lic.id,
-            MobileDevice.status == "pending",
-        )
-        if existing_same_install and existing_same_install.status == "pending":
-            pending_query = pending_query.where(MobileDevice.id != existing_same_install.id)
-        pending_count = session.scalar(pending_query) or 0
-        if pending_count >= MAX_PENDING_PER_LICENSE and not (existing_same_install and existing_same_install.status == "approved"):
-            owner_audit(
-                session,
-                license_id=lic.id,
-                event="mobile_connect_pending_cap",
-                actor="mobile",
-                detail=f"Pending requests cap reached ({pending_count})",
-                ip_address=client_ip,
-            )
-            session.commit()
-            raise HTTPException(
-                429,
-                "Too many pending mobile approval requests. Please approve or deny existing requests on the desktop app.",
-            )
-
-        mobile_token = secrets.token_urlsafe(48)
-        customer = session.get(Customer, lic.customer_id)
-        shop_name = customer.name if customer else ""
-        default_loc_status = (
-            body.location_sharing
-            if body.location_sharing and body.location_sharing != "unknown"
-            else ("granted" if (body.lat is not None and body.lng is not None) else ("pending_permission" if body.app_version else "unknown"))
-        )
-
-        if existing_same_install is not None:
-            mobile_obj = existing_same_install
-            mobile_id = mobile_obj.id
-            was_revoked = mobile_obj.status == "revoked"
-            mobile_obj.device_name = body.device_name
-            mobile_obj.device_model = body.device_model
-            mobile_obj.manufacturer = body.manufacturer
-            mobile_obj.platform = body.platform
-            mobile_obj.os_version = body.os_version
-            mobile_obj.app_version = body.app_version
-            mobile_obj.app_build = body.app_build
-            mobile_obj.fingerprint_hash = fp_hash
-            mobile_obj.language = body.language
-            mobile_obj.timezone = body.timezone
-            mobile_obj.token_hash = digest(mobile_token, settings.pepper)
-            mobile_obj.connect_count = int(mobile_obj.connect_count or 1) + 1
-            if not mobile_obj.first_seen:
-                mobile_obj.first_seen = mobile_obj.created_at or now
-            mobile_obj.last_seen = now
-            mobile_obj.ip_address = client_ip
-            mobile_obj.last_ip = client_ip
-            if was_revoked:
-                mobile_obj.status = "pending"
-                mobile_obj.status_reason = "Previously revoked device requested reconnect"
-            elif mobile_obj.status == "pending":
-                mobile_obj.status_reason = (
-                    "Matched previously revoked fingerprint; waiting for desktop approval"
-                    if revoked_fp_match
-                    else "Waiting for approval on desktop app"
+                owner_audit(
+                    session,
+                    event="mobile_connect_failed",
+                    actor="mobile",
+                    detail="Unknown license key",
+                    ip_address=client_ip,
                 )
-            target_status = mobile_obj.status
-            audit_event = "mobile_reconnected"
-        else:
-            mobile_id = str(uuid.uuid4())
-            mobile_obj = MobileDevice(
-                id=mobile_id,
-                license_id=lic.id,
-                device_name=body.device_name,
-                device_model=body.device_model,
+                session.commit()
+                raise HTTPException(401, "Invalid license key")
+
+            resolved_license_id = lic.id
+            now = clock()
+            valid, lic_status = _license_validity(lic, now)
+            if not valid:
+                _check_throttle_and_audit(
+                    f"owner-connect-fail-ip:{client_ip}", 10, "invalid license IP limit", license_id=lic.id
+                )
+                _check_throttle_and_audit(
+                    f"owner-connect-fail-key:{digest(key_for_throttle, settings.pepper)}",
+                    10,
+                    "invalid license key limit",
+                    license_id=lic.id,
+                )
+                owner_audit(
+                    session,
+                    license_id=lic.id,
+                    event="mobile_connect_rejected",
+                    actor="mobile",
+                    detail=f"License status {lic_status}",
+                    ip_address=client_ip,
+                )
+                session.commit()
+                raise HTTPException(403, f"License is {lic_status.lower()}")
+
+            fp_hash = compute_mobile_fingerprint(
                 manufacturer=body.manufacturer,
+                device_model=body.device_model,
                 platform=body.platform,
                 os_version=body.os_version,
-                app_version=body.app_version,
-                app_build=body.app_build,
                 install_id=body.install_id,
-                fingerprint_hash=fp_hash,
-                language=body.language,
-                timezone=body.timezone,
-                token_hash=digest(mobile_token, settings.pepper),
-                status="pending",
-                status_reason=(
-                    "Matched previously revoked fingerprint; waiting for desktop approval"
-                    if revoked_fp_match
-                    else "Waiting for approval on desktop app"
-                ),
-                created_at=now,
-                first_seen=now,
-                connect_count=1,
-                last_seen=now,
-                ip_address=client_ip,
-                last_ip=client_ip,
-                location_sharing=default_loc_status,
             )
-            session.add(mobile_obj)
-            target_status = "pending"
-            audit_event = "mobile_connect_requested"
+            existing_same_install: MobileDevice | None = None
+            if body.install_id:
+                existing_same_install = session.scalar(
+                    select(MobileDevice)
+                    .where(
+                        MobileDevice.license_id == lic.id,
+                        MobileDevice.install_id == body.install_id,
+                    )
+                    .order_by(MobileDevice.created_at.desc())
+                    .limit(1)
+                    .with_for_update()
+                )
 
-        if body.lat is not None and body.lng is not None:
-            _record_mobile_location(
+            revoked_fp_match = False
+            if existing_same_install and (existing_same_install.status == "revoked" or existing_same_install.revoked_at is not None):
+                revoked_fp_match = True
+            elif fp_hash:
+                revoked_fp_match = (
+                    session.scalar(
+                        select(MobileDevice.id)
+                        .where(
+                            MobileDevice.fingerprint_hash == fp_hash,
+                            or_(MobileDevice.status == "revoked", MobileDevice.revoked_at.is_not(None)),
+                        )
+                        .limit(1)
+                    )
+                    is not None
+                )
+
+            limit = settings.owner_mobile_limit
+            approved_query = select(func.count()).select_from(MobileDevice).where(
+                MobileDevice.license_id == lic.id,
+                MobileDevice.status == "approved",
+            )
+            if existing_same_install and existing_same_install.status == "approved":
+                approved_query = approved_query.where(MobileDevice.id != existing_same_install.id)
+            approved_count = session.scalar(approved_query) or 0
+            if approved_count >= limit:
+                owner_audit(
+                    session,
+                    license_id=lic.id,
+                    event="mobile_connect_limit_reached",
+                    actor="mobile",
+                    detail=f"{approved_count}/{limit} mobile devices approved",
+                    ip_address=client_ip,
+                )
+                session.commit()
+                raise HTTPException(409, f"Mobile device limit reached ({approved_count}/{limit})")
+
+            pending_query = select(func.count()).select_from(MobileDevice).where(
+                MobileDevice.license_id == lic.id,
+                MobileDevice.status == "pending",
+            )
+            if existing_same_install and existing_same_install.status == "pending":
+                pending_query = pending_query.where(MobileDevice.id != existing_same_install.id)
+            pending_count = session.scalar(pending_query) or 0
+            if pending_count >= MAX_PENDING_PER_LICENSE and not (existing_same_install and existing_same_install.status == "approved"):
+                owner_audit(
+                    session,
+                    license_id=lic.id,
+                    event="mobile_connect_pending_cap",
+                    actor="mobile",
+                    detail=f"Pending requests cap reached ({pending_count})",
+                    ip_address=client_ip,
+                )
+                session.commit()
+                raise HTTPException(
+                    429,
+                    "Too many pending mobile approval requests. Please approve or deny existing requests on the desktop app.",
+                )
+
+            mobile_token = secrets.token_urlsafe(48)
+            issued_token = mobile_token
+            customer = session.get(Customer, lic.customer_id) if lic.customer_id else None
+            shop_name = customer.name if customer else ""
+            default_loc_status = (
+                body.location_sharing
+                if body.location_sharing and body.location_sharing != "unknown"
+                else ("granted" if (body.lat is not None and body.lng is not None) else ("pending_permission" if body.app_version else "unknown"))
+            )
+
+            if existing_same_install is not None:
+                mobile_obj = existing_same_install
+                mobile_id = mobile_obj.id
+                resolved_mobile_id = mobile_id
+                was_revoked = mobile_obj.status == "revoked"
+                mobile_obj.device_name = body.device_name
+                mobile_obj.device_model = body.device_model
+                mobile_obj.manufacturer = body.manufacturer
+                mobile_obj.platform = body.platform
+                mobile_obj.os_version = body.os_version
+                mobile_obj.app_version = body.app_version
+                mobile_obj.app_build = body.app_build
+                mobile_obj.fingerprint_hash = fp_hash
+                mobile_obj.language = body.language
+                mobile_obj.timezone = body.timezone
+                mobile_obj.token_hash = digest(mobile_token, settings.pepper)
+                mobile_obj.connect_count = int(mobile_obj.connect_count or 1) + 1
+                if not mobile_obj.created_at:
+                    mobile_obj.created_at = now
+                if not mobile_obj.first_seen:
+                    mobile_obj.first_seen = mobile_obj.created_at or now
+                mobile_obj.last_seen = now
+                mobile_obj.ip_address = client_ip
+                mobile_obj.last_ip = client_ip
+                if was_revoked:
+                    mobile_obj.status = "pending"
+                    mobile_obj.status_reason = "Previously revoked device requested reconnect"
+                elif mobile_obj.status == "pending":
+                    mobile_obj.status_reason = (
+                        "Matched previously revoked fingerprint; waiting for desktop approval"
+                        if revoked_fp_match
+                        else "Waiting for approval on desktop app"
+                    )
+                target_status = mobile_obj.status
+                audit_event = "mobile_reconnected"
+            else:
+                mobile_id = str(uuid.uuid4())
+                resolved_mobile_id = mobile_id
+                mobile_obj = MobileDevice(
+                    id=mobile_id,
+                    license_id=lic.id,
+                    device_name=body.device_name,
+                    device_model=body.device_model,
+                    manufacturer=body.manufacturer,
+                    platform=body.platform,
+                    os_version=body.os_version,
+                    app_version=body.app_version,
+                    app_build=body.app_build,
+                    install_id=body.install_id,
+                    fingerprint_hash=fp_hash,
+                    language=body.language,
+                    timezone=body.timezone,
+                    token_hash=digest(mobile_token, settings.pepper),
+                    status="pending",
+                    status_reason=(
+                        "Matched previously revoked fingerprint; waiting for desktop approval"
+                        if revoked_fp_match
+                        else "Waiting for approval on desktop app"
+                    ),
+                    created_at=now,
+                    first_seen=now,
+                    connect_count=1,
+                    last_seen=now,
+                    ip_address=client_ip,
+                    last_ip=client_ip,
+                    location_sharing=default_loc_status,
+                )
+                session.add(mobile_obj)
+                target_status = "pending"
+                audit_event = "mobile_connect_requested"
+
+            session.flush()
+            if body.lat is not None and body.lng is not None:
+                _record_mobile_location(
+                    session,
+                    mobile_obj,
+                    lat=body.lat,
+                    lng=body.lng,
+                    accuracy_m=body.accuracy_m,
+                    location_sharing=default_loc_status,
+                    source="connect",
+                    client_ip=client_ip,
+                    now=now,
+                )
+            else:
+                mobile_obj.location_sharing = default_loc_status
+
+            owner_audit(
                 session,
-                mobile_obj,
-                lat=body.lat,
-                lng=body.lng,
-                accuracy_m=body.accuracy_m,
-                location_sharing=default_loc_status,
-                source="connect",
-                client_ip=client_ip,
-                now=now,
+                license_id=lic.id,
+                mobile_device_id=mobile_id,
+                event=audit_event,
+                actor="mobile",
+                detail=f"{body.device_name} ({body.platform}){' [revoked-fp]' if revoked_fp_match else ''}",
+                ip_address=client_ip,
             )
-        else:
-            mobile_obj.location_sharing = default_loc_status
-
-        owner_audit(
-            session,
-            license_id=lic.id,
-            mobile_device_id=mobile_id,
-            event=audit_event,
-            actor="mobile",
-            detail=f"{body.device_name} ({body.platform}){' [revoked-fp]' if revoked_fp_match else ''}",
-            ip_address=client_ip,
-        )
-        session.commit()
-        return {
-            "device_id": mobile_id,
-            "mobile_token": mobile_token,
-            "status": target_status,
-            "shop_name": shop_name,
-            "mobile_limit": limit,
-            "connect_count": int(mobile_obj.connect_count or 1),
-            "revoked_fingerprint": bool(revoked_fp_match),
-            "message": "Connected" if target_status == "approved" else "Waiting for approval on desktop app",
-        }
+            session.commit()
+            return {
+                "device_id": mobile_id,
+                "mobile_token": mobile_token,
+                "status": target_status,
+                "shop_name": shop_name,
+                "mobile_limit": limit,
+                "connect_count": int(mobile_obj.connect_count or 1),
+                "revoked_fingerprint": bool(revoked_fp_match),
+                "message": "Connected" if target_status == "approved" else "Waiting for approval on desktop app",
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            ref_id = uuid.uuid4().hex[:10]
+            log.exception("owner_connect unexpected error ref=%s", ref_id)
+            try:
+                session.rollback()
+            except Exception:
+                pass
+            raw_err = " ".join(str(exc or "").split())
+            for secret_val in (raw_key, issued_token, settings.pepper):
+                if secret_val and len(secret_val) >= 4:
+                    raw_err = raw_err.replace(secret_val, "[redacted]")
+            err_summary = f"ref={ref_id} {exc.__class__.__name__}: {raw_err}"[:300]
+            try:
+                with sessions() as err_session:
+                    err_ts = clock()
+                    err_session.add(
+                        OwnerAuditLog(
+                            id=str(uuid.uuid4()),
+                            license_id=resolved_license_id,
+                            mobile_device_id=resolved_mobile_id,
+                            desktop_device_id=None,
+                            event="mobile_connect_error",
+                            actor="mobile",
+                            detail=err_summary,
+                            ip_address=client_ip,
+                            created_at=err_ts,
+                        )
+                    )
+                    err_session.commit()
+            except Exception:
+                pass
+            raise HTTPException(500, f"Connect failed on server, reference {ref_id}") from exc
 
     @router.get("/owner/status")
     def owner_status(

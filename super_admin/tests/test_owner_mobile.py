@@ -1475,5 +1475,166 @@ def test_every_owner_connect_hit_is_audit_logged_including_422_without_secrets(a
     assert all(secret_val not in (item.get("reason") or "") for item in audit_res.json())
 
 
+def test_revoked_v2117_reconnect_full_payload_with_nulls_and_55_location_logs(activated):
+    """Production-shaped repro: 3 revoked V2117 rows, null first_seen, 55 location logs, full APK payload -> 200 pending."""
+    from datetime import datetime, timezone
+
+    env = activated
+    install_id = "v2117-prod-install-001"
+    base_now = datetime(2026, 12, 20, 7, 30, 0, tzinfo=timezone.utc)
+
+    with env["app"].state.sessions() as session:
+        rows = [
+            ("v2117-old-revoked-1", "old-inst-1", timedelta(days=3), None, None),
+            ("v2117-old-revoked-2", "old-inst-2", timedelta(days=2), None, 0),
+            ("v2117-target-revoked", install_id, timedelta(days=1), None, None),
+        ]
+        for row_id, inst, age, first_seen_val, count_val in rows:
+            session.add(
+                MobileDevice(
+                    id=row_id,
+                    license_id=env["license_id"],
+                    device_name="V2117",
+                    device_model="V2117",
+                    manufacturer="vivo",
+                    platform="android",
+                    os_version="13",
+                    app_version="1.2.1",
+                    app_build="12",
+                    install_id=inst,
+                    fingerprint_hash="fp-v2117-prod",
+                    language="en",
+                    timezone="Asia/Kolkata",
+                    token_hash=digest(f"tok-{row_id}", "test-pepper"),
+                    status="revoked",
+                    status_reason="Revoked by admin",
+                    created_at=base_now - age,
+                    first_seen=first_seen_val,
+                    connect_count=count_val if count_val is not None else 1,
+                    revoked_at=base_now - timedelta(hours=2),
+                    last_seen=base_now - timedelta(hours=2),
+                    ip_address="103.10.20.30",
+                    last_ip="103.10.20.30",
+                    location_sharing="granted",
+                )
+            )
+        session.flush()
+        for idx in range(55):
+            session.add(
+                DeviceLocationLog(
+                    id=f"loc-v2117-{idx:03d}",
+                    mobile_device_id="v2117-target-revoked",
+                    license_id=env["license_id"],
+                    lat=19.0760 + idx * 0.0001,
+                    lng=72.8777 + idx * 0.0001,
+                    accuracy_m=15.0,
+                    ip_address="103.10.20.30",
+                    source="open",
+                    recorded_at=base_now - timedelta(minutes=60 - idx),
+                )
+            )
+        session.commit()
+
+    res = env["api"].post(
+        "/owner/connect",
+        json={
+            "license_key": env["activation"],
+            "device_name": "V2117",
+            "device_model": "V2117",
+            "manufacturer": "vivo",
+            "platform": "android",
+            "os_version": "13",
+            "app_version": "1.2.1",
+            "app_build": "12",
+            "install_id": install_id,
+            "language": "en",
+            "timezone": "Asia/Kolkata",
+            "location_sharing": "granted",
+            "lat": 19.3919,
+            "lng": 72.8397,
+            "accuracy_m": 12.5,
+        },
+    )
+    assert res.status_code == 200, res.text
+    payload = res.json()
+    assert payload["device_id"] == "v2117-target-revoked"
+    assert payload["status"] == "pending"
+    assert payload["connect_count"] == 2
+    assert payload["revoked_fingerprint"] is True
+
+    with env["app"].state.sessions() as session:
+        refreshed = session.get(MobileDevice, "v2117-target-revoked")
+        assert refreshed is not None
+        assert refreshed.first_seen is not None
+        assert refreshed.status == "pending"
+        assert refreshed.last_lat == pytest.approx(19.3919)
+        assert refreshed.last_lng == pytest.approx(72.8397)
+        loc_count = session.scalar(
+            select(func.count()).select_from(DeviceLocationLog).where(
+                DeviceLocationLog.mobile_device_id == "v2117-target-revoked"
+            )
+        )
+        assert loc_count == 50
+
+
+def test_owner_connect_unexpected_error_returns_traced_500_and_audits_without_secrets(activated, monkeypatch):
+    """Unexpected server failure during /owner/connect must return traced 500 reference + audit row, never leaking keys."""
+    import license_server.owner_routes as owner_routes_mod
+
+    env = activated
+    admin_login(env)
+    secret_key = env["activation"]
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError(f"Simulated Neon insert error containing key={secret_key}")
+
+    monkeypatch.setattr(owner_routes_mod, "_record_mobile_location", _boom)
+
+    res = env["api"].post(
+        "/owner/connect",
+        json={
+            "license_key": secret_key,
+            "device_name": "V2117",
+            "device_model": "V2117",
+            "manufacturer": "vivo",
+            "platform": "android",
+            "os_version": "13",
+            "app_version": "1.2.1",
+            "app_build": "12",
+            "install_id": "v2117-boom-test",
+            "location_sharing": "granted",
+            "lat": 19.3919,
+            "lng": 72.8397,
+        },
+    )
+    assert res.status_code == 500, res.text
+    assert res.headers.get("access-control-allow-origin") == "*"
+    detail = res.json()["detail"]
+    assert detail.startswith("Connect failed on server, reference ")
+    ref_id = detail.rsplit(" ", 1)[-1]
+    assert len(ref_id) == 10
+    assert secret_key not in res.text
+
+    with env["app"].state.sessions() as session:
+        owner_err = session.scalar(
+            select(OwnerAuditLog)
+            .where(OwnerAuditLog.event == "mobile_connect_error")
+            .order_by(OwnerAuditLog.created_at.desc())
+        )
+        assert owner_err is not None
+        assert f"ref={ref_id}" in (owner_err.detail or "")
+        assert "RuntimeError:" in (owner_err.detail or "")
+        assert secret_key not in (owner_err.detail or "")
+        assert owner_err.license_id == env["license_id"]
+
+    audit_res = env["api"].get("/admin/audit?category=mobile&hide_views=true")
+    assert audit_res.status_code == 200
+    matching = [item for item in audit_res.json() if item["event"] == "mobile_connect_error"]
+    assert len(matching) == 1
+    assert f"ref={ref_id}" in matching[0]["reason"]
+    assert secret_key not in matching[0]["reason"]
+
+
+
 
 
