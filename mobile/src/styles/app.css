@@ -75,7 +75,9 @@ button {
 /* Shell Layout */
 .app-frame {
   max-width: 520px;
-  min-height: 100dvh;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
   margin: 0 auto;
   background: var(--bg-app);
   display: flex;
@@ -166,12 +168,18 @@ button {
 
 .app-scroll-content {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
   padding: 14px 14px calc(86px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.app-scroll-content > * {
+  flex-shrink: 0;
 }
 
 /* Pull to refresh indicator */
@@ -778,12 +786,19 @@ button {
 
 .sheet-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
   padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 12px;
   padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+}
+
+.sheet-body > * {
+  flex-shrink: 0;
 }
 
 .icon-btn-plain {

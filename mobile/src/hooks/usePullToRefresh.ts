@@ -55,8 +55,8 @@ export function usePullToRefresh({
         return;
       }
       const delta = e.touches[0].clientY - startYRef.current;
-      if (delta > 0) {
-        const damped = Math.min(maxPull, Math.round(delta * 0.5));
+      if (delta > 12) {
+        const damped = Math.min(maxPull, Math.round((delta - 12) * 0.5));
         setPullDistance(damped);
       } else {
         setPullDistance(0);

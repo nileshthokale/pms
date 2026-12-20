@@ -317,6 +317,9 @@ export function BillsScreen({
           role="dialog"
           aria-modal="true"
           aria-label={strings.billDetailTitle}
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchMove={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
           onClick={(e) => {
             if (e.target === e.currentTarget) setSelectedBill(null);
           }}
