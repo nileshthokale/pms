@@ -1,136 +1,386 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>Command Center · Pharmacy Super Admin</title><link rel="stylesheet" href="/admin/assets/style.css?v=2.9.2"></head>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Super Admin · Pharmacy Licensing</title>
+  <link rel="stylesheet" href="/admin/assets/style.css?v=3.0.0">
+</head>
 <body>
 <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
-  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
-  <symbol id="i-device" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 21h8M12 16v5M7 8h10"/></symbol>
-  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-8 9-8 9s-8-4-8-9V6zM8 12l3 3 5-6"/></symbol>
-  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3L2 20h20zM12 9v5M12 17v.1"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+  <symbol id="i-device" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-mobile" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M10 18h4"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-8 9-8 9s-8-4-8-9V6z"/><path d="M9 12l2.2 2.2L15.5 10"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3L2 20h20z"/><path d="M12 9v5M12 17.5v.5"/></symbol>
   <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
-  <symbol id="i-update" viewBox="0 0 24 24"><path d="M12 16V3M7 8l5-5 5 5M4 14v6h16v-6"/></symbol>
-  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 8a9 9 0 1 0 1 7M20 3v5h-5"/></symbol>
-  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 4H4v16h5M9 12h12M17 8l4 4-4 4"/></symbol>
-  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="M15 15l6 6"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 8a9 9 0 1 0 1 7"/><path d="M20 3v5h-5"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 4H4v16h5"/><path d="M9 12h12M17 8l4 4-4 4"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></symbol>
   <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5M12 19l-7-7 7-7"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12l4 4L19 6"/></symbol>
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
-  <symbol id="i-signal" viewBox="0 0 24 24"><path d="M3 13h4l3-7 4 12 3-5h4"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
-  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
-  <symbol id="i-renew" viewBox="0 0 24 24"><path d="M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></symbol>
-  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-renew" viewBox="0 0 24 24"><path d="M21 4v6h-6M3 20v-6h6"/><path d="M4.5 9.5a8 8 0 0 1 13.7-2.8L21 10M3 14l2.8 3.3A8 8 0 0 0 19.5 14.5"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z"/></symbol>
   <symbol id="i-archive" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8M10 12h4"/></symbol>
-  <symbol id="i-unlink" viewBox="0 0 24 24"><path d="M18.84 12.25l1.41-1.41a3 3 0 0 0 0-4.24l-2.83-2.83a3 3 0 0 0-4.24 0l-1.41 1.41M5.16 11.75l-1.41 1.41a3 3 0 0 0 0 4.24l2.83 2.83a3 3 0 0 0 4.24 0l1.41-1.41M2 2l20 20"/></symbol>
-  <symbol id="i-history" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5"/></symbol>
+  <symbol id="i-unlink" viewBox="0 0 24 24"><path d="M18.8 12.2l1.4-1.4a3 3 0 0 0 0-4.2l-2.8-2.8a3 3 0 0 0-4.2 0l-1.4 1.4M5.2 11.8l-1.4 1.4a3 3 0 0 0 0 4.2l2.8 2.8a3 3 0 0 0 4.2 0l1.4-1.4M3 3l18 18"/></symbol>
   <symbol id="i-printer" viewBox="0 0 24 24"><path d="M6 9V2h12v7M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></symbol>
-  <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></symbol>
+  <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8.5" ry="3"/><path d="M20.5 12c0 1.7-3.8 3-8.5 3s-8.5-1.3-8.5-3M3.5 5v14c0 1.7 3.8 3 8.5 3s8.5-1.3 8.5-3V5"/></symbol>
   <symbol id="i-zap" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></symbol>
-  <symbol id="i-mobile" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M10 18h4"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-map-pin" viewBox="0 0 24 24"><path d="M20 10c0 6-8 12-8 12S4 16 4 10a8 8 0 0 1 16 0z"/><circle cx="12" cy="10" r="2.5"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14L21 3"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
 </defs></svg>
-<a class="skip-link" href="#overview">Skip to dashboard</a>
-<header class="site-header"><div class="header-inner">
-  <a class="brand" href="#overview"><span class="brand-mark"><svg class="icon"><use href="#i-shield"/></svg></span><span>Pharmacy<span class="brand-divider">/</span><small>Super Admin</small></span></a>
-  <button id="nav-toggle" class="icon-button nav-toggle" aria-expanded="false" aria-controls="main-navigation" aria-label="Open navigation"><svg class="icon" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
-  <nav id="main-navigation" aria-label="Main navigation">
-    <a class="nav-link active" href="#overview"><svg class="icon"><use href="#i-grid"/></svg>Overview</a>
-    <a class="nav-link" href="#device-section"><svg class="icon"><use href="#i-device"/></svg>Devices<span id="nav-devices" class="nav-count">—</span></a>
-    <a class="nav-link" href="#license-section"><svg class="icon"><use href="#i-shield"/></svg>Licenses</a>
-    <a class="nav-link" href="#mobile-section"><svg class="icon"><use href="#i-mobile"/></svg>Mobiles<span id="nav-mobiles" class="nav-count">—</span></a>
-    <a class="nav-link" href="#alert-section"><svg class="icon"><use href="#i-alert"/></svg>Installations<span id="nav-alerts" class="nav-count amber">—</span></a>
-    <a class="nav-link" href="#update-section"><svg class="icon"><use href="#i-update"/></svg>Updates</a>
-    <a class="nav-link" href="#audit-section"><svg class="icon"><use href="#i-clock"/></svg>Audit trail</a>
-  </nav>
-  <div class="header-actions"><span id="environment" class="badge neutral">Connecting</span><button id="logout" class="secondary" aria-label="Sign out"><span>Sign out</span><svg class="icon"><use href="#i-logout"/></svg></button></div>
-</div></header>
-<div id="nav-backdrop" class="nav-backdrop" aria-hidden="true"></div>
-<div class="workspace">
-  <main id="overview" tabindex="-1">
-    <header class="page-heading"><div class="hero-copy"><p class="eyebrow">SOFTWARE ACCESS, AT A GLANCE</p><h1>Command Center <span class="heading-shield" aria-hidden="true"><svg class="icon"><use href="#i-shield"/></svg></span></h1><p>Monitor devices, manage licenses,<br class="desktop-break"> and control application access.</p></div><div class="heading-actions"><div class="profile"><span class="avatar" aria-hidden="true">SA</span><div><strong id="user">Administrator</strong><small>Developer · Super Admin</small></div></div><span id="connection" class="connection pending" role="status"><i></i><span id="connection-label">Connecting to API</span></span><div class="sync-actions"><small id="last-sync">Waiting for first sync</small><button id="refresh"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button></div></div></header>
-    <p id="error" class="notice error" role="alert"></p><p id="result" class="notice success" role="status"></p>
-    <div class="overview-caption"><h2>Access overview</h2><span>Licenses & device authorization</span></div><section id="summary" class="cards" aria-label="Licensing overview" aria-busy="true"></section>
-    <div class="overview-grid">
-      <section class="panel network-panel" aria-labelledby="network-title">
-        <div class="panel-heading"><div><p class="eyebrow">ACCESS TOPOLOGY</p><h2 id="network-title">Device network</h2></div><span class="badge neutral" id="network-count">Loading devices</span></div>
-        <div id="network-stage" class="network-stage" role="region" aria-label="Interactive 3D licensing network"><div class="scene-loading" id="scene-loading"><span class="loader-ring"></span><span>Preparing device network</span></div><div id="network-tooltip" class="network-tooltip" role="status" hidden></div></div>
-        <div class="network-controls"><span id="scene-state">3D loads when this panel is visible</span><button id="motion-toggle" class="quiet" aria-pressed="false">Pause motion</button></div>
-        <div class="network-footer"><div class="legend"><span><i class="dot green"></i>Online*</span><span><i class="dot muted"></i>Offline</span><span><i class="dot amber"></i>New</span><span><i class="dot red"></i>Revoked</span></div><span class="network-hint">Select a device to inspect <svg class="icon"><use href="#i-chevron"/></svg></span></div>
-        <div id="network-roster" class="network-roster" aria-label="Devices in the network"></div>
-        <p id="freshness" class="footnote">*Online means a heartbeat within the configured threshold, not a live connection.</p>
-      </section>
-      <section id="alert-section" class="panel alert-panel" aria-labelledby="alert-title"><div class="panel-heading"><div><p class="eyebrow">REVIEW QUEUE</p><h2 id="alert-title">New installations</h2></div><span id="alert-count" class="badge NEW">—</span></div><p class="panel-subtitle">Review newly detected software installations.</p><div id="alerts" class="alert-list" aria-busy="true"><p class="empty">Loading installation alerts…</p></div><div class="panel-note"><svg class="icon"><use href="#i-shield"/></svg>Acknowledgement records your review. Device authorization is managed separately.</div></section>
+
+<a class="skip-link" href="#main-content">Skip to dashboard</a>
+
+<div class="app-shell">
+  <aside id="sidebar" class="sidebar" aria-label="Super Admin navigation">
+    <div class="sidebar-top">
+      <a class="brand" href="#overview" data-nav="overview">
+        <span class="brand-mark"><svg class="icon"><use href="#i-shield"/></svg></span>
+        <span class="brand-copy">
+          <strong>Pharmacy</strong>
+          <small>Super Admin</small>
+        </span>
+      </a>
+      <span id="environment" class="badge neutral">Connecting</span>
     </div>
-    <section id="device-section" class="panel management" aria-labelledby="devices-title"><div class="panel-heading"><div><p class="eyebrow">INSTALLATION INVENTORY</p><h2 id="devices-title">Registered devices</h2></div><div class="heading-controls"><button id="open-authorize-device" class="primary" type="button"><svg class="icon"><use href="#i-shield"/></svg>+ Authorize Device</button><span class="section-meta" id="device-total">Loading records</span></div></div><div class="toolbar"><label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="device-search" type="search" placeholder="Search device, customer or version" maxlength="200" aria-label="Search devices"></label><div class="filters"><label>Activity<select id="activity"><option value="all">All activity</option><option value="online">Online within threshold</option><option value="recent">Recently online</option><option value="offline">Offline</option></select></label><label>Authorization<select id="device-status"><option value="all">All statuses</option><option value="AUTHORIZED">Authorized</option><option value="PENDING">Pending</option><option value="REVOKED">Revoked</option><option value="EXPIRED">Expired</option><option value="LIMIT_REACHED">Limit reached</option><option value="NEW">New installations</option><option value="UNLINKED">Unlinked</option></select></label></div></div><div class="table-scroll-hint" aria-hidden="true"><svg class="icon"><use href="#i-chevron"/></svg><span>Swipe horizontally to view full table details</span></div><div class="table-wrap"><table><thead><tr><th>Workstation & OS</th><th>Customer & License</th><th>Network & IP</th><th>Session / RDP</th><th>Hardware Specs</th><th>Security</th><th>Status & Activity</th><th>Actions</th></tr></thead><tbody id="devices"></tbody></table></div><div class="pagination"><p id="page" role="status">Loading records…</p><div><button id="previous" class="secondary" disabled>Previous</button><button id="next" class="secondary" disabled>Next</button></div></div></section>
-    <section id="license-section" class="panel management" aria-labelledby="licenses-title"><div class="panel-heading"><div><p class="eyebrow">SOFTWARE ACCESS</p><h2 id="licenses-title">License management</h2></div><div class="heading-controls"><button id="open-issue-license" class="primary" type="button"><svg class="icon"><use href="#i-plus"/></svg>+ Issue New License</button><span class="section-meta" id="license-total">Loading records</span></div></div><div class="toolbar"><label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="license-search" type="search" placeholder="Search customer or license ID" maxlength="200" aria-label="Search licenses"></label><label class="filter-label">Status<select id="license-status"><option value="all">All licenses</option><option value="ACTIVE">Active</option><option value="REVOKED">Revoked</option><option value="EXPIRED">Expired</option><option value="ARCHIVED">Archived</option></select></label></div><div class="table-scroll-hint" aria-hidden="true"><svg class="icon"><use href="#i-chevron"/></svg><span>Swipe horizontally to view full table details</span></div><div class="table-wrap"><table><thead><tr><th>Customer / license</th><th>Status</th><th>Expires</th><th>Device capacity</th><th>Actions</th></tr></thead><tbody id="licenses"></tbody></table></div><div class="pagination"><p id="licenses-page" role="status">Loading records…</p><div><button id="licenses-previous" class="secondary" disabled>Previous</button><button id="licenses-next" class="secondary" disabled>Next</button></div></div></section>
-    <section id="mobile-section" class="panel management" aria-labelledby="mobiles-title"><div class="panel-heading"><div><p class="eyebrow">OWNER MOBILE ACCESS</p><h2 id="mobiles-title">Mobile Devices</h2></div><div class="heading-controls"><button id="open-bill-share-logs" class="secondary" type="button"><svg class="icon"><use href="#i-clock"/></svg>Bill Share Log (50)</button><span class="section-meta" id="mobile-total">Loading records</span></div></div><div class="toolbar"><label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="mobile-search" type="search" placeholder="Search device, customer, model or fingerprint" maxlength="200" aria-label="Search mobile devices"></label><div class="filters"><label>Status<select id="mobile-status"><option value="all">All statuses</option><option value="approved">Approved</option><option value="pending">Pending</option><option value="revoked">Revoked</option></select></label><label>Location<select id="mobile-location"><option value="all">All location states</option><option value="shared">Location shared</option><option value="old_app">Old app version</option><option value="missing">No location fix</option></select></label></div></div><div class="table-scroll-hint" aria-hidden="true"><svg class="icon"><use href="#i-chevron"/></svg><span>Swipe horizontally to view full table details</span></div><div class="table-wrap"><table><thead><tr><th>Device &amp; Hardware</th><th>Customer &amp; License</th><th>IP &amp; Seen / Connects</th><th>Location Security</th><th>Status</th><th>Actions</th></tr></thead><tbody id="mobile-devices"></tbody></table></div><div class="pagination"><p id="mobiles-page" role="status">Loading records…</p><div><button id="mobiles-previous" class="secondary" disabled>Previous</button><button id="mobiles-next" class="secondary" disabled>Next</button></div></div></section>
-    <section id="update-section" class="panel update-panel" aria-labelledby="update-title"><div class="panel-heading"><div><p class="eyebrow">RELEASE OPERATIONS</p><h2 id="update-title">Application updates</h2></div><span class="badge neutral">Not configured</span></div><div class="update-content"><div class="update-object" aria-hidden="true"><svg class="icon"><use href="#i-update"/></svg></div><div><h3>A space for your next release.</h3><p>Connect an update service to manage releases. No update API is configured for this installation.</p><div class="future-steps"><span><small>01</small>Upload & version</span><span><small>02</small>Release notes & publish</span><span><small>03</small>Device rollout status</span><span><small>04</small>History & rollback</span></div><button class="secondary" disabled>Update service required</button></div></div></section>
-    <section id="audit-section" class="panel" aria-labelledby="audit-title"><div class="panel-heading"><div><p class="eyebrow">ADMINISTRATOR ACCOUNTABILITY</p><h2 id="audit-title">Audit trail</h2></div><span class="section-meta">Latest 200 events</span></div><div id="audit" class="audit-list" aria-busy="true"></div></section>
-    <footer class="site-footer" role="contentinfo">
-      <div class="footer-inner">
-        <div class="footer-primary">
-          <div class="footer-brand-col">
-            <div class="footer-brand">
-              <span class="brand-mark"><svg class="icon"><use href="#i-shield"/></svg></span>
-              <span>Pharmacy<span class="brand-divider">/</span><strong>Super Admin</strong></span>
-            </div>
-            <p class="footer-tagline">Cryptographic licensing, hardware binding &amp; workstation authorization control center.</p>
-            <div class="footer-status-pill" role="status">
-              <span class="dot green"></span>
-              <span class="status-text">Licensing API Operational</span>
-              <span class="status-ver">v2.4.0</span>
-            </div>
-          </div>
-          <div class="footer-links-grid">
-            <div class="footer-col">
-              <span class="footer-heading">Navigation</span>
-              <ul class="footer-nav">
-                <li><a href="#overview">Command Overview</a></li>
-                <li><a href="#device-section">Device Inventory</a></li>
-                <li><a href="#license-section">License Management</a></li>
-                <li><a href="#mobile-section">Mobile Devices</a></li>
-                <li><a href="#alert-section">Installation Alerts</a></li>
-                <li><a href="#audit-section">Audit Trail</a></li>
-              </ul>
-            </div>
-            <div class="footer-col">
-              <span class="footer-heading">Security Protocol</span>
-              <ul class="footer-nav">
-                <li><span class="footer-meta-item">Hardware Bound ID</span></li>
-                <li><span class="footer-meta-item">Ed25519 Cryptographic Keys</span></li>
-                <li><span class="footer-meta-item">AES-256 GCM Storage</span></li>
-                <li><span class="footer-meta-item">Immutable Security Audit</span></li>
-              </ul>
-            </div>
-            <div class="footer-col">
-              <span class="footer-heading">Support &amp; Operations</span>
-              <ul class="footer-nav">
-                <li><a href="#overview" class="footer-action-link" id="footer-sync-link">Trigger Health Sync</a></li>
-                <li><a href="#audit-section">Accountability Log</a></li>
-                <li><span class="footer-meta-item">Developer Ops Support</span></li>
-                <li><a href="#overview" class="back-to-top">Back to top &uarr;</a></li>
-              </ul>
-            </div>
-          </div>
-        </div>
-        <div class="footer-secondary">
-          <div class="footer-legal">
-            <p>&copy; 2026 Pharmacy Management System. Proprietary &amp; Confidential.</p>
-            <p class="footer-subtext">Restricted to authorized Super Administrators. All access modifications are strictly audited.</p>
-          </div>
-          <div class="footer-badges">
-            <span class="badge neutral">FIPS 140-2</span>
-            <span class="badge neutral">TLS 1.3 Strict</span>
-            <span class="badge neutral">v2.4.0-enterprise</span>
-          </div>
+
+    <nav id="main-navigation" class="sidebar-nav" aria-label="Main views">
+      <a class="nav-link active" href="#overview" data-view="overview" aria-current="page">
+        <svg class="icon"><use href="#i-grid"/></svg>
+        <span class="nav-label">Overview</span>
+      </a>
+      <a class="nav-link" href="#licenses" data-view="licenses">
+        <svg class="icon"><use href="#i-shield"/></svg>
+        <span class="nav-label">Customers &amp; Licenses</span>
+        <span id="nav-licenses" class="nav-count">—</span>
+      </a>
+      <a class="nav-link" href="#devices" data-view="devices">
+        <svg class="icon"><use href="#i-device"/></svg>
+        <span class="nav-label">Devices</span>
+        <span class="nav-badges">
+          <span id="nav-alerts" class="nav-count amber" hidden>0</span>
+          <span id="nav-devices" class="nav-count">—</span>
+        </span>
+      </a>
+      <a class="nav-link" href="#audit" data-view="audit">
+        <svg class="icon"><use href="#i-clock"/></svg>
+        <span class="nav-label">Audit Trail</span>
+      </a>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="sidebar-profile">
+        <span class="avatar" aria-hidden="true">SA</span>
+        <div class="profile-meta">
+          <strong id="user">Administrator</strong>
+          <small>Developer</small>
         </div>
       </div>
-    </footer>
-  </main>
+      <div class="sidebar-health">
+        <span id="connection" class="connection pending" role="status"><i></i><span id="connection-label">Connecting</span></span>
+      </div>
+      <button id="logout" type="button" class="secondary sidebar-logout" aria-label="Sign out">
+        <svg class="icon"><use href="#i-logout"/></svg>
+        <span>Sign out</span>
+      </button>
+    </div>
+  </aside>
+
+  <div class="app-main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="nav-toggle" type="button" class="icon-button nav-toggle" aria-expanded="false" aria-controls="sidebar" aria-label="Open navigation">
+          <svg class="icon"><use href="#i-menu"/></svg>
+        </button>
+        <div class="topbar-title-group">
+          <h1 id="view-title">Overview</h1>
+          <p id="view-meta" class="topbar-meta">Connecting to licensing API…</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="refresh" type="button" class="secondary">
+          <svg class="icon"><use href="#i-refresh"/></svg>
+          <span>Refresh</span>
+        </button>
+        <button id="open-authorize-device" type="button" class="secondary">
+          <svg class="icon"><use href="#i-device"/></svg>
+          <span>Authorize Device</span>
+        </button>
+        <button id="open-issue-license" type="button" class="primary">
+          <svg class="icon"><use href="#i-plus"/></svg>
+          <span>Issue License</span>
+        </button>
+      </div>
+    </header>
+
+    <main id="main-content" class="content-area" tabindex="-1">
+      <p id="error" class="notice error" role="alert"></p>
+      <p id="result" class="notice success" role="status"></p>
+
+      <!-- VIEW 1: OVERVIEW -->
+      <section id="view-overview" class="app-view active" aria-labelledby="view-title">
+        <div id="summary" class="kpi-strip" aria-label="Licensing KPIs" aria-busy="true"></div>
+
+        <div class="overview-grid">
+          <section class="surface-card" aria-labelledby="attention-heading">
+            <div class="surface-head">
+              <div>
+                <h2 id="attention-heading">Attention &amp; Alerts</h2>
+                <p class="surface-sub">New installations awaiting review and mobile approval requests</p>
+              </div>
+              <span id="alert-count" class="badge neutral">0</span>
+            </div>
+            <div id="alerts" class="compact-list" aria-busy="true">
+              <p class="empty-state">Loading alerts…</p>
+            </div>
+          </section>
+
+          <section class="surface-card" aria-labelledby="recent-activity-heading">
+            <div class="surface-head">
+              <div>
+                <h2 id="recent-activity-heading">Recent Access Activity</h2>
+                <p class="surface-sub">Latest license, workstation, and mobile access changes</p>
+              </div>
+              <button id="overview-view-audit" type="button" class="quiet small-link-btn">View all</button>
+            </div>
+            <div id="overview-activity" class="compact-list">
+              <p class="empty-state">Loading recent activity…</p>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- VIEW 2: CUSTOMERS & LICENSES -->
+      <section id="view-licenses" class="app-view" hidden aria-label="Customers and Licenses">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <label class="search">
+              <svg class="icon"><use href="#i-search"/></svg>
+              <input id="license-search" type="search" placeholder="Search customer name or license ID" maxlength="200" aria-label="Search licenses">
+            </label>
+            <select id="license-status" aria-label="Filter licenses by status">
+              <option value="all">All statuses</option>
+              <option value="ACTIVE">Active</option>
+              <option value="REVOKED">Revoked</option>
+              <option value="EXPIRED">Expired</option>
+              <option value="ARCHIVED">Archived</option>
+            </select>
+          </div>
+          <div class="toolbar-right">
+            <span id="license-total" class="section-meta">—</span>
+          </div>
+        </div>
+
+        <div class="surface-card table-card">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Customer / License</th>
+                  <th>Status &amp; Expiry</th>
+                  <th>Desktop</th>
+                  <th>Mobiles</th>
+                  <th>Last Sync</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="licenses"></tbody>
+            </table>
+          </div>
+          <div id="licenses-pagination" class="pagination" hidden>
+            <span id="licenses-page" role="status">—</span>
+            <div class="pagination-btns">
+              <button id="licenses-previous" type="button" class="secondary" disabled>Previous</button>
+              <button id="licenses-next" type="button" class="secondary" disabled>Next</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: UNIFIED DEVICES (DESKTOP + MOBILE) -->
+      <section id="view-devices" class="app-view" hidden aria-label="Devices">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <label class="search">
+              <svg class="icon"><use href="#i-search"/></svg>
+              <input id="device-search" type="search" placeholder="Search device, customer, model or ID" maxlength="200" aria-label="Search devices">
+            </label>
+            <select id="device-type" aria-label="Device type filter">
+              <option value="all">All types (Desktop + Mobile)</option>
+              <option value="desktop">Desktop workstations</option>
+              <option value="mobile">Mobile devices</option>
+            </select>
+            <select id="device-status" aria-label="Device status filter">
+              <option value="all">All statuses</option>
+              <option value="ACTIVE_OK">Authorized / Approved</option>
+              <option value="PENDING">Pending</option>
+              <option value="NEW">Awaiting review</option>
+              <option value="ONLINE">Online (within heartbeat)</option>
+              <option value="OFFLINE">Offline</option>
+              <option value="REVOKED">Revoked</option>
+              <option value="EXPIRED">Expired</option>
+              <option value="UNLINKED">Unlinked</option>
+            </select>
+            <select id="mobile-location" aria-label="Mobile location state filter" hidden>
+              <option value="all">All location states</option>
+              <option value="shared">Location shared</option>
+              <option value="old_app">Old app version</option>
+              <option value="missing">No location fix</option>
+            </select>
+          </div>
+          <div class="toolbar-right">
+            <span id="device-total" class="section-meta">—</span>
+          </div>
+        </div>
+
+        <div class="surface-card table-card">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Device</th>
+                  <th>Type</th>
+                  <th>Customer / License</th>
+                  <th>Connectivity / Location</th>
+                  <th>Status</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="devices"></tbody>
+            </table>
+          </div>
+          <div id="devices-pagination" class="pagination" hidden>
+            <span id="page" role="status">—</span>
+            <div class="pagination-btns">
+              <button id="previous" type="button" class="secondary" disabled>Previous</button>
+              <button id="next" type="button" class="secondary" disabled>Next</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: AUDIT TRAIL -->
+      <section id="view-audit" class="app-view" hidden aria-label="Audit Trail">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <label class="search">
+              <svg class="icon"><use href="#i-search"/></svg>
+              <input id="audit-search" type="search" placeholder="Search event, actor, device ID or reason" maxlength="200" aria-label="Search audit events">
+            </label>
+            <select id="audit-category" aria-label="Filter audit events by category">
+              <option value="all">All event types</option>
+              <option value="license">License events</option>
+              <option value="desktop">Desktop events</option>
+              <option value="mobile">Mobile events</option>
+              <option value="security">Security &amp; auth alerts</option>
+            </select>
+            <label class="toggle-chip">
+              <input id="audit-hide-views" type="checkbox" checked>
+              <span>Hide view/heartbeat noise</span>
+            </label>
+          </div>
+          <div class="toolbar-right">
+            <span id="audit-total" class="section-meta">—</span>
+          </div>
+        </div>
+
+        <div class="surface-card">
+          <div id="audit" class="audit-timeline" aria-busy="true"></div>
+        </div>
+      </section>
+    </main>
+  </div>
 </div>
-<dialog id="confirmation" class="confirmation" aria-labelledby="action-title"><form id="action"><div class="dialog-heading"><span class="dialog-emblem"><svg class="icon"><use href="#i-shield"/></svg></span><button id="cancel" type="button" class="icon-button" aria-label="Cancel"><svg class="icon"><use href="#i-close"/></svg></button></div><p class="eyebrow">CONFIRM ACCESS CHANGE</p><h2 id="action-title"></h2><p id="action-device" class="mono"></p><p id="action-description"></p><label>Reason for this action<textarea id="reason" required minlength="3" maxlength="1000" rows="3" placeholder="Enter a clear reason for the audit trail"></textarea></label><label class="check-label"><input id="confirm" type="checkbox" required>I confirm this access change for the ID shown above.</label><p id="action-error" role="alert" class="error"></p><button id="apply" type="submit">Confirm access change</button></form></dialog>
-<dialog id="history-dialog" aria-labelledby="history-title"><div class="dialog-heading"><div><p class="eyebrow">DEVICE TIMELINE</p><h2 id="history-title">Activation history</h2></div><button id="history-close" class="icon-button" aria-label="Close history"><svg class="icon"><use href="#i-close"/></svg></button></div><p id="history-device" class="mono"></p><div id="history" class="audit-list"></div><div class="pagination"><span id="history-page"></span><div><button id="history-previous" class="secondary">Previous</button><button id="history-next" class="secondary">Next</button></div></div></dialog>
-<dialog id="detail-dialog" class="detail-drawer" aria-labelledby="detail-title"><div class="dialog-heading"><div><p id="detail-eyebrow" class="eyebrow">DEVICE INFORMATION</p><h2 id="detail-title">Device details</h2></div><button id="detail-close" class="icon-button" aria-label="Close details"><svg class="icon"><use href="#i-close"/></svg></button></div><div id="detail-body"></div><div id="detail-actions" class="detail-actions"></div></dialog>
-<dialog id="issue-dialog" class="issue-dialog" aria-labelledby="issue-dialog-title">
+<div id="nav-backdrop" class="nav-backdrop" aria-hidden="true"></div>
+
+<!-- ONE INSPECT DRAWER / VIEW -->
+<dialog id="inspect-drawer" class="inspect-drawer" aria-labelledby="inspect-title">
+  <div class="inspect-sticky-top">
+    <div class="inspect-nav-row">
+      <button id="inspect-back" type="button" class="quiet back-btn">
+        <svg class="icon"><use href="#i-arrow-left"/></svg>
+        <span id="inspect-back-label">Back</span>
+      </button>
+      <div class="inspect-header-actions">
+        <span id="inspect-updated" class="section-meta"></span>
+        <button id="inspect-refresh" type="button" class="secondary small-btn" title="Refresh inspect data">
+          <svg class="icon"><use href="#i-refresh"/></svg>
+          <span>Refresh</span>
+        </button>
+        <button id="inspect-primary-action" type="button" class="primary small-btn" hidden>Renew</button>
+        <div class="overflow-wrap">
+          <button id="inspect-overflow-btn" type="button" class="secondary small-btn icon-only-btn" aria-haspopup="menu" aria-expanded="false" aria-label="More actions">
+            <svg class="icon"><use href="#i-more"/></svg>
+          </button>
+          <div id="inspect-overflow-menu" class="overflow-menu" role="menu" hidden></div>
+        </div>
+        <button id="inspect-close" type="button" class="icon-button" aria-label="Close inspect view">
+          <svg class="icon"><use href="#i-close"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="inspect-identity">
+      <div class="inspect-title-block">
+        <p id="inspect-eyebrow" class="eyebrow">CUSTOMER LICENSE</p>
+        <div class="inspect-heading-row">
+          <h2 id="inspect-title">—</h2>
+          <span id="inspect-status-wrap"></span>
+        </div>
+        <div id="inspect-sub-row" class="inspect-sub-row"></div>
+      </div>
+    </div>
+
+    <div id="inspect-tabs" class="inspect-tabs" role="tablist" aria-label="Inspect sections">
+      <button type="button" role="tab" class="inspect-tab active" data-tab="overview">Overview</button>
+      <button type="button" role="tab" class="inspect-tab" data-tab="desktop">Desktop</button>
+      <button type="button" role="tab" class="inspect-tab" data-tab="mobiles">Mobiles</button>
+      <button type="button" role="tab" class="inspect-tab" data-tab="location">Location</button>
+      <button type="button" role="tab" class="inspect-tab" data-tab="shares">Shares</button>
+      <button type="button" role="tab" class="inspect-tab" data-tab="history">History</button>
+    </div>
+  </div>
+
+  <div id="inspect-body" class="inspect-body"></div>
+</dialog>
+
+<!-- CONFIRMATION & ACTION MODALS -->
+<dialog id="confirmation" class="confirmation action-modal" aria-labelledby="action-title">
+  <form id="action">
+    <div class="dialog-heading">
+      <div>
+        <p class="eyebrow">CONFIRM ACCESS CHANGE</p>
+        <h2 id="action-title">Confirm Action</h2>
+      </div>
+      <button id="cancel" type="button" class="icon-button" aria-label="Cancel"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <p id="action-device" class="mono target-id-strip"></p>
+    <p id="action-description" class="dialog-desc-inline"></p>
+    <label for="reason">Reason for this action <span class="required">*</span>
+      <textarea id="reason" required minlength="3" maxlength="1000" rows="3" placeholder="Enter a clear reason for the audit trail"></textarea>
+    </label>
+    <label class="check-label">
+      <input id="confirm" type="checkbox" required>
+      <span>I confirm this access change for the ID shown above.</span>
+    </label>
+    <p id="action-error" role="alert" class="notice error"></p>
+    <div class="dialog-buttons">
+      <button id="confirm-cancel-btn" type="button" class="secondary" onclick="document.getElementById('cancel').click()">Cancel</button>
+      <button id="apply" type="submit">Confirm access change</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="issue-dialog" class="action-modal" aria-labelledby="issue-dialog-title">
   <form id="issue-form">
     <div class="dialog-heading">
       <div>
@@ -139,12 +389,10 @@
       </div>
       <button id="issue-cancel" type="button" class="icon-button" aria-label="Cancel"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
-    <p class="dialog-desc">Generate a secure cryptographic activation key for a pharmacy customer or workstation cluster.</p>
-    
+    <p class="dialog-desc">Generate a cryptographic activation key for a pharmacy customer or workstation cluster.</p>
     <label for="issue-customer">Customer / Pharmacy Name <span class="required">*</span>
       <input id="issue-customer" type="text" required maxlength="200" placeholder="e.g. Acme Health Pharmacy">
     </label>
-
     <div class="form-row">
       <label for="issue-expiry">License Expiration Date <span class="required">*</span>
         <input id="issue-expiry" type="date" required>
@@ -153,58 +401,51 @@
         <input id="issue-max-devices" type="number" min="1" max="1000" value="1" required>
       </label>
     </div>
-
     <label for="issue-notes">Internal Notes <span class="optional">(optional)</span>
-      <textarea id="issue-notes" maxlength="1000" rows="3" placeholder="Reference invoice, contract ID, or location details for the audit trail"></textarea>
+      <textarea id="issue-notes" maxlength="1000" rows="3" placeholder="Reference invoice or contract notes"></textarea>
     </label>
-
     <p id="issue-error" role="alert" class="notice error" style="display:none;"></p>
-
     <div class="dialog-buttons">
       <button id="issue-dismiss" type="button" class="secondary">Cancel</button>
-      <button id="issue-submit" type="submit"><svg class="icon"><use href="#i-shield"/></svg>Issue License &amp; Generate Key</button>
+      <button id="issue-submit" type="submit" class="primary"><svg class="icon"><use href="#i-shield"/></svg>Issue License &amp; Generate Key</button>
     </div>
   </form>
 </dialog>
 
-<dialog id="success-key-dialog" class="success-key-dialog" aria-labelledby="success-key-title">
+<dialog id="success-key-dialog" class="action-modal" aria-labelledby="success-key-title">
   <div class="dialog-heading">
     <div class="success-heading">
       <span class="success-icon"><svg class="icon"><use href="#i-check"/></svg></span>
       <div>
-        <p class="eyebrow">LICENSE CREATED SUCCESSFULLY</p>
+        <p class="eyebrow">LICENSE CREATED</p>
         <h2 id="success-key-title">Activation Key Generated</h2>
       </div>
     </div>
-    <button id="success-key-close" type="button" class="icon-button" aria-label="Close dialog"><svg class="icon"><use href="#i-close"/></svg></button>
+    <button id="success-key-close" type="button" class="icon-button" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
   </div>
-
   <div class="key-warning">
     <svg class="icon"><use href="#i-alert"/></svg>
     <div>
       <strong>Critical Security Notice</strong>
-      <p>This activation key is shown <strong>ONLY ONCE</strong> and cannot be retrieved again from the server. Copy it now and deliver it securely to the customer.</p>
+      <p>This activation key is shown only once and cannot be retrieved again. Copy and deliver it securely to the customer.</p>
     </div>
   </div>
-
   <div class="key-display-card">
     <label for="generated-key-input">Client Activation Key</label>
     <div class="key-copy-row">
       <input id="generated-key-input" type="text" readonly class="key-input mono" spellcheck="false" autocomplete="off">
-      <button id="copy-key-btn" type="button"><svg class="icon"><use href="#i-copy"/></svg><span id="copy-btn-text">Copy Key</span></button>
+      <button id="copy-key-btn" type="button" class="secondary"><svg class="icon"><use href="#i-copy"/></svg><span id="copy-btn-text">Copy Key</span></button>
     </div>
     <p id="copy-feedback" class="copy-feedback" role="status"></p>
   </div>
-
   <div class="issued-details-grid">
     <div><span>Customer</span><strong id="issued-customer">—</strong></div>
     <div><span>License ID</span><span id="issued-license-id" class="mono">—</span></div>
     <div><span>Expires</span><strong id="issued-expires">—</strong></div>
     <div><span>Max Devices</span><strong id="issued-devices">—</strong></div>
   </div>
-
   <div class="dialog-buttons single">
-    <button id="success-done-btn" type="button">Done &amp; Close</button>
+    <button id="success-done-btn" type="button" class="primary">Done &amp; Close</button>
   </div>
 </dialog>
 
@@ -217,43 +458,37 @@
       </div>
       <button type="button" class="icon-button" aria-label="Cancel" onclick="document.getElementById('renew-cancel').click()"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
-
-    <div class="issued-details-grid" style="margin-bottom: 16px;">
-      <div><span>License ID</span><span id="renew-license-id" class="mono">—</span><span id="renew-license" class="mono" style="display:none;"></span></div>
-      <div><span>Customer Name</span><strong id="renew-customer-name">—</strong><strong id="renew-customer" style="display:none;"></strong></div>
-      <div style="grid-column: 1 / -1;"><span>Current Expiry Date</span><strong id="renew-current-expiry">—</strong><span id="renew-current-date" style="display:none;"></span></div>
+    <div class="issued-details-grid">
+      <div><span>License ID</span><span id="renew-license-id" class="mono">—</span></div>
+      <div><span>Customer Name</span><strong id="renew-customer-name">—</strong></div>
+      <div style="grid-column:1 / -1;"><span>Current Expiry Date</span><strong id="renew-current-expiry">—</strong></div>
     </div>
-
-    <div class="extension-options" style="margin: 18px 0 14px;">
-      <label style="margin: 0 0 8px;">Extension Presets</label>
-      <div class="preset-buttons" style="display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap;">
+    <div class="extension-options">
+      <label class="field-caption">Extension Presets</label>
+      <div class="preset-buttons">
         <button type="button" class="secondary preset-btn" id="renew-preset-30" data-days="30">30 Days</button>
         <button type="button" class="secondary preset-btn" id="renew-preset-90" data-days="90">90 Days</button>
         <button type="button" class="secondary preset-btn" id="renew-preset-365" data-days="365">1 Year</button>
       </div>
-      <label for="renew-custom-date" style="margin: 0;">Custom Expiry Date
+      <label for="renew-custom-date">Custom Expiry Date
         <input id="renew-custom-date" type="date">
       </label>
     </div>
-
-    <div class="preview-card" style="padding: 12px 16px; border: 1px solid var(--line); border-radius: 6px; margin: 16px 0; background: #0d0d0d; font-size: 13px;">
-      <span style="color: var(--soft); font-size: 11px; text-transform: uppercase; letter-spacing: 1px; display: block; margin-bottom: 4px;">Calculated Expiry</span>
-      <span id="renew-preview-text" class="mono" style="color: var(--green); font-weight: 500;">Select an extension option or custom date</span>
+    <div class="preview-card">
+      <span class="field-caption">Calculated Expiry</span>
+      <span id="renew-preview-text" class="mono preview-val">Select an extension option or custom date</span>
     </div>
-
     <label for="renew-reason">Reason for renewal <span class="required">*</span>
-      <textarea id="renew-reason" required minlength="3" maxlength="1000" rows="3" placeholder="Enter reason for license extension/renewal"></textarea>
+      <textarea id="renew-reason" required minlength="3" maxlength="1000" rows="3" placeholder="Enter reason for license extension"></textarea>
     </label>
-
     <label class="check-label">
-      <input id="renew-confirm" type="checkbox" required> I confirm renewal for this license.
+      <input id="renew-confirm" type="checkbox" required>
+      <span>I confirm renewal for this license.</span>
     </label>
-
     <p id="renew-error" class="notice error" style="display:none;"></p>
-
     <div class="dialog-buttons">
       <button id="renew-cancel" type="button" class="secondary">Cancel</button>
-      <button id="renew-submit" type="submit"><svg class="icon"><use href="#i-renew"/></svg>Renew License</button>
+      <button id="renew-submit" type="submit" class="primary"><svg class="icon"><use href="#i-renew"/></svg>Renew License</button>
     </div>
   </form>
 </dialog>
@@ -267,16 +502,13 @@
       </div>
       <button type="button" class="icon-button" aria-label="Cancel" onclick="document.getElementById('edit-license-cancel').click()"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
-
-    <div class="issued-details-grid" style="margin-bottom: 16px;">
+    <div class="issued-details-grid">
       <div><span>License ID</span><span id="edit-license-id" class="mono">—</span></div>
       <div><span>Current Status</span><span id="edit-license-status" class="badge neutral">—</span></div>
     </div>
-
     <label for="edit-customer-name">Customer Name <span class="required">*</span>
       <input id="edit-customer-name" type="text" maxlength="200" required>
     </label>
-
     <div class="form-row">
       <label for="edit-max-devices">Maximum Devices <span class="required">*</span>
         <input id="edit-max-devices" type="number" min="1" max="1000" required>
@@ -285,20 +517,17 @@
         <input id="edit-expiry-date" type="date" required>
       </label>
     </div>
-
-    <label for="edit-license-reason">Internal Notes / Reason <span class="required">*</span>
-      <textarea id="edit-license-reason" required minlength="3" maxlength="1000" rows="3" placeholder="Enter reason for modifying license parameters"></textarea>
+    <label for="edit-license-reason">Reason <span class="required">*</span>
+      <textarea id="edit-license-reason" required minlength="3" maxlength="1000" rows="3" placeholder="Enter reason for configuration change"></textarea>
     </label>
-
     <label class="check-label">
-      <input id="edit-license-confirm" type="checkbox" required> Confirm configuration change
+      <input id="edit-license-confirm" type="checkbox" required>
+      <span>Confirm configuration change.</span>
     </label>
-
     <p id="edit-license-error" class="notice error" style="display:none;"></p>
-
     <div class="dialog-buttons">
       <button id="edit-license-cancel" type="button" class="secondary">Cancel</button>
-      <button id="edit-license-submit" type="submit"><svg class="icon"><use href="#i-edit"/></svg>Save Changes</button>
+      <button id="edit-license-submit" type="submit" class="primary"><svg class="icon"><use href="#i-edit"/></svg>Save Changes</button>
     </div>
   </form>
 </dialog>
@@ -312,30 +541,25 @@
       </div>
       <button type="button" class="icon-button" aria-label="Cancel" onclick="document.getElementById('archive-cancel').click()"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
-
-    <div class="key-warning" style="margin-top: 0;">
+    <div class="key-warning">
       <svg class="icon"><use href="#i-alert"/></svg>
       <div>
-        <strong>Critical Archiving Warning</strong>
-        <p>Archived licenses cannot be used for new activations, but historical associations are retained.</p>
+        <strong>Archive License</strong>
+        <p>Archived licenses cannot be used for new activations, while historical audit records are retained.</p>
       </div>
     </div>
-
-    <div class="issued-details-grid" style="margin: 16px 0;">
-      <div><span>License ID</span><span id="archive-license-id" class="mono">—</span><span id="archive-license" class="mono" style="display:none;"></span></div>
-      <div><span>Customer</span><strong id="archive-customer-name">—</strong><strong id="archive-customer" style="display:none;"></strong></div>
+    <div class="issued-details-grid">
+      <div><span>License ID</span><span id="archive-license-id" class="mono">—</span></div>
+      <div><span>Customer</span><strong id="archive-customer-name">—</strong></div>
     </div>
-
     <label for="archive-reason">Reason for archiving <span class="required">*</span>
       <textarea id="archive-reason" required minlength="3" maxlength="1000" rows="3" placeholder="Reason for archiving this license"></textarea>
     </label>
-
     <label class="check-label">
-      <input id="archive-confirm" type="checkbox" required> I confirm archiving this license.
+      <input id="archive-confirm" type="checkbox" required>
+      <span>I confirm archiving this license.</span>
     </label>
-
     <p id="archive-error" class="notice error" style="display:none;"></p>
-
     <div class="dialog-buttons">
       <button id="archive-cancel" type="button" class="secondary">Cancel</button>
       <button id="archive-submit" type="submit" class="danger"><svg class="icon"><use href="#i-archive"/></svg>Archive License</button>
@@ -343,57 +567,34 @@
   </form>
 </dialog>
 
-<dialog id="license-history-dialog" aria-labelledby="license-history-title">
-  <div class="dialog-heading">
-    <div>
-      <p class="eyebrow">LICENSE AUDIT TRAIL</p>
-      <h2 id="license-history-title">License Audit History</h2>
-    </div>
-    <button id="license-history-close" type="button" class="icon-button" aria-label="Close history"><svg class="icon"><use href="#i-close"/></svg></button>
-  </div>
-  <div class="history-header" style="margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--line);">
-    <strong id="license-history-customer" style="display: block; font-size: 15px; color: #fff;">—</strong>
-    <p id="license-history-id" class="mono" style="font-size: 12px; color: var(--soft); margin-top: 4px;">—</p>
-  </div>
-  <div id="license-history" class="audit-list"></div>
-  <div class="dialog-buttons" style="margin-top: 20px;">
-    <button type="button" class="secondary" onclick="document.getElementById('license-history-dialog').close()">Close</button>
-  </div>
-</dialog>
-
 <dialog id="unlink-device-dialog" class="action-modal" aria-labelledby="unlink-dialog-title">
   <form id="unlink-device-form">
     <div class="dialog-heading">
       <div>
-        <p class="eyebrow">DEVICE AUTHORIZATION</p>
+        <p class="eyebrow">WORKSTATION AUTHORIZATION</p>
         <h2 id="unlink-dialog-title">Unlink Device from License</h2>
       </div>
       <button type="button" class="icon-button" aria-label="Cancel" onclick="document.getElementById('unlink-cancel').click()"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
-
-    <div class="key-warning" style="margin-top: 0;">
+    <div class="key-warning">
       <svg class="icon"><use href="#i-alert"/></svg>
       <div>
         <strong>Device Unlink Warning</strong>
-        <p>Unlinking frees 1 device seat on the customer license and revokes current desktop access at next validation.</p>
+        <p>Unlinking frees 1 workstation seat on this license and revokes desktop access on next validation.</p>
       </div>
     </div>
-
-    <div class="issued-details-grid" style="margin: 16px 0;">
-      <div><span>Device ID</span><span id="unlink-device-id" class="mono">—</span><span id="unlink-device" class="mono" style="display:none;"></span></div>
-      <div><span>Customer / License</span><strong id="unlink-customer">—</strong><span id="unlink-license" class="mono" style="display:none;"></span></div>
+    <div class="issued-details-grid">
+      <div><span>Device ID</span><span id="unlink-device-id" class="mono">—</span></div>
+      <div><span>Customer / License</span><strong id="unlink-customer">—</strong></div>
     </div>
-
-    <label for="unlink-reason">Reason for unlinking device <span class="required">*</span>
+    <label for="unlink-reason">Reason for unlinking <span class="required">*</span>
       <textarea id="unlink-reason" required minlength="3" maxlength="1000" rows="3" placeholder="Reason for unlinking device"></textarea>
     </label>
-
     <label class="check-label">
-      <input id="unlink-confirm" type="checkbox" required> Confirm unlinking this device.
+      <input id="unlink-confirm" type="checkbox" required>
+      <span>Confirm unlinking this device.</span>
     </label>
-
     <p id="unlink-error" class="notice error" style="display:none;"></p>
-
     <div class="dialog-buttons">
       <button id="unlink-cancel" type="button" class="secondary">Cancel</button>
       <button id="unlink-submit" type="submit" class="danger"><svg class="icon"><use href="#i-unlink"/></svg>Unlink Device</button>
@@ -410,30 +611,25 @@
       </div>
       <button type="button" class="icon-button" aria-label="Cancel" onclick="document.getElementById('delete-device-cancel').click()"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
-
-    <div class="key-warning" style="margin-top: 0;">
+    <div class="key-warning">
       <svg class="icon"><use href="#i-alert"/></svg>
       <div>
-        <strong>Permanent Deletion Warning</strong>
-        <p>This permanently removes this registered device from the licensing registry. Associated installation alerts will also be cleared.</p>
+        <strong>Permanent Deletion</strong>
+        <p>Removes this workstation from the licensing registry and clears its installation alert.</p>
       </div>
     </div>
-
-    <div class="issued-details-grid" style="margin: 16px 0;">
+    <div class="issued-details-grid">
       <div><span>Device ID</span><span id="delete-device-id" class="mono">—</span></div>
       <div><span>Customer / License</span><strong id="delete-device-customer">—</strong></div>
     </div>
-
-    <label for="delete-device-reason">Reason for deleting device <span class="required">*</span>
-      <textarea id="delete-device-reason" required minlength="3" maxlength="1000" rows="3" placeholder="Reason for deleting this device registration"></textarea>
+    <label for="delete-device-reason">Reason for deletion <span class="required">*</span>
+      <textarea id="delete-device-reason" required minlength="3" maxlength="1000" rows="3" placeholder="Reason for deleting device registration"></textarea>
     </label>
-
     <label class="check-label">
-      <input id="delete-device-confirm" type="checkbox" required> I confirm permanently deleting this device record.
+      <input id="delete-device-confirm" type="checkbox" required>
+      <span>I confirm permanently deleting this device record.</span>
     </label>
-
     <p id="delete-device-error" class="notice error" style="display:none;"></p>
-
     <div class="dialog-buttons">
       <button id="delete-device-cancel" type="button" class="secondary">Cancel</button>
       <button id="delete-device-submit" type="submit" class="danger"><svg class="icon"><use href="#i-close"/></svg>Delete Device</button>
@@ -450,37 +646,22 @@
       </div>
       <button type="button" class="icon-button" aria-label="Cancel" onclick="document.getElementById('assign-device-cancel').click()"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
-
-    <div class="key-warning" style="margin-top: 0;">
-      <svg class="icon"><use href="#i-shield"/></svg>
-      <div>
-        <strong>Direct Computer Authorization</strong>
-        <p>Paste the Computer Device ID copied from the desktop app, and select the customer's active license to authorize it.</p>
-      </div>
-    </div>
-
-    <label for="assign-device-id-input" style="margin-top: 14px;">Computer Device ID <span class="required">*</span>
-      <input id="assign-device-id-input" type="text" required placeholder="Paste Computer Device ID (e.g. 5374fabf-54aa-4402-b89a-59ccf1b34e83)" style="width: 100%; font-family: monospace; padding: 10px; background: #000; border: 1px solid var(--line); border-radius: 6px; color: #fff; margin-top: 6px;">
+    <label for="assign-device-id-input">Computer Device ID <span class="required">*</span>
+      <input id="assign-device-id-input" type="text" required class="mono" placeholder="Paste Computer Device ID (UUID)">
     </label>
-    <span id="assign-device-id" style="display:none;"></span>
-
-    <div class="issued-details-grid" style="margin: 10px 0 16px;">
-      <div><span>Authorization Mode</span><strong id="assign-device-status">Direct Authorization</strong></div>
+    <div class="issued-details-grid">
+      <div><span>Mode</span><strong id="assign-device-status">Direct Authorization</strong></div>
       <div><span>Device IP</span><strong id="assign-device-ip">—</strong></div>
     </div>
-
-    <label for="assign-device-license-select">Select Customer License <span class="required">*</span>
-      <select id="assign-device-license-select" required style="width: 100%; padding: 10px; background: #000; border: 1px solid var(--line); border-radius: 6px; color: #fff; margin-top: 6px;">
+    <label for="assign-device-license-select">Customer License <span class="required">*</span>
+      <select id="assign-device-license-select" required>
         <option value="">Loading active licenses…</option>
       </select>
     </label>
-
-    <label for="assign-device-reason" style="margin-top: 14px;">Reason / Notes (optional)
+    <label for="assign-device-reason">Reason / Notes <span class="optional">(optional)</span>
       <textarea id="assign-device-reason" maxlength="1000" rows="2" placeholder="e.g. Authorized customer workstation"></textarea>
     </label>
-
     <p id="assign-device-error" class="notice error" style="display:none;"></p>
-
     <div class="dialog-buttons">
       <button id="assign-device-cancel" type="button" class="secondary">Cancel</button>
       <button id="assign-device-submit" type="submit" class="primary"><svg class="icon"><use href="#i-shield"/></svg>Authorize Workstation</button>
@@ -497,30 +678,25 @@
       </div>
       <button type="button" class="icon-button" aria-label="Cancel" onclick="document.getElementById('regenerate-key-cancel').click()"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
-
-    <div class="key-warning" style="margin-top: 0;">
+    <div class="key-warning">
       <svg class="icon"><use href="#i-alert"/></svg>
       <div>
-        <strong>Key Replacement Warning</strong>
-        <p>Generating a new activation key replaces the previous key for new device activations. Already authorized devices remain active.</p>
+        <strong>Key Replacement</strong>
+        <p>Generating a new activation key replaces the previous key for new activations; already authorized devices stay active.</p>
       </div>
     </div>
-
-    <div class="issued-details-grid" style="margin: 16px 0;">
+    <div class="issued-details-grid">
       <div><span>License ID</span><span id="regenerate-key-license-id" class="mono">—</span></div>
       <div><span>Customer</span><strong id="regenerate-key-customer-name">—</strong></div>
     </div>
-
     <label for="regenerate-key-reason">Reason for generating new key <span class="required">*</span>
-      <textarea id="regenerate-key-reason" required minlength="3" maxlength="1000" rows="2" placeholder="e.g. Customer requested key replacement for new computer"></textarea>
+      <textarea id="regenerate-key-reason" required minlength="3" maxlength="1000" rows="2" placeholder="e.g. Key replacement requested"></textarea>
     </label>
-
     <label class="check-label">
-      <input id="regenerate-key-confirm" type="checkbox" required> Confirm generating a new activation key.
+      <input id="regenerate-key-confirm" type="checkbox" required>
+      <span>Confirm generating a new activation key.</span>
     </label>
-
     <p id="regenerate-key-error" class="notice error" style="display:none;"></p>
-
     <div class="dialog-buttons">
       <button id="regenerate-key-cancel" type="button" class="secondary">Cancel</button>
       <button id="regenerate-key-submit" type="submit" class="primary"><svg class="icon"><use href="#i-renew"/></svg>Generate New Key</button>
@@ -528,21 +704,6 @@
   </form>
 </dialog>
 
-<dialog id="mobile-audit-dialog" class="detail-drawer" aria-labelledby="mobile-audit-title">
-  <div class="dialog-heading">
-    <div>
-      <p id="mobile-audit-eyebrow" class="eyebrow">MOBILE SECURITY AUDIT</p>
-      <h2 id="mobile-audit-title">Location &amp; Bill Share Audit</h2>
-    </div>
-    <button id="mobile-audit-close" type="button" class="icon-button" aria-label="Close mobile audit"><svg class="icon"><use href="#i-close"/></svg></button>
-  </div>
-  <p id="mobile-audit-sub" class="mono detail-note"></p>
-  <div class="mobile-audit-tabs">
-    <button id="mobile-tab-locations" type="button" class="secondary">Location History (50)</button>
-    <button id="mobile-tab-shares" type="button" class="secondary">Bill Share Log (50)</button>
-  </div>
-  <div id="mobile-audit-body" class="audit-list"></div>
-</dialog>
-
-<script type="module" src="/admin/assets/dashboard.js?v=2.9.2"></script>
-</body></html>
+<script type="module" src="/admin/assets/dashboard.js?v=3.0.0"></script>
+</body>
+</html>

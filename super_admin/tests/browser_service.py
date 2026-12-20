@@ -30,7 +30,7 @@ def main():
     assert test["client"].validate(activation_key=test["activation"]).allowed
     if os.environ.get("SUPER_ADMIN_BROWSER_FLEET") == "1":
         # Synthetic licensing records only, inside the guarded disposable test schema.
-        from license_server.models import Alert, Customer, Device, License
+        from license_server.models import Alert, BillShareLog, Customer, Device, DeviceLocationLog, License, MobileDevice
         from license_server.security import digest
         with test["app"].state.sessions() as session:
             for index in range(25):
@@ -50,6 +50,37 @@ def main():
                 session.flush()
                 session.add(Alert(id=str(uuid.uuid4()),device_id=device_id,created_at=test["clock"].now(),
                     acknowledged_at=None if index % 4 == 0 else test["clock"].now()))
+                if index == 1:
+                    mob_id = str(uuid.uuid4())
+                    session.add(MobileDevice(
+                        id=mob_id, license_id=license_id, device_name="Owner Galaxy S24",
+                        device_model="SM-S921B", manufacturer="Samsung", platform="android",
+                        os_version="15", app_version="1.2.1", app_build="14",
+                        install_id="browser-inst-1", fingerprint_hash="a" * 64,
+                        token_hash=digest("browser-mob-tok", test["settings"].pepper),
+                        status="approved", status_reason="Approved on desktop",
+                        created_at=test["clock"].now()-timedelta(hours=2),
+                        first_seen=test["clock"].now()-timedelta(hours=2),
+                        connect_count=2,
+                        approved_at=test["clock"].now()-timedelta(hours=1),
+                        last_seen=test["clock"].now()-timedelta(minutes=2),
+                        ip_address="192.168.1.42", last_ip="192.168.1.42",
+                        last_lat=19.3919, last_lng=74.6487, location_accuracy_m=12.0,
+                        location_at=test["clock"].now()-timedelta(minutes=2),
+                        location_sharing="granted",
+                    ))
+                    session.flush()
+                    session.add(DeviceLocationLog(
+                        id=str(uuid.uuid4()), mobile_device_id=mob_id, license_id=license_id,
+                        lat=19.3919, lng=74.6487, accuracy_m=12.0, ip_address="192.168.1.42",
+                        source="open", recorded_at=test["clock"].now()-timedelta(minutes=2),
+                    ))
+                    session.add(BillShareLog(
+                        id=str(uuid.uuid4()), license_id=license_id, mobile_device_id=mob_id,
+                        bill_id="101", bill_no="INV-101", amount=1250.50, share_type="pdf_share",
+                        device_name="Owner Galaxy S24", device_model="SM-S921B",
+                        shared_at=test["clock"].now()-timedelta(minutes=1),
+                    ))
             session.commit()
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Super Admin loopback test")])

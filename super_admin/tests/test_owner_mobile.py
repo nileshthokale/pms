@@ -1081,3 +1081,68 @@ def test_polling_last_seen_write_throttle_60s(activated):
         t_after = utc(session.get(MobileDevice, mob_id).last_seen)
         assert t_after > t0
 
+
+def test_admin_unified_license_inspect_and_audit_filters(activated):
+    """Verify GET /admin/licenses/{license_id}/inspect aggregates everything and excludes view noise."""
+    env = activated
+    desk_hdrs = _desktop_headers(env["client"])
+    admin_hdrs = admin_login(env)
+
+    # Connect & approve mobile with location + log a bill share
+    con = env["api"].post(
+        "/owner/connect",
+        json={
+            "license_key": env["activation"],
+            "device_name": "OnePlus 12",
+            "device_model": "CPH2573",
+            "manufacturer": "OnePlus",
+            "platform": "android",
+            "os_version": "15",
+            "app_version": "1.2.1",
+            "install_id": "inspect-inst-1",
+            "lat": 18.5204,
+            "lng": 73.8567,
+            "accuracy_m": 9.0,
+        },
+    ).json()
+    mob_id, mob_tok = con["device_id"], con["mobile_token"]
+    assert env["api"].post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+    assert env["api"].post("/owner/desktop/sync", headers=desk_hdrs, json=_sample_snapshot()).status_code == 200
+    assert env["api"].post(
+        "/owner/bill-share-log",
+        headers={"Authorization": f"Bearer {mob_tok}"},
+        json={"bill_id": 77, "bill_no": "INV-077", "amount": 850.0, "share_type": "pdf_share"},
+    ).status_code == 200
+
+    # Unauthenticated inspect rejected; missing UUID -> 404
+    env["api"].cookies.clear()
+    assert env["api"].get(f"/admin/licenses/{env['license_id']}/inspect").status_code == 401
+    admin_login(env)
+    assert env["api"].get(f"/admin/licenses/{uuid.uuid4()}/inspect").status_code == 404
+
+    ins = env["api"].get(f"/admin/licenses/{env['license_id']}/inspect")
+    assert ins.status_code == 200
+    body = ins.json()
+    assert body["license"]["license_id"] == env["license_id"]
+    assert body["license"]["authorized_devices"] == 1
+    assert body["license"]["mobile_authorized_count"] == 1
+    assert len(body["desktop_devices"]) == 1
+    assert len(body["mobile_devices"]) == 1
+    assert body["mobile_devices"][0]["manufacturer"] == "OnePlus"
+    assert len(body["locations"]) == 1
+    assert body["locations"][0]["maps_url"].startswith("https://www.google.com/maps?q=18.520400,73.856700")
+    assert len(body["shares"]) == 1 and body["shares"][0]["bill_no"] == "INV-077"
+    assert len(body["history"]) >= 2
+    assert not any(str(h["event"]).endswith("_viewed") for h in body["history"])
+
+    # Audit endpoint supports hide_views=true & category filtering cleanly
+    noisy_audit = env["api"].get("/admin/audit").json()
+    assert any(str(a["event"]).endswith("_viewed") for a in noisy_audit)
+    clean_audit = env["api"].get("/admin/audit?hide_views=true").json()
+    assert not any(str(a["event"]).endswith("_viewed") for a in clean_audit)
+
+    # Summary exposes matching totals
+    summary = env["api"].get("/admin/summary").json()
+    assert summary["total_licenses"] == 1
+    assert summary["mobile_total"] == 1
+

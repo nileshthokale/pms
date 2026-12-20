@@ -1,20 +1,87 @@
-// Licensing presentation and API orchestration. The optional 3D renderer lives in network.js.
+// Super Admin Licensing Control Center — Unified Inspect Architecture
 const el = id => document.getElementById(id);
-const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-const pageSize = 20, networkLimit = 24;
-let csrf = '', offset = 0, licenseOffset = 0, mobileOffset = 0, pending = null, historyDevice = '', historyOffset = 0;
-let pendingRenew = null, pendingEdit = null, pendingArchive = null, pendingUnlink = null;
-let pendingDeleteDevice = null, pendingAssignDevice = null, pendingRegenerateKey = null;
-let renewTargetDate = null, renewExtensionDays = 30;
-const formatDateInput = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-let refreshVersion = 0, lastSync = null, scene, sceneLoading = false, sceneVisible = false;
-let networkDevices = [], selectedDevice = '', motionPaused = reducedMotion.matches, detailVersion = 0, usingFallback = false;
-const counters = new Map();
+const PAGE_SIZE = 20;
+const POLL_INTERVAL = 30000;
+const BASE_RETRY_DELAY = 2000;
+const MAX_RETRIES = 5;
 
-const stamp = value => value ? new Date(value).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : 'Not recorded';
-const stampExact = value => value ? new Date(value).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'medium'}) : 'Not recorded';
+let csrf = '';
+let currentView = 'overview';
+let licenseOffset = 0;
+let deviceOffset = 0;
+let mobileOffset = 0;
+let pollTimer = null;
+let retryCount = 0;
+let consecutiveFailures = 0;
+let isRefreshing = false;
+let queuedRefresh = false;
+let refreshVersion = 0;
+let lastSync = null;
+let lastServerTime = null;
+let heartbeatThreshold = 900;
+let recentThreshold = 86400;
+let lastDashboardData = null;
+
+// Inspect state
+let inspectState = {
+  open: false,
+  mode: 'license', // 'license' | 'unlinked_device'
+  licenseId: null,
+  deviceId: null,
+  focusDeviceId: null,
+  focusMobileId: null,
+  tab: 'overview',
+  originView: 'overview',
+  data: null,
+  selectedDesktopId: null,
+  locationFilterMobileId: 'all',
+  historyFilterCategory: 'all',
+  version: 0,
+};
+
+// Pending modal targets
+let pending = null;
+let pendingRenew = null;
+let pendingEdit = null;
+let pendingArchive = null;
+let pendingUnlink = null;
+let pendingDeleteDevice = null;
+let pendingAssignDevice = null;
+let pendingRegenerateKey = null;
+let renewTargetDate = null;
+let renewExtensionDays = 30;
+
+const VIEW_META_INFO = {
+  overview: 'Overview',
+  licenses: 'Customers & Licenses',
+  devices: 'Devices',
+  audit: 'Audit Trail',
+};
+
+const pad2 = n => String(n).padStart(2, '0');
+const formatDateInput = d => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+
+function friendly(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replaceAll('_', ' ')
+    .replace(/^\w/, c => c.toUpperCase());
+}
+
+function stamp(value) {
+  return value
+    ? new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+    : 'Not recorded';
+}
+
+function stampExact(value) {
+  return value
+    ? new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
+    : 'Not recorded';
+}
+
 function timeAgo(date, ref = new Date()) {
-  if (!date) return '';
+  if (!date) return '—';
   const sec = Math.floor((new Date(ref).getTime() - new Date(date).getTime()) / 1000);
   if (sec < 0) return 'just now';
   if (sec < 60) return `${sec}s ago`;
@@ -25,432 +92,75 @@ function timeAgo(date, ref = new Date()) {
   return `${Math.floor(hr / 24)}d ago`;
 }
 
-let heartbeatThreshold = 900, recentThreshold = 86400, lastServerTime = null;
-
-function getDeviceActivity(d, refTime = lastServerTime || new Date(), hbSec = heartbeatThreshold, rcSec = recentThreshold) {
-  if (d.activity_status === 'online' || d.activity === 'online') {
-    return { status: 'Online*', dot: 'green', detail: 'Recent heartbeat' };
-  }
-  if (d.activity_status === 'recently_online' || d.activity === 'recently_online') {
-    return { status: 'Recently online', dot: 'amber', detail: `Heartbeat ${timeAgo(d.last_seen, refTime)}` };
-  }
-  if (d.activity_status === 'offline' || d.activity === 'offline') {
-    return { status: 'Offline', dot: 'muted', detail: 'Outside heartbeat threshold' };
-  }
-  if (!d.last_seen) return { status: 'Offline', dot: 'muted', detail: 'Never recorded' };
-  const lastMs = new Date(d.last_seen).getTime();
-  const refMs = new Date(refTime).getTime();
-  const diffSec = Math.max(0, (refMs - lastMs) / 1000);
-  if (d.online || diffSec <= hbSec) {
-    return { status: 'Online*', dot: 'green', detail: 'Recent heartbeat' };
-  }
-  if (diffSec <= rcSec) {
-    return { status: 'Recently online', dot: 'amber', detail: `Heartbeat ${timeAgo(d.last_seen, refTime)}` };
-  }
-  return { status: 'Offline', dot: 'muted', detail: 'Outside heartbeat threshold' };
+function expiryCountdown(expiresAt, status, ref = new Date()) {
+  if (status === 'REVOKED') return 'Revoked';
+  if (status === 'ARCHIVED') return 'Archived';
+  if (!expiresAt) return '—';
+  const diffDays = Math.ceil((new Date(expiresAt).getTime() - new Date(ref).getTime()) / 86400000);
+  if (diffDays < 0) return `Expired ${Math.abs(diffDays)}d ago`;
+  if (diffDays === 0) return 'Expires today';
+  return `Expires in ${diffDays}d`;
 }
 
-const friendly = value => value.toLowerCase().replaceAll('_', ' ').replace(/^\w/, c => c.toUpperCase());
+function truncateId(id, len = 10) {
+  const str = String(id || '');
+  if (!str) return '—';
+  return str.length > len ? `${str.slice(0, len)}…` : str;
+}
+
 function node(tag, text, cls) {
   const item = document.createElement(tag);
   if (text != null) item.textContent = text;
   if (cls) item.className = cls;
   return item;
 }
+
 function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.classList.add('icon'); svg.setAttribute('aria-hidden', 'true');
-  const use = document.createElementNS(svg.namespaceURI, 'use'); use.setAttribute('href', '#i-' + name); svg.append(use); return svg;
+  svg.classList.add('icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS(svg.namespaceURI, 'use');
+  use.setAttribute('href', '#i-' + name);
+  svg.append(use);
+  return svg;
 }
+
 function button(text, onClick, cls = 'secondary') {
-  const b = node('button', text, cls); b.type = 'button'; b.onclick = onClick; return b;
-}
-function badge(status) {return node('span', friendly(status), 'badge ' + status);}
-function deviceColor(d) {
-  if (d.effective_status === 'REVOKED') return 'red';
-  if (d.detection === 'NEW') return 'amber';
-  return getDeviceActivity(d).dot;
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = cls;
+  if (text != null) b.textContent = text;
+  if (onClick) b.onclick = onClick;
+  return b;
 }
 
-async function api(path, body, signal) {
-  const timeout = AbortSignal.timeout(15000);
-  let response;
-  try {
-    response = await fetch('/admin' + path, {
-      method: body === undefined ? 'GET' : 'POST',
-      credentials: 'same-origin',
-      headers: body === undefined ? {} : {'Content-Type':'application/json','X-CSRF-Token':csrf},
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout
-    });
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    throw new Error(body === undefined ? 'The licensing API could not be reached. Displayed records may be outdated. Refresh to retry.' : 'The request could not be confirmed. Refresh to check the recorded status before retrying.');
-  }
-  if (response.status === 401) {location.assign('/admin/sign-in'); throw new Error('Please sign in.');}
-  const text = await response.text();
-  let data = null;
-  if (text && text.trim()) {
+function badge(status, labelOverride = null) {
+  const raw = String(status || 'unknown');
+  return node('span', labelOverride || friendly(raw), 'badge ' + raw);
+}
+
+function copyControl(fullText, shortLen = 10) {
+  const wrap = node('span', null, 'id-copy-wrap');
+  const span = node('span', truncateId(fullText, shortLen), 'id-trunc mono');
+  span.title = fullText;
+  const copyBtn = node('button', null, 'copy-mini-btn');
+  copyBtn.type = 'button';
+  copyBtn.title = 'Copy full ID';
+  copyBtn.setAttribute('aria-label', 'Copy ID');
+  copyBtn.append(icon('copy'), node('span', 'Copy'));
+  copyBtn.onclick = async e => {
+    e.stopPropagation();
     try {
-      data = JSON.parse(text);
+      await navigator.clipboard.writeText(fullText);
+      const lbl = copyBtn.querySelector('span');
+      if (lbl) lbl.textContent = 'Copied';
+      setTimeout(() => { if (lbl) lbl.textContent = 'Copy'; }, 1600);
     } catch {
-      if (!response.ok) {
-        const clean = text.replace(/<[^>]*>/g, '').trim();
-        throw new Error(clean ? (clean.length > 150 ? clean.slice(0, 150) + '…' : clean) : `Server error (${response.status})`);
-      }
-      data = { message: text };
+      prompt('Copy ID:', fullText);
     }
-  } else {
-    data = { ok: response.ok };
-  }
-  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'The action could not be completed.');
-  return data;
-}
-
-function connection(state, label) {el('connection').className = 'connection ' + state; el('connection-label').textContent = label;}
-function emptyRow(target, columns, text) {const row = node('tr'), cell = node('td', text, 'empty'); cell.colSpan = columns; row.append(cell); target.replaceChildren(row);}
-function pager(prefix, current, length, total) {
-  el(prefix + 'page').textContent = total ? `${current + 1}–${current + length} of ${total}` : 'No records';
-  el(prefix + 'previous').disabled = current === 0;
-  el(prefix + 'next').disabled = current + length >= total;
-}
-
-const stats = [
-  ['total','Registered devices','Installation inventory','device','',null],
-  ['online','Online devices','Within heartbeat threshold','signal','green-card','total'],
-  ['offline','Offline devices','Outside heartbeat threshold','clock','gray-card','total'],
-  ['new_alerts','New installation alerts','Awaiting acknowledgement','alert','amber-card','total'],
-  ['active_licenses','Active licenses','Current software access','shield','green-card',null],
-  ['revoked_licenses','Revoked licenses','License access disabled','shield','red-card',null],
-  ['revoked','Revoked devices','Device access disabled','device','red-card','total']
-];
-
-for (const [key,label,sub,glyph,cls] of stats) {
-  const card = node('article', null, 'card loading ' + cls), top = node('div', null, 'card-top');
-  const object = node('span', null, 'stat-icon'); object.append(icon(glyph));
-  const graphic = node('span', null, 'stat-mini'); graphic.setAttribute('aria-hidden','true');
-  for (let i=0;i<4;i++) graphic.append(node('i'));
-  top.append(object, graphic); const value = node('div', '—', 'stat-value');
-  card.append(top, value, node('span',label,'stat-label'), node('span',sub,'stat-sub'));
-  el('summary').append(card); counters.set(key,{card,value,graphic,number:null,frame:0});
-  card.addEventListener('pointermove', event => {
-    if (reducedMotion.matches || event.pointerType !== 'mouse') return;
-    const rect = card.getBoundingClientRect(), x = (event.clientX-rect.left)/rect.width, y = (event.clientY-rect.top)/rect.height;
-    card.style.setProperty('--tilt-x', `${(0.5-y)*2}deg`); card.style.setProperty('--tilt-y', `${(x-.5)*3}deg`);
-  });
-  card.addEventListener('pointerleave', () => {card.style.setProperty('--tilt-x','0deg');card.style.setProperty('--tilt-y','0deg');});
-}
-
-function renderSummary(data) {
-  for (const [key,label,,, ,denominator] of stats) {
-    const c = counters.get(key), next = data[key], previous = c.number;
-    cancelAnimationFrame(c.frame); c.card.classList.remove('loading'); c.card.setAttribute('aria-label',`${label}: ${next}`);
-    c.number = next;
-    const base = denominator ? data[denominator] : key.includes('licenses') ? data.active_licenses + data.revoked_licenses : data.total;
-    const ratio = base ? Math.min(1,next/base) : 0;
-    c.graphic.title = `${next} of ${base} in the displayed status counts`;
-    [...c.graphic.children].forEach((bar,i) => {bar.style.height = `${Math.max(2,22*Math.min(1,Math.max(0,ratio*4-i)))}px`;});
-    if (previous == null || previous === next || reducedMotion.matches) {c.value.textContent = next.toLocaleString();continue;}
-    const start = performance.now();
-    const tick = time => {const t = Math.min(1,(time-start)/600);c.value.textContent = Math.round(previous+(next-previous)*(1-(1-t)**3)).toLocaleString();if(t<1)c.frame=requestAnimationFrame(tick);};
-    c.frame = requestAnimationFrame(tick);
-  }
-  el('summary').setAttribute('aria-busy','false'); el('nav-devices').textContent = data.total; el('nav-alerts').textContent = data.new_alerts;
-}
-
-function renderDevices(data) {
-  const target = el('devices'); target.replaceChildren();
-  const refTime = data.server_time ? new Date(data.server_time) : (lastServerTime ? new Date(lastServerTime) : new Date());
-  const hbSec = data.heartbeat_threshold_seconds || heartbeatThreshold;
-  const rcSec = recentThreshold;
-
-  for (const d of data.devices) {
-    const row = node('tr'); row.dataset.deviceId = d.device_id;
-    const info = d.device_info || {};
-    const os = info.os || {};
-    const hw = info.hardware || {};
-    const net = info.network || {};
-    const sec = info.security || {};
-    const sess = info.session || {};
-    const pos = info.pos_peripherals || {};
-    const integrity = info.integrity || {};
-    const db = info.database || {};
-    const diag = info.diagnostics || {};
-    const store = info.store_activity || {};
-
-    // 1. Workstation & OS
-    const c1 = node('td', null, 'col-workstation');
-    const custTitle = node('strong', d.customer || 'Unassociated Workstation', 'workstation-cust-name');
-    const osName = os.product_name || (os.system ? `${os.system} ${os.release || ''}` : '');
-    const osLabel = node('div', osName ? `🪟 ${osName}` : `App v${d.app_version || '1.0.0'}`, 'workstation-os-label');
-    const idRow = node('div', null, 'id-copy-row');
-    const idSpan = node('span', d.device_id.slice(0, 8) + '…', 'mono small-id');
-    const copyBtn = button('Copy', async (e) => {
-      e.stopPropagation();
-      try {
-        await navigator.clipboard.writeText(d.device_id);
-        copyBtn.textContent = '✓';
-        setTimeout(() => { if (copyBtn) copyBtn.textContent = 'Copy'; }, 2000);
-      } catch {
-        prompt('Device ID:', d.device_id);
-      }
-    }, 'mini-copy-btn');
-    idRow.append(idSpan, copyBtn);
-    c1.append(custTitle, osLabel, idRow);
-
-    // Anti-Piracy & Integrity Indicator in Workstation cell
-    if (integrity.is_vm != null || integrity.clock_rollback_detected) {
-      const antiPiracyRow = node('div', null, 'table-telemetry-row');
-      if (integrity.is_vm) {
-        const vmChip = node('span', `⚠️ VM: ${integrity.vm_hypervisor || 'Virtual'}`, 'table-pill pill-warn');
-        vmChip.title = 'Workstation detected running inside a Virtual Machine';
-        antiPiracyRow.append(vmChip);
-      } else if (integrity.is_vm === false) {
-        const pcChip = node('span', '🖥️ Physical', 'table-pill pill-subtle');
-        pcChip.title = 'Verified physical bare-metal hardware';
-        antiPiracyRow.append(pcChip);
-      }
-      if (integrity.clock_rollback_detected) {
-        const clkChip = node('span', '⚠️ Clock Alert', 'table-pill pill-danger');
-        clkChip.title = `Clock rollback or delta of ${integrity.clock_delta_seconds}s detected!`;
-        antiPiracyRow.append(clkChip);
-      }
-      c1.append(antiPiracyRow);
-    }
-    row.append(c1);
-
-    // 2. Customer & License
-    const c2 = node('td', null, 'col-license');
-    if (d.license_id) {
-      c2.append(
-        node('div', d.customer || 'Customer', 'license-cust-label'),
-        node('span', d.license_id.slice(0, 10) + '…', 'mono small-id')
-      );
-    } else {
-      c2.append(node('span', 'No License Assigned', 'badge neutral'));
-    }
-    row.append(c2);
-
-    // 3. Network & IP Address
-    const c3 = node('td', null, 'col-ip');
-    const ipStr = d.ip_address || net.primary_ipv4;
-    if (ipStr) {
-      const ipBadge = node('span', ipStr, 'badge ip-badge mono');
-      const hostLabel = node('small', net.hostname ? `Host: ${net.hostname}` : 'Primary Interface', 'sub-label');
-      c3.append(ipBadge, hostLabel);
-    } else {
-      c3.append(
-        node('span', 'No IP recorded', 'badge neutral mono'),
-        node('small', 'Pending heartbeat', 'sub-label muted')
-      );
-    }
-    row.append(c3);
-
-    // 4. Session / RDP
-    const c4 = node('td', null, 'col-session');
-    const sessType = sess.session_type || 'Console';
-    const isRdp = sessType === 'RDP';
-    const sessBadge = node('span', isRdp ? '⚠️ RDP Session' : '🖥️ Console', `badge ${isRdp ? 'rdp-badge' : 'console-badge'}`);
-    sessBadge.title = isRdp ? 'Active Remote Desktop Connection' : 'Local Physical Console';
-    const userName = sess.username ? `User: ${sess.username}` : 'Workstation User';
-    c4.append(sessBadge, node('small', userName, 'sub-label'));
-    if (diag.pending_reboot) {
-      const rebChip = node('span', '⚠️ Reboot Req', 'table-pill pill-warn');
-      rebChip.title = `Windows restart pending: ${(diag.pending_reboot_reasons || []).join(', ') || 'Pending updates'}`;
-      c4.append(rebChip);
-    }
-    row.append(c4);
-
-    // 5. Hardware Specs
-    const c5 = node('td', null, 'col-hardware');
-    if (hw.cpu?.logical_cores || hw.memory?.total_gb) {
-      const cpuTxt = hw.cpu?.logical_cores ? `${hw.cpu.logical_cores} vCPU` : 'CPU';
-      const ramTxt = hw.memory?.total_gb ? `${hw.memory.total_gb} GB RAM` : '';
-      const diskTxt = hw.disk?.free_gb ? `${hw.disk.free_gb} GB Free` : '';
-      c5.append(
-        node('div', `${cpuTxt}${ramTxt ? ' · ' + ramTxt : ''}`, 'hw-main-spec'),
-        node('small', diskTxt || 'Storage active', 'sub-label')
-      );
-    } else {
-      c5.append(
-        node('span', 'Specs pending', 'badge neutral'),
-        node('small', 'Run new EXE to report', 'sub-label muted')
-      );
-    }
-
-    // Telemetry pills: DB size, Low disk, POS printer
-    const hwTelemetryRow = node('div', null, 'table-telemetry-row');
-    if (db.db_size_mb != null) {
-      const dbPill = node('span', `💾 ${Math.round(db.db_size_mb)} MB DB`, 'table-pill pill-db');
-      dbPill.title = `Local SQLite Database size: ${db.db_size_mb} MB (${db.db_path || 'pharmacy.db'})`;
-      hwTelemetryRow.append(dbPill);
-    }
-    const isLowDisk = db.low_disk_warning === true || (db.disk_free_gb != null && db.disk_free_gb < 2) || (hw.disk?.free_gb != null && hw.disk.free_gb < 2);
-    if (isLowDisk) {
-      const diskWarn = node('span', '⚠️ Low Disk (<2GB)', 'table-pill pill-danger');
-      diskWarn.title = `Free disk space critical: ${db.disk_free_gb ?? hw.disk?.free_gb} GB remaining (<2 GB threshold)`;
-      hwTelemetryRow.append(diskWarn);
-    }
-    if (pos.has_receipt_printer) {
-      const printerChip = node('span', '🧾 POS Printer', 'table-pill pill-pos');
-      printerChip.title = `Receipt / POS printer detected: ${(pos.thermal_receipt_printers || []).join(', ') || pos.default_printer || 'Connected'}`;
-      hwTelemetryRow.append(printerChip);
-    }
-    if (hwTelemetryRow.children.length) {
-      c5.append(hwTelemetryRow);
-    }
-    row.append(c5);
-
-    // 6. Security Posture
-    const c6 = node('td', null, 'col-security');
-    const chipsWrap = node('div', null, 'table-security-chips');
-    if (sec.antivirus && sec.antivirus.length > 0) {
-      chipsWrap.append(node('span', `✓ ${sec.antivirus[0].name.replace('Windows ', '')}`, 'sec-mini-chip chip-ok'));
-    } else if (sec.antivirus !== undefined && sec.antivirus !== null) {
-      chipsWrap.append(node('span', 'No AV info', 'sec-mini-chip chip-neutral'));
-    }
-    if (sec.firewall_enabled === true) {
-      chipsWrap.append(node('span', '✓ Firewall', 'sec-mini-chip chip-firewall'));
-    }
-    if (sec.is_admin === true) {
-      chipsWrap.append(node('span', 'Admin', 'sec-mini-chip chip-admin'));
-    }
-    if (integrity.is_vm) {
-      chipsWrap.append(node('span', `⚠️ ${integrity.vm_hypervisor || 'VM'}`, 'sec-mini-chip chip-warn'));
-    } else if (integrity.is_vm === false) {
-      chipsWrap.append(node('span', '✓ Physical', 'sec-mini-chip chip-ok'));
-    }
-    if (integrity.clock_rollback_detected) {
-      chipsWrap.append(node('span', '⚠️ Clock Alert', 'sec-mini-chip chip-danger'));
-    }
-    if (!chipsWrap.children.length) {
-      chipsWrap.append(node('span', 'Not reported', 'sec-mini-chip chip-neutral'));
-    }
-    c6.append(chipsWrap);
-    row.append(c6);
-
-    // 7. Status & Activity
-    const c7 = node('td', null, 'col-status');
-    const act = getDeviceActivity(d, refTime, hbSec, rcSec);
-    const activity = node('div', null, 'activity-state');
-    activity.append(node('i', null, 'dot ' + act.dot), node('span', act.status, 'act-text'));
-    const lastSeenTxt = d.last_seen ? timeAgo(d.last_seen, refTime) : 'Never seen';
-    c7.append(badge(d.effective_status), activity, node('small', `Last: ${lastSeenTxt}`, 'sub-label'));
-
-    // Diagnostics RAM & Today's Store Activity
-    const statusTelemetryRow = node('div', null, 'table-telemetry-row');
-    if (diag.process_ram_mb != null) {
-      const ramPill = node('span', `⚡ ${Math.round(diag.process_ram_mb)} MB RAM`, 'table-pill pill-diag');
-      ramPill.title = `Process RAM (RSS): ${diag.process_ram_mb} MB (Uptime: ${diag.process_uptime_formatted || '—'})`;
-      statusTelemetryRow.append(ramPill);
-    }
-    if (store.invoices_today != null && store.invoices_today > 0) {
-      const invPill = node('span', `🧾 ${store.invoices_today} inv today`, 'table-pill pill-activity');
-      invPill.title = `Today's store sales: ${store.invoices_today} invoices generated (${store.active_store_hours || 'Active today'})`;
-      statusTelemetryRow.append(invPill);
-    }
-    if (statusTelemetryRow.children.length) {
-      c7.append(statusTelemetryRow);
-    }
-    if (store.active_store_hours) {
-      c7.append(node('small', `Store: ${store.active_store_hours}`, 'sub-label store-hours-label'));
-    }
-    row.append(c7);
-
-    // 8. Actions
-    const c8 = node('td', null, 'actions');
-    const actionBtns = node('div', null, 'action-cell-buttons');
-
-    // Primary INSPECT button to open the full drawer inspector
-    const inspectBtn = button('Inspect', () => showDevice(d.device_id), 'primary mini-inspect-btn');
-    actionBtns.append(inspectBtn);
-
-    actionBtns.append(button('History', () => showHistory(d.device_id)));
-    if (d.license_id) {
-      actionBtns.append(button('Unlink', () => openUnlinkDialog(d), 'danger'));
-    } else {
-      actionBtns.append(button('Assign License', () => openAssignDeviceDialog(d), 'primary'));
-    }
-    actionBtns.append(button(d.status === 'REVOKED' ? 'Reactivate' : 'Revoke', () => confirmAction('devices', d.device_id, d.status === 'REVOKED'), d.status === 'REVOKED' ? 'secondary' : 'danger'));
-    actionBtns.append(button('Delete', () => openDeleteDeviceDialog(d), 'danger'));
-    c8.append(actionBtns);
-    row.append(c8);
-
-    target.append(row);
-  }
-  if (!data.devices.length) emptyRow(target, 8, 'No devices match your search or filters.');
-  pager('', offset, data.devices.length, data.total); el('device-total').textContent = `${data.total.toLocaleString()} matching devices`;
-}
-
-function renderLicenses(data) {
-  const target = el('licenses'); target.replaceChildren();
-  for (const l of data.licenses) {
-    const row = node('tr'), customer = node('td');
-    const custBtn = button(l.customer, () => showLicense(l), 'text-button');
-    const idRow = node('div', null, 'id-copy-row');
-    const idSpan = node('span', l.license_id, 'mono small-id');
-    const copyBtn = button('Copy ID', async (e) => {
-      e.stopPropagation();
-      try {
-        await navigator.clipboard.writeText(l.license_id);
-        copyBtn.textContent = 'Copied!';
-        setTimeout(() => { if (copyBtn) copyBtn.textContent = 'Copy ID'; }, 2000);
-      } catch {
-        prompt('Copy this License ID:', l.license_id);
-      }
-    }, 'mini-copy-btn');
-    idRow.append(idSpan, copyBtn);
-    customer.append(custBtn, idRow);
-    row.append(customer);
-
-    const status = node('td');status.append(badge(l.status));
-    const expTd = node('td');
-    expTd.append(node('div', stamp(l.expires_at)));
-    if (l.expires_at) {
-      const daysLeft = Math.ceil((new Date(l.expires_at).getTime() - Date.now()) / (1000 * 60 * 60 * 24));
-      if (daysLeft < 0) {
-        expTd.append(node('span', 'Expired', 'badge danger-subtle'));
-      } else if (daysLeft <= 7) {
-        expTd.append(node('span', `${daysLeft}d remaining`, 'badge warning-subtle'));
-      } else {
-        expTd.append(node('span', `${daysLeft}d validity`, 'badge neutral-subtle'));
-      }
-    }
-    row.append(status, expTd);
-    const usage = node('td',null,'capacity'), label = node('div',null,'capacity-label'); label.append(node('span',`${l.authorized_devices} / ${l.max_devices}`),node('span','authorized'));
-    const track = node('div',null,'capacity-track'), fill = node('div',null,'capacity-fill');fill.style.width = `${Math.min(100,l.authorized_devices/l.max_devices*100)}%`;track.append(fill);usage.append(label,track);
-    const mobApproved = l.mobile_authorized_count ?? 0;
-    const mobLimit = l.mobile_limit ?? 2;
-    const mobPending = l.mobile_pending_count ?? 0;
-    const mobRow = node('div', null, 'mobile-capacity-row');
-    mobRow.append(node('span', `Mobiles: ${mobApproved}/${mobLimit}`, 'mobile-usage-pill'));
-    if (mobPending > 0) {
-      mobRow.append(node('span', `${mobPending} pending`, 'badge pending mobile-pending-pill'));
-    }
-    usage.append(mobRow);
-    if (l.last_synced_at) {
-      usage.append(node('small', `Owner sync: ${timeAgo(l.last_synced_at)}`, 'sub-label mobile-sync-sub'));
-    }
-    row.append(usage);
-    const actions = node('td',null,'actions');
-    const actionBtns = node('div', null, 'action-cell-buttons');
-    const isInactive = l.status === 'REVOKED' || l.status === 'ARCHIVED';
-    actionBtns.append(
-      button('Devices', () => showLicense(l), 'secondary'),
-      button('Renew', () => openRenewDialog(l)),
-      button('Edit', () => openEditLicenseDialog(l)),
-      button(isInactive ? 'Reactivate' : 'Revoke', () => confirmAction('licenses', l.license_id, isInactive), isInactive ? 'secondary' : 'danger')
-    );
-    if (l.status !== 'ARCHIVED') {
-      actionBtns.append(button('Archive', () => openArchiveDialog(l), 'danger'));
-    }
-    actionBtns.append(button('History', () => showLicenseHistory(l.license_id, l.customer)));
-    actions.append(actionBtns);
-    row.append(actions);
-    target.append(row);
-  }
-  if (!data.licenses.length) emptyRow(target,5,'No licenses match your search or filters.');
-  pager('licenses-',licenseOffset,data.licenses.length,data.total);el('license-total').textContent = `${data.total.toLocaleString()} matching licenses`;
+  };
+  wrap.append(span, copyBtn);
+  return wrap;
 }
 
 function mapsAnchor(lat, lng, label = 'Open in Maps') {
@@ -458,214 +168,1538 @@ function mapsAnchor(lat, lng, label = 'Open in Maps') {
   a.href = `https://www.google.com/maps?q=${encodeURIComponent(`${Number(lat).toFixed(6)},${Number(lng).toFixed(6)}`)}`;
   a.target = '_blank';
   a.rel = 'noopener noreferrer';
-  a.className = 'mobile-maps-link';
-  a.textContent = label;
+  a.className = 'maps-link';
+  a.append(icon('map-pin'), node('span', label), icon('external'));
   return a;
 }
 
-function renderMobileDevices(data) {
-  const target = el('mobile-devices');
-  if (!target) return;
+function emptyRow(target, cols, message) {
+  const tr = document.createElement('tr');
+  const td = document.createElement('td');
+  td.colSpan = cols;
+  td.className = 'empty-state';
+  td.textContent = message;
+  tr.append(td);
+  target.append(tr);
+}
+
+function updatePager(wrapId, labelId, prevId, nextId, offset, count, total) {
+  const wrap = el(wrapId);
+  const label = el(labelId);
+  const prev = el(prevId);
+  const next = el(nextId);
+  if (!wrap) return;
+  if (total <= PAGE_SIZE && offset === 0) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  label.textContent = total
+    ? `Showing ${offset + 1}–${offset + count} of ${total.toLocaleString()}`
+    : 'No records';
+  prev.disabled = offset === 0;
+  next.disabled = offset + count >= total;
+}
+
+function getDeviceActivity(d, refTime = lastServerTime || new Date(), hbSec = heartbeatThreshold, rcSec = recentThreshold) {
+  if (d.activity_status === 'online' || d.activity === 'online') {
+    return { status: 'Online', dot: 'green', detail: `Heartbeat within ${Math.round(hbSec / 60)}m` };
+  }
+  if (d.activity_status === 'recently_online' || d.activity === 'recently_online') {
+    return { status: 'Recently seen', dot: 'amber', detail: `${timeAgo(d.last_seen, refTime)}` };
+  }
+  if (d.activity_status === 'offline' || d.activity === 'offline') {
+    return { status: 'Offline', dot: 'muted', detail: `Last ${timeAgo(d.last_seen, refTime)}` };
+  }
+  if (!d.last_seen) return { status: 'Offline', dot: 'muted', detail: 'Never seen' };
+  const diffSec = Math.max(0, (new Date(refTime).getTime() - new Date(d.last_seen).getTime()) / 1000);
+  if (d.online || diffSec <= hbSec) return { status: 'Online', dot: 'green', detail: `Heartbeat within ${Math.round(hbSec / 60)}m` };
+  if (diffSec <= rcSec) return { status: 'Recently seen', dot: 'amber', detail: timeAgo(d.last_seen, refTime) };
+  return { status: 'Offline', dot: 'muted', detail: timeAgo(d.last_seen, refTime) };
+}
+
+async function api(path, body) {
+  const init = {
+    credentials: 'same-origin',
+    headers: body !== undefined ? { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf } : {},
+  };
+  if (body !== undefined) {
+    init.method = 'POST';
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch('/admin' + path, init);
+  if (response.status === 401) {
+    location.assign('/admin/sign-in');
+    throw new Error('Authentication required');
+  }
+  const text = await response.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { detail: text };
+  }
+  if (!response.ok) {
+    throw new Error(data.detail || `Request failed (${response.status})`);
+  }
+  return data;
+}
+
+function setConnection(state, text) {
+  const conn = el('connection');
+  if (conn) conn.className = 'connection ' + state;
+  if (el('connection-label')) el('connection-label').textContent = text;
+}
+
+// =========================================================================
+// OVERFLOW MENUS (global close on outside click / Escape)
+// =========================================================================
+function closeAllMenus() {
+  document.querySelectorAll('.overflow-menu').forEach(m => { m.hidden = true; });
+  document.querySelectorAll('[aria-expanded="true"].overflow-trigger').forEach(b => b.setAttribute('aria-expanded', 'false'));
+}
+document.addEventListener('click', e => {
+  if (!e.target.closest('.overflow-wrap')) {
+    closeAllMenus();
+  }
+});
+
+function createOverflowMenu(items) {
+  const wrap = node('div', null, 'overflow-wrap');
+  const trigger = node('button', null, 'secondary small-btn icon-only-btn overflow-trigger');
+  trigger.type = 'button';
+  trigger.setAttribute('aria-haspopup', 'menu');
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.setAttribute('aria-label', 'More actions');
+  trigger.append(icon('more'));
+  const menu = node('div', null, 'overflow-menu');
+  menu.role = 'menu';
+  menu.hidden = true;
+
+  for (const item of items) {
+    if (item.separator) {
+      menu.append(node('div', null, 'overflow-sep'));
+      continue;
+    }
+    const btn = node('button', item.label, `overflow-item${item.danger ? ' danger' : ''}`);
+    btn.type = 'button';
+    btn.role = 'menuitem';
+    btn.onclick = e => {
+      e.stopPropagation();
+      closeAllMenus();
+      item.onClick();
+    };
+    menu.append(btn);
+  }
+
+  trigger.onclick = e => {
+    e.stopPropagation();
+    const wasOpen = !menu.hidden;
+    closeAllMenus();
+    menu.hidden = wasOpen;
+    trigger.setAttribute('aria-expanded', String(!wasOpen));
+  };
+
+  wrap.append(trigger, menu);
+  return wrap;
+}
+
+// =========================================================================
+// HASH ROUTING & SIDEBAR VIEW SWITCHING
+// =========================================================================
+function parseHash() {
+  const raw = (location.hash || '#overview').replace(/^#/, '');
+  if (raw.startsWith('inspect-device=')) {
+    const [left, queryStr] = raw.split('?');
+    const qs = new URLSearchParams(queryStr || '');
+    return {
+      kind: 'inspect_device',
+      deviceId: decodeURIComponent(left.slice('inspect-device='.length)),
+      tab: qs.get('tab') || 'desktop',
+    };
+  }
+  if (raw.startsWith('inspect=')) {
+    const parts = raw.split('&');
+    const licId = decodeURIComponent(parts[0].slice('inspect='.length));
+    const qs = new URLSearchParams(parts.slice(1).join('&'));
+    return {
+      kind: 'inspect_license',
+      licenseId: licId,
+      tab: qs.get('tab') || 'overview',
+      focus: qs.get('focus') || null,
+    };
+  }
+  if (raw === 'licenses' || raw === 'devices' || raw === 'audit' || raw === 'overview') {
+    return { kind: 'view', view: raw };
+  }
+  return { kind: 'view', view: 'overview' };
+}
+
+function setHashForView(view) {
+  const targetHash = `#${view}`;
+  if (location.hash !== targetHash) {
+    history.replaceState(null, '', targetHash);
+  }
+}
+
+function setHashForInspect() {
+  if (!inspectState.open) {
+    setHashForView(currentView);
+    return;
+  }
+  if (inspectState.mode === 'unlinked_device' && inspectState.deviceId) {
+    const next = `#inspect-device=${encodeURIComponent(inspectState.deviceId)}`;
+    if (location.hash !== next) history.replaceState(null, '', next);
+    return;
+  }
+  if (inspectState.licenseId) {
+    const params = new URLSearchParams();
+    params.set('tab', inspectState.tab);
+    if (inspectState.focusDeviceId || inspectState.focusMobileId) {
+      params.set('focus', inspectState.focusDeviceId || inspectState.focusMobileId);
+    }
+    const next = `#inspect=${encodeURIComponent(inspectState.licenseId)}&${params.toString()}`;
+    if (location.hash !== next) history.replaceState(null, '', next);
+  }
+}
+
+function switchView(view, opts = {}) {
+  if (!VIEW_META_INFO[view]) view = 'overview';
+  currentView = view;
+  document.querySelectorAll('.app-view').forEach(sec => {
+    const active = sec.id === `view-${view}`;
+    sec.hidden = !active;
+    sec.classList.toggle('active', active);
+  });
+  document.querySelectorAll('.sidebar-nav .nav-link').forEach(link => {
+    const isCurrent = link.dataset.view === view;
+    link.classList.toggle('active', isCurrent);
+    if (isCurrent) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  });
+  el('view-title').textContent = VIEW_META_INFO[view];
+  updateTopbarMeta();
+  closeNavigation();
+
+  if (!opts.keepHash && !inspectState.open) {
+    setHashForView(view);
+  }
+  if (opts.refreshNow) {
+    refresh();
+  }
+}
+
+function updateTopbarMeta() {
+  const meta = el('view-meta');
+  if (!meta) return;
+  const hbMin = Math.max(1, Math.round(heartbeatThreshold / 60));
+  if (lastSync) {
+    const updated = lastSync.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    meta.textContent = `Last updated ${updated} · Online = heartbeat within ${hbMin}m`;
+  } else {
+    meta.textContent = 'Connecting to licensing API…';
+  }
+}
+
+function closeNavigation() {
+  el('sidebar')?.classList.remove('open');
+  el('nav-backdrop')?.classList.remove('open');
+  el('nav-toggle')?.setAttribute('aria-expanded', 'false');
+}
+
+el('nav-toggle').onclick = () => {
+  const open = el('sidebar').classList.toggle('open');
+  el('nav-backdrop').classList.toggle('open', open);
+  el('nav-toggle').setAttribute('aria-expanded', String(open));
+};
+el('nav-backdrop').onclick = closeNavigation;
+
+document.querySelectorAll('.sidebar-nav .nav-link, [data-nav]').forEach(link => {
+  link.addEventListener('click', e => {
+    e.preventDefault();
+    const targetView = link.dataset.view || link.dataset.nav || 'overview';
+    if (inspectState.open) closeInspectDrawer(true);
+    switchView(targetView);
+  });
+});
+
+el('overview-view-audit').onclick = () => switchView('audit');
+
+// =========================================================================
+// OVERVIEW RENDERING
+// =========================================================================
+function renderKpis(summary) {
+  const container = el('summary');
+  container.setAttribute('aria-busy', 'false');
+  container.replaceChildren();
+
+  const items = [
+    {
+      label: 'Active Licenses',
+      val: summary.active_licenses ?? 0,
+      sub: `${summary.total_licenses ?? summary.active_licenses ?? 0} total issued`,
+      iconName: 'shield',
+      cls: 'kpi-green',
+      onClick: () => {
+        el('license-status').value = 'ACTIVE';
+        licenseOffset = 0;
+        switchView('licenses', { refreshNow: true });
+      },
+    },
+    {
+      label: 'Desktops Online',
+      val: `${summary.online ?? 0} / ${summary.total ?? 0}`,
+      sub: `${summary.offline ?? 0} offline (> ${Math.round((summary.heartbeat_threshold_seconds || 900) / 60)}m)`,
+      iconName: 'device',
+      cls: 'kpi-cyan',
+      onClick: () => {
+        el('device-type').value = 'desktop';
+        el('device-status').value = 'ONLINE';
+        updateDeviceFilterVisibility();
+        deviceOffset = 0;
+        switchView('devices', { refreshNow: true });
+      },
+    },
+    {
+      label: 'Owner Mobiles',
+      val: summary.mobile_approved ?? 0,
+      sub: `${summary.mobile_pending ?? 0} pending · ${summary.mobile_total ?? 0} total`,
+      iconName: 'mobile',
+      cls: 'kpi-green',
+      onClick: () => {
+        el('device-type').value = 'mobile';
+        el('device-status').value = 'all';
+        updateDeviceFilterVisibility();
+        mobileOffset = 0;
+        switchView('devices', { refreshNow: true });
+      },
+    },
+    {
+      label: 'Awaiting Review',
+      val: summary.new_alerts ?? 0,
+      sub: 'New desktop installations',
+      iconName: 'alert',
+      cls: (summary.new_alerts || 0) > 0 ? 'kpi-amber' : '',
+      onClick: () => {
+        el('device-type').value = 'desktop';
+        el('device-status').value = 'NEW';
+        updateDeviceFilterVisibility();
+        deviceOffset = 0;
+        switchView('devices', { refreshNow: true });
+      },
+    },
+    {
+      label: 'Revoked / Expired',
+      val: (summary.revoked_licenses ?? 0) + (summary.expired_licenses ?? 0),
+      sub: `${summary.revoked ?? 0} revoked workstations`,
+      iconName: 'archive',
+      cls: ((summary.revoked_licenses ?? 0) + (summary.expired_licenses ?? 0)) > 0 ? 'kpi-red' : '',
+      onClick: () => {
+        el('license-status').value = 'REVOKED';
+        licenseOffset = 0;
+        switchView('licenses', { refreshNow: true });
+      },
+    },
+  ];
+
+  for (const item of items) {
+    const card = node('button', null, `kpi-card ${item.cls}`);
+    card.type = 'button';
+    const head = node('div', null, 'kpi-head');
+    head.append(node('span', item.label), icon(item.iconName));
+    card.append(head, node('div', String(item.val), 'kpi-val'), node('div', item.sub, 'kpi-sub'));
+    card.onclick = item.onClick;
+    container.append(card);
+  }
+
+  // Exact matching sidebar counters
+  if (el('nav-licenses')) el('nav-licenses').textContent = String(summary.total_licenses ?? 0);
+  if (el('nav-devices')) el('nav-devices').textContent = String((summary.total ?? 0) + (summary.mobile_total ?? 0));
+  const alertPill = el('nav-alerts');
+  if (alertPill) {
+    const alertCount = summary.new_alerts ?? 0;
+    alertPill.textContent = String(alertCount);
+    alertPill.hidden = alertCount <= 0;
+  }
+}
+
+function renderAlertsPanel(alerts, pendingMobiles, totalAlerts) {
+  const target = el('alerts');
+  target.setAttribute('aria-busy', 'false');
   target.replaceChildren();
-  const list = data?.mobile_devices || [];
-  const total = data?.total ?? list.length;
-  if (el('nav-mobiles')) el('nav-mobiles').textContent = total;
-  if (el('mobile-total')) el('mobile-total').textContent = `${total.toLocaleString()} mobile devices`;
 
-  for (const m of list) {
-    const row = node('tr');
-    const c1 = node('td');
-    c1.append(node('strong', m.device_name || 'Owner Mobile'));
-    const hwParts = [m.manufacturer, m.device_model, m.platform, m.os_version ? `OS ${m.os_version}` : ''].filter(Boolean);
-    c1.append(node('div', hwParts.join(' · ') || 'Unknown device', 'sub-label'));
-    if (m.app_version) {
-      c1.append(node('div', `App v${m.app_version}${m.app_build ? ` (${m.app_build})` : ''}`, 'sub-label'));
-    }
-    if (m.fingerprint_hash) {
-      const fp = node('span', `FP: ${m.fingerprint_hash.slice(0, 12)}…`, 'mono small-id');
-      fp.title = m.fingerprint_hash;
-      c1.append(fp);
-    }
-    if (m.revoked_fingerprint) {
-      c1.append(node('div', '⚠️ Revoked Fingerprint', 'revoked-fp-pill'));
-    }
-    row.append(c1);
+  const totalCount = (totalAlerts || 0) + (pendingMobiles?.length || 0);
+  el('alert-count').textContent = String(totalCount);
+  el('alert-count').className = `badge ${totalCount > 0 ? 'PENDING' : 'neutral'}`;
 
-    const c2 = node('td');
-    c2.append(node('div', m.customer || 'Unknown Shop', 'license-cust-label'));
-    c2.append(node('span', (m.license_id || '').slice(0, 12) + '…', 'mono small-id'));
-    row.append(c2);
-
-    const c3 = node('td');
-    c3.append(node('div', `IP: ${m.last_ip || m.ip_address || 'Not recorded'}`, 'mono small-id'));
-    c3.append(node('div', `First seen: ${stamp(m.first_seen || m.created_at)}`, 'sub-label'));
-    c3.append(node('div', `Last seen: ${stampExact(m.last_seen)} (${timeAgo(m.last_seen)})`, 'sub-label'));
-    c3.append(node('div', `Connects: ${m.connect_count ?? 1}`, 'sub-label'));
-    row.append(c3);
-
-    const c4 = node('td');
-    if (m.last_lat != null && m.last_lng != null) {
-      const acc = m.location_accuracy_m != null ? ` (±${Math.round(m.location_accuracy_m)}m)` : '';
-      c4.append(node('div', `${Number(m.last_lat).toFixed(5)}, ${Number(m.last_lng).toFixed(5)}${acc}`, 'mono small-id'));
-      c4.append(node('div', m.location_at ? `${stampExact(m.location_at)} (${timeAgo(m.location_at)})` : 'Recorded', 'sub-label'));
-      c4.append(mapsAnchor(m.last_lat, m.last_lng, '📍 Open in Maps'));
-    } else {
-      c4.append(node('span', m.location_status_label || 'Location not shared', 'sub-label'));
-    }
-    row.append(c4);
-
-    const c5 = node('td');
-    c5.append(badge(m.status));
-    if (m.status_reason) c5.append(node('div', m.status_reason, 'sub-label'));
-    row.append(c5);
-
-    const c6 = node('td', null, 'actions');
-    const btns = node('div', null, 'action-cell-buttons');
-    btns.append(button('Location & Shares', () => openMobileAuditDialog(m, 'locations'), 'secondary'));
-    if (m.status !== 'revoked') {
-      btns.append(button('Revoke', () => confirmAction('mobile-devices', m.mobile_id, false, {label: m.device_name || m.mobile_id}), 'danger'));
-    }
-    c6.append(btns);
-    row.append(c6);
+  for (const m of (pendingMobiles || []).slice(0, 4)) {
+    const row = node('div', null, 'compact-row');
+    const main = node('div', null, 'compact-row-main');
+    const ico = node('span', null, 'compact-row-icon warn');
+    ico.append(icon('mobile'));
+    const txt = node('div', null, 'compact-row-text');
+    txt.append(
+      node('div', `${m.device_name || 'Owner Mobile'} · Pending approval`, 'compact-row-title'),
+      node('div', `${m.customer || 'Shop'} · ${[m.manufacturer, m.device_model].filter(Boolean).join(' ') || 'Mobile'}`, 'compact-row-sub')
+    );
+    main.append(ico, txt);
+    const actions = node('div', null, 'compact-row-actions');
+    actions.append(button('Inspect', () => openInspectLicense(m.license_id, 'mobiles', { mobileId: m.mobile_id }), 'secondary small-btn'));
+    row.append(main, actions);
     target.append(row);
   }
-  if (!list.length) emptyRow(target, 6, 'No mobile devices match your search or filters.');
-  pager('mobiles-', mobileOffset, list.length, total);
+
+  for (const a of (alerts || []).slice(0, 6)) {
+    const row = node('div', null, 'compact-row');
+    const main = node('div', null, 'compact-row-main');
+    const ico = node('span', null, 'compact-row-icon warn');
+    ico.append(icon('device'));
+    const txt = node('div', null, 'compact-row-text');
+    txt.append(
+      node('div', `${a.customer || 'Unassociated workstation'} · App v${a.app_version || '1.0.0'}`, 'compact-row-title'),
+      node('div', `Detected ${stamp(a.first_seen)} · ${truncateId(a.device_id, 12)}`, 'compact-row-sub')
+    );
+    main.append(ico, txt);
+    const actions = node('div', null, 'compact-row-actions');
+    actions.append(
+      button('Inspect', () => openInspectFromDesktop({ device_id: a.device_id, license_id: a.license_id }), 'secondary small-btn')
+    );
+    const ackBtn = button('Acknowledge', async () => {
+      ackBtn.disabled = true;
+      try {
+        await api(`/alerts/${encodeURIComponent(a.id)}/acknowledge`, {});
+        el('result').textContent = 'Installation alert acknowledged.';
+        await refresh();
+      } catch (err) {
+        el('error').textContent = err.message;
+      } finally {
+        ackBtn.disabled = false;
+      }
+    }, 'secondary small-btn');
+    actions.append(ackBtn);
+    row.append(main, actions);
+    target.append(row);
+  }
+
+  if (!target.children.length) {
+    target.append(node('p', 'All installations reviewed.', 'empty-state'));
+  }
 }
 
-let activeMobileAuditDevice = null;
-let activeMobileAuditTab = 'locations';
+function renderOverviewActivity(auditItems) {
+  const target = el('overview-activity');
+  target.replaceChildren();
+  const meaningful = (auditItems || []).filter(a => !String(a.event || '').endsWith('_viewed')).slice(0, 8);
+  if (!meaningful.length) {
+    target.append(node('p', 'No recent access events.', 'empty-state'));
+    return;
+  }
+  for (const a of meaningful) {
+    const row = node('div', null, 'compact-row');
+    const main = node('div', null, 'compact-row-main');
+    const ev = String(a.event || '').toLowerCase();
+    const icoCls = ev.includes('revok') || ev.includes('reject') || ev.includes('failed') ? 'danger' : '';
+    const ico = node('span', null, `compact-row-icon ${icoCls}`);
+    ico.append(icon(ev.includes('license') ? 'shield' : ev.includes('mobile') ? 'mobile' : 'device'));
+    const txt = node('div', null, 'compact-row-text');
+    txt.append(
+      node('div', friendly(a.event), 'compact-row-title'),
+      node('div', `${a.actor}${a.reason ? ' · ' + a.reason : ''}`, 'compact-row-sub')
+    );
+    main.append(ico, txt);
+    const meta = node('span', timeAgo(a.created_at), 'section-meta');
+    meta.title = stampExact(a.created_at);
+    row.append(main, meta);
+    target.append(row);
+  }
+}
 
-async function loadMobileAuditTab(tab) {
-  activeMobileAuditTab = tab;
-  el('mobile-tab-locations')?.classList.toggle('active-tab', tab === 'locations');
-  el('mobile-tab-shares')?.classList.toggle('active-tab', tab === 'shares');
-  const body = el('mobile-audit-body');
-  if (!body) return;
-  body.replaceChildren(node('p', 'Loading…', 'detail-note'));
-  try {
-    if (!activeMobileAuditDevice) {
-      const data = await api('/bill-shares?limit=50');
-      const shares = data.shares || [];
-      if (!shares.length) {
-        body.replaceChildren(node('p', 'No bill share events recorded yet.', 'empty'));
-        return;
+// =========================================================================
+// VIEW 2: CUSTOMERS & LICENSES TABLE
+// =========================================================================
+function renderLicensesTable(data) {
+  const target = el('licenses');
+  target.replaceChildren();
+  const rows = data?.licenses || [];
+  const total = data?.total ?? 0;
+  el('license-total').textContent = `${total.toLocaleString()} license${total === 1 ? '' : 's'}`;
+
+  for (const l of rows) {
+    const tr = node('tr', null, 'clickable-row');
+    tr.onclick = () => openInspectLicense(l.license_id, 'overview');
+
+    const tdCust = node('td');
+    const nameBtn = button(l.customer || 'Unnamed Customer', e => {
+      e.stopPropagation();
+      openInspectLicense(l.license_id, 'overview');
+    }, 'text-button');
+    const sub = node('div', null, 'cell-sub');
+    sub.append(copyControl(l.license_id, 12));
+    tdCust.append(nameBtn, sub);
+
+    const tdStatus = node('td');
+    tdStatus.append(badge(l.status));
+    tdStatus.append(node('div', expiryCountdown(l.expires_at, l.status), 'cell-sub'));
+
+    const tdDesktop = node('td');
+    const ratio = l.max_devices ? Math.min(100, Math.round((l.authorized_devices / l.max_devices) * 100)) : 0;
+    const cap = node('div', null, 'cap-row');
+    const track = node('div', null, 'cap-track');
+    const fill = node('div', null, `cap-fill${l.authorized_devices >= l.max_devices ? ' full' : ''}`);
+    fill.style.width = `${ratio}%`;
+    track.append(fill);
+    cap.append(node('span', `${l.authorized_devices} / ${l.max_devices}`, 'mono'), track);
+    tdDesktop.append(cap);
+
+    const tdMob = node('td');
+    const mApproved = l.mobile_authorized_count ?? 0;
+    const mLimit = l.mobile_limit ?? 2;
+    const mPending = l.mobile_pending_count ?? 0;
+    tdMob.append(node('span', `${mApproved} / ${mLimit}`, 'mono'));
+    if (mPending > 0) {
+      tdMob.append(node('div', `${mPending} pending`, 'cell-sub'));
+    }
+
+    const tdSync = node('td');
+    tdSync.textContent = l.last_synced_at ? timeAgo(l.last_synced_at) : 'Never synced';
+    if (l.last_synced_at) tdSync.title = stampExact(l.last_synced_at);
+
+    const tdAct = node('td', null, 'actions');
+    const rowActs = node('div', null, 'row-actions');
+    const inspectBtn = button('Inspect', e => {
+      e.stopPropagation();
+      openInspectLicense(l.license_id, 'overview');
+    }, 'secondary small-btn');
+    const isInactive = l.status === 'REVOKED' || l.status === 'ARCHIVED';
+    const menuItems = [
+      { label: 'Renew License', onClick: () => openRenewDialog(l) },
+      { label: 'Edit Configuration', onClick: () => openEditLicenseDialog(l) },
+      { label: 'Regenerate Key', onClick: () => openRegenerateKeyDialog(l) },
+      { separator: true },
+      { label: isInactive ? 'Reactivate License' : 'Revoke License', danger: !isInactive, onClick: () => confirmAction('licenses', l.license_id, isInactive, { label: l.customer }) },
+    ];
+    if (l.status !== 'ARCHIVED') {
+      menuItems.push({ label: 'Archive License', danger: true, onClick: () => openArchiveDialog(l) });
+    }
+    rowActs.append(inspectBtn, createOverflowMenu(menuItems));
+    tdAct.append(rowActs);
+
+    tr.append(tdCust, tdStatus, tdDesktop, tdMob, tdSync, tdAct);
+    target.append(tr);
+  }
+
+  if (!rows.length) {
+    emptyRow(target, 6, 'No licenses match your search or filter.');
+  }
+  updatePager('licenses-pagination', 'licenses-page', 'licenses-previous', 'licenses-next', licenseOffset, rows.length, total);
+}
+
+// =========================================================================
+// VIEW 3: UNIFIED DEVICES TABLE (DESKTOP + MOBILE)
+// =========================================================================
+function updateDeviceFilterVisibility() {
+  const typeVal = el('device-type')?.value || 'all';
+  if (el('mobile-location')) {
+    el('mobile-location').hidden = typeVal !== 'mobile';
+  }
+}
+
+function renderUnifiedDevicesTable(data) {
+  const target = el('devices');
+  target.replaceChildren();
+  const typeFilter = el('device-type')?.value || 'all';
+  const statusFilter = el('device-status')?.value || 'all';
+  const searchVal = (el('device-search')?.value || '').trim().toLowerCase();
+  const refTime = lastServerTime ? new Date(lastServerTime) : new Date();
+
+  let rows = [];
+  let totalCount = 0;
+
+  if (typeFilter === 'desktop') {
+    const devData = data.devices || { total: 0, devices: [] };
+    totalCount = devData.total ?? 0;
+    rows = (devData.devices || []).map(d => ({ kind: 'desktop', ts: d.last_seen, raw: d }));
+    updatePager('devices-pagination', 'page', 'previous', 'next', deviceOffset, rows.length, totalCount);
+  } else if (typeFilter === 'mobile') {
+    const mobData = data.mobile_devices || { total: 0, mobile_devices: [] };
+    totalCount = mobData.total ?? 0;
+    rows = (mobData.mobile_devices || []).map(m => ({ kind: 'mobile', ts: m.last_seen, raw: m }));
+    updatePager('devices-pagination', 'page', 'previous', 'next', mobileOffset, rows.length, totalCount);
+  } else {
+    // Combined deduplicated view
+    const deskRaw = (data.devices?.devices || []).map(d => ({ kind: 'desktop', ts: d.last_seen, raw: d }));
+    const mobRaw = (data.mobile_devices?.mobile_devices || []).map(m => ({ kind: 'mobile', ts: m.last_seen, raw: m }));
+    const seen = new Set();
+    const merged = [];
+    for (const entry of [...deskRaw, ...mobRaw]) {
+      const uid = `${entry.kind}:${entry.raw.device_id || entry.raw.mobile_id}`;
+      if (seen.has(uid)) continue;
+      seen.add(uid);
+      if (statusFilter === 'ONLINE') {
+        if (entry.kind === 'desktop' && !entry.raw.online) continue;
+        if (entry.kind === 'mobile') continue;
+      } else if (statusFilter === 'OFFLINE') {
+        if (entry.kind === 'desktop' && entry.raw.online) continue;
+        if (entry.kind === 'mobile') continue;
       }
-      body.replaceChildren(...shares.map(s => {
-        const item = node('div', null, 'mobile-audit-item');
-        const top = node('div', null, 'mobile-audit-item-top');
-        top.append(node('strong', `Bill #${s.bill_no || s.bill_id || '—'} · ₹${Number(s.amount || 0).toFixed(2)}`), badge(s.share_type));
-        item.append(top);
-        item.append(node('span', `${s.customer || 'Shop'} · ${s.device_name || 'Mobile'}${s.device_model ? ` (${s.device_model})` : ''} · ${stampExact(s.shared_at)}`, 'sub-label'));
-        return item;
-      }));
+      if (searchVal) {
+        const haystack = JSON.stringify(entry.raw).toLowerCase();
+        if (!haystack.includes(searchVal)) continue;
+      }
+      merged.push(entry);
+    }
+    merged.sort((a, b) => new Date(b.ts || 0).getTime() - new Date(a.ts || 0).getTime());
+    rows = merged;
+    const isUnfiltered = statusFilter === 'all' && !searchVal;
+    totalCount = isUnfiltered
+      ? ((data.summary?.total ?? data.devices?.total ?? 0) + (data.summary?.mobile_total ?? data.mobile_devices?.total ?? 0))
+      : rows.length;
+    el('devices-pagination').hidden = true;
+  }
+
+  el('device-total').textContent = `${totalCount.toLocaleString()} device${totalCount === 1 ? '' : 's'}`;
+
+  for (const entry of rows) {
+    if (entry.kind === 'desktop') {
+      const d = entry.raw;
+      const act = getDeviceActivity(d, refTime);
+      const osName = d.device_info?.os?.product_name || `App v${d.app_version || '1.0.0'}`;
+      const tr = node('tr', null, 'clickable-row');
+      tr.onclick = () => openInspectFromDesktop(d);
+
+      const tdDev = node('td');
+      tdDev.append(node('div', osName, 'cell-primary'));
+      const sub = node('div', null, 'cell-sub');
+      sub.append(copyControl(d.device_id, 10));
+      tdDev.append(sub);
+
+      const tdType = node('td');
+      const pill = node('span', null, 'badge neutral');
+      pill.append(icon('device'), node('span', 'Desktop'));
+      tdType.append(pill);
+
+      const tdCust = node('td');
+      if (d.license_id) {
+        const cBtn = button(d.customer || 'Licensed Shop', e => {
+          e.stopPropagation();
+          openInspectLicense(d.license_id, 'desktop', { deviceId: d.device_id });
+        }, 'text-button');
+        const cSub = node('div', null, 'cell-sub');
+        cSub.append(node('span', truncateId(d.license_id, 10), 'mono'));
+        tdCust.append(cBtn, cSub);
+      } else {
+        tdCust.append(badge('UNLINKED', 'Unlinked'));
+      }
+
+      const tdConn = node('td');
+      const connRow = node('div', null, 'cell-primary');
+      connRow.style.display = 'flex';
+      connRow.style.alignItems = 'center';
+      connRow.style.gap = '7px';
+      connRow.append(node('i', null, 'dot ' + act.dot), node('span', act.status));
+      const ipSub = node('div', `${d.ip_address || 'No IP'} · ${timeAgo(d.last_seen, refTime)}`, 'cell-sub mono');
+      tdConn.append(connRow, ipSub);
+
+      const tdStatus = node('td');
+      tdStatus.append(badge(d.effective_status));
+      if (d.detection === 'NEW') {
+        const revSub = node('div', 'Awaiting review', 'cell-sub');
+        revSub.style.color = 'var(--amber)';
+        tdStatus.append(revSub);
+      }
+
+      const tdAct = node('td', null, 'actions');
+      const rowActs = node('div', null, 'row-actions');
+      rowActs.append(button('Inspect', e => {
+        e.stopPropagation();
+        openInspectFromDesktop(d);
+      }, 'secondary small-btn'));
+
+      const menuItems = [];
+      if (!d.license_id) {
+        menuItems.push({ label: 'Authorize to License', onClick: () => openAssignDeviceDialog(d) });
+      } else {
+        menuItems.push({ label: 'Unlink from License', danger: true, onClick: () => openUnlinkDialog(d) });
+      }
+      const isRevoked = d.status === 'REVOKED';
+      menuItems.push({
+        label: isRevoked ? 'Reactivate Workstation' : 'Revoke Workstation',
+        danger: !isRevoked,
+        onClick: () => confirmAction('devices', d.device_id, isRevoked, { label: d.customer || d.device_id }),
+      });
+      menuItems.push({ separator: true });
+      menuItems.push({ label: 'Delete Device Record', danger: true, onClick: () => openDeleteDeviceDialog(d) });
+      rowActs.append(createOverflowMenu(menuItems));
+      tdAct.append(rowActs);
+
+      tr.append(tdDev, tdType, tdCust, tdConn, tdStatus, tdAct);
+      target.append(tr);
+    } else {
+      const m = entry.raw;
+      const tr = node('tr', null, 'clickable-row');
+      tr.onclick = () => openInspectLicense(m.license_id, 'mobiles', { mobileId: m.mobile_id });
+
+      const tdDev = node('td');
+      tdDev.append(node('div', m.device_name || 'Owner Mobile', 'cell-primary'));
+      const hwLabel = [m.manufacturer, m.device_model, m.app_version ? `v${m.app_version}` : ''].filter(Boolean).join(' · ') || 'Mobile client';
+      const sub = node('div', `${hwLabel} · `, 'cell-sub');
+      sub.append(copyControl(m.mobile_id, 8));
+      tdDev.append(sub);
+
+      const tdType = node('td');
+      const pill = node('span', null, 'badge neutral');
+      pill.append(icon('mobile'), node('span', 'Mobile'));
+      tdType.append(pill);
+
+      const tdCust = node('td');
+      const cBtn = button(m.customer || 'Shop', e => {
+        e.stopPropagation();
+        openInspectLicense(m.license_id, 'mobiles', { mobileId: m.mobile_id });
+      }, 'text-button');
+      const cSub = node('div', `${m.connect_count ?? 1} connect${(m.connect_count ?? 1) === 1 ? '' : 's'}`, 'cell-sub');
+      tdCust.append(cBtn, cSub);
+
+      const tdConn = node('td');
+      const locPrimary = m.last_lat != null && m.last_lng != null
+        ? `${Number(m.last_lat).toFixed(4)}, ${Number(m.last_lng).toFixed(4)}`
+        : (m.location_status_label || 'No location');
+      tdConn.append(node('div', locPrimary, 'cell-primary mono'));
+      tdConn.append(node('div', `${m.last_ip || m.ip_address || 'No IP'} · ${timeAgo(m.last_seen, refTime)}`, 'cell-sub'));
+
+      const tdStatus = node('td');
+      tdStatus.append(badge(m.status));
+      if (m.revoked_fingerprint) {
+        const fpWarn = node('div', 'Revoked fingerprint match', 'cell-sub');
+        fpWarn.style.color = 'var(--red)';
+        tdStatus.append(fpWarn);
+      }
+
+      const tdAct = node('td', null, 'actions');
+      const rowActs = node('div', null, 'row-actions');
+      rowActs.append(button('Inspect', e => {
+        e.stopPropagation();
+        openInspectLicense(m.license_id, 'mobiles', { mobileId: m.mobile_id });
+      }, 'secondary small-btn'));
+
+      const menuItems = [
+        { label: 'Location History', onClick: () => openInspectLicense(m.license_id, 'location', { mobileId: m.mobile_id }) },
+        { label: 'Bill Share Log', onClick: () => openInspectLicense(m.license_id, 'shares', { mobileId: m.mobile_id }) },
+      ];
+      if (m.status !== 'revoked') {
+        menuItems.push({ separator: true });
+        menuItems.push({
+          label: 'Revoke Mobile',
+          danger: true,
+          onClick: () => confirmAction('mobile-devices', m.mobile_id, false, { label: m.device_name || m.mobile_id }),
+        });
+      }
+      rowActs.append(createOverflowMenu(menuItems));
+      tdAct.append(rowActs);
+
+      tr.append(tdDev, tdType, tdCust, tdConn, tdStatus, tdAct);
+      target.append(tr);
+    }
+  }
+
+  if (!rows.length) {
+    emptyRow(target, 6, 'No devices match your search or filter.');
+  }
+}
+
+// =========================================================================
+// VIEW 4: AUDIT TRAIL
+// =========================================================================
+function renderAuditList(events) {
+  const container = el('audit');
+  container.setAttribute('aria-busy', 'false');
+  container.replaceChildren();
+  const hideViews = el('audit-hide-views')?.checked ?? true;
+  const filtered = (events || []).filter(a => {
+    if (hideViews && String(a.event || '').toLowerCase().endsWith('_viewed')) return false;
+    return true;
+  });
+  if (el('audit-total')) {
+    el('audit-total').textContent = `${filtered.length} event${filtered.length === 1 ? '' : 's'}`;
+  }
+  if (!filtered.length) {
+    container.append(node('p', 'No matching audit events recorded.', 'empty-state'));
+    return;
+  }
+  for (const a of filtered) {
+    const row = node('div', null, 'audit-row');
+    const ico = node('span', null, 'audit-icon');
+    const cat = a.category || 'desktop';
+    ico.append(icon(cat === 'license' ? 'shield' : cat === 'mobile' ? 'mobile' : cat === 'security' ? 'alert' : 'device'));
+    const body = node('div');
+    const title = node('div', null, 'audit-row-title');
+    title.append(node('strong', friendly(a.event)), node('span', friendly(cat), 'badge neutral'));
+    const subParts = [`Actor: ${a.actor}`];
+    if (a.device_id) subParts.push(`Target: ${truncateId(a.device_id, 14)}`);
+    if (a.reason) subParts.push(a.reason);
+    const sub = node('div', subParts.join(' · '), 'audit-row-sub');
+    body.append(title, sub);
+    const tm = node('time', stampExact(a.created_at), 'audit-time');
+    row.append(ico, body, tm);
+    container.append(row);
+  }
+}
+
+// =========================================================================
+// THE HEART — ONE INSPECT VIEW
+// =========================================================================
+function closeInspectDrawer(skipHashReset = false) {
+  inspectState.open = false;
+  inspectState.version++;
+  closeAllMenus();
+  const drawer = el('inspect-drawer');
+  if (drawer?.open) drawer.close();
+  if (!skipHashReset) {
+    setHashForView(inspectState.originView || currentView);
+  }
+}
+
+el('inspect-close').onclick = () => closeInspectDrawer();
+el('inspect-back').onclick = () => closeInspectDrawer();
+el('inspect-drawer').addEventListener('cancel', e => {
+  e.preventDefault();
+  closeInspectDrawer();
+});
+
+async function openInspectLicense(licenseId, tab = 'overview', focus = {}) {
+  if (!licenseId) return;
+  closeAllMenus();
+  const version = ++inspectState.version;
+  inspectState.open = true;
+  inspectState.mode = 'license';
+  inspectState.licenseId = licenseId;
+  inspectState.deviceId = null;
+  inspectState.focusDeviceId = focus.deviceId || null;
+  inspectState.focusMobileId = focus.mobileId || null;
+  inspectState.selectedDesktopId = focus.deviceId || null;
+  inspectState.locationFilterMobileId = focus.mobileId || 'all';
+  inspectState.tab = tab;
+  inspectState.originView = currentView;
+  setHashForInspect();
+
+  const drawer = el('inspect-drawer');
+  if (!drawer.open) drawer.showModal();
+  el('inspect-back-label').textContent = `Back to ${VIEW_META_INFO[inspectState.originView] || 'Overview'}`;
+  el('inspect-eyebrow').textContent = 'CUSTOMER LICENSE';
+  el('inspect-title').textContent = 'Loading…';
+  el('inspect-status-wrap').replaceChildren();
+  el('inspect-sub-row').replaceChildren();
+  el('inspect-body').replaceChildren(node('p', 'Loading license and device telemetry…', 'empty-state'));
+  syncInspectTabs();
+
+  try {
+    const data = await api(`/licenses/${encodeURIComponent(licenseId)}/inspect`);
+    if (version !== inspectState.version || !inspectState.open) return;
+    inspectState.data = data;
+    if (!inspectState.selectedDesktopId && data.desktop_devices?.length) {
+      inspectState.selectedDesktopId = data.desktop_devices[0].device_id;
+    }
+    renderInspectDrawer();
+  } catch (err) {
+    if (version === inspectState.version) {
+      el('inspect-body').replaceChildren(node('p', err.message || 'Failed to load inspect view.', 'empty-state error'));
+    }
+  }
+}
+
+async function openInspectFromDesktop(deviceObj) {
+  if (deviceObj.license_id) {
+    await openInspectLicense(deviceObj.license_id, 'desktop', { deviceId: deviceObj.device_id });
+    return;
+  }
+  closeAllMenus();
+  const version = ++inspectState.version;
+  inspectState.open = true;
+  inspectState.mode = 'unlinked_device';
+  inspectState.licenseId = null;
+  inspectState.deviceId = deviceObj.device_id;
+  inspectState.tab = 'desktop';
+  inspectState.originView = currentView;
+  setHashForInspect();
+
+  const drawer = el('inspect-drawer');
+  if (!drawer.open) drawer.showModal();
+  el('inspect-back-label').textContent = `Back to ${VIEW_META_INFO[inspectState.originView] || 'Devices'}`;
+  el('inspect-eyebrow').textContent = 'UNLINKED WORKSTATION';
+  el('inspect-title').textContent = 'Loading workstation…';
+  el('inspect-body').replaceChildren(node('p', 'Loading workstation details…', 'empty-state'));
+  syncInspectTabs();
+
+  try {
+    const [detail, hist] = await Promise.all([
+      api(`/devices/${encodeURIComponent(deviceObj.device_id)}`),
+      api(`/devices/${encodeURIComponent(deviceObj.device_id)}/history?limit=100`),
+    ]);
+    if (version !== inspectState.version || !inspectState.open) return;
+    inspectState.data = {
+      server_time: lastServerTime || new Date().toISOString(),
+      heartbeat_threshold_seconds: heartbeatThreshold,
+      recent_threshold_seconds: recentThreshold,
+      license: null,
+      desktop_devices: [detail],
+      mobile_devices: [],
+      locations: [],
+      shares: [],
+      history: (hist.events || []).map(ev => ({
+        category: 'desktop',
+        event: ev.event,
+        actor: ev.actor,
+        target_id: detail.device_id,
+        detail: ev.reason || '',
+        created_at: ev.created_at,
+      })),
+    };
+    inspectState.selectedDesktopId = detail.device_id;
+    renderInspectDrawer();
+  } catch (err) {
+    if (version === inspectState.version) {
+      el('inspect-body').replaceChildren(node('p', err.message || 'Failed to load device.', 'empty-state error'));
+    }
+  }
+}
+
+el('inspect-refresh').onclick = async () => {
+  if (!inspectState.open) return;
+  if (inspectState.mode === 'license' && inspectState.licenseId) {
+    await openInspectLicense(inspectState.licenseId, inspectState.tab, {
+      deviceId: inspectState.selectedDesktopId,
+      mobileId: inspectState.focusMobileId,
+    });
+  } else if (inspectState.deviceId) {
+    await openInspectFromDesktop({ device_id: inspectState.deviceId, license_id: null });
+  }
+};
+
+function syncInspectTabs() {
+  const data = inspectState.data;
+  const isUnlinked = inspectState.mode === 'unlinked_device';
+  const counts = {
+    desktop: data?.desktop_devices?.length ?? 0,
+    mobiles: data?.mobile_devices?.length ?? 0,
+    location: data?.locations?.length ?? 0,
+    shares: data?.shares?.length ?? 0,
+    history: data?.history?.length ?? 0,
+  };
+  document.querySelectorAll('#inspect-tabs .inspect-tab').forEach(btn => {
+    const key = btn.dataset.tab;
+    const baseLabel = friendly(key);
+    btn.textContent = counts[key] !== undefined && data ? `${baseLabel} (${counts[key]})` : baseLabel;
+    btn.classList.toggle('active', inspectState.tab === key);
+    btn.setAttribute('aria-selected', String(inspectState.tab === key));
+    if (isUnlinked) {
+      btn.hidden = key !== 'desktop' && key !== 'history';
+    } else {
+      btn.hidden = false;
+    }
+  });
+}
+
+document.querySelectorAll('#inspect-tabs .inspect-tab').forEach(btn => {
+  btn.onclick = () => {
+    inspectState.tab = btn.dataset.tab;
+    setHashForInspect();
+    syncInspectTabs();
+    renderInspectBody();
+  };
+});
+
+function renderInspectDrawer() {
+  const data = inspectState.data;
+  if (!data) return;
+  syncInspectTabs();
+
+  const refTime = data.server_time ? new Date(data.server_time) : new Date();
+  el('inspect-updated').textContent = `Updated ${new Date().toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+
+  const primaryBtn = el('inspect-primary-action');
+  const overflowWrap = el('inspect-overflow-btn').parentElement;
+
+  if (inspectState.mode === 'unlinked_device') {
+    const d = data.desktop_devices[0];
+    el('inspect-eyebrow').textContent = 'UNLINKED WORKSTATION';
+    el('inspect-title').textContent = 'Unlinked Desktop Workstation';
+    el('inspect-status-wrap').replaceChildren(badge(d.effective_status));
+    const sub = el('inspect-sub-row');
+    sub.replaceChildren(copyControl(d.device_id, 14), node('span', `App v${d.app_version || '1.0.0'}`), node('span', `IP ${d.ip_address || 'Not recorded'}`));
+
+    primaryBtn.hidden = false;
+    primaryBtn.textContent = 'Authorize to License';
+    primaryBtn.onclick = () => openAssignDeviceDialog(d);
+
+    const isRevoked = d.status === 'REVOKED';
+    const menuItems = [
+      { label: isRevoked ? 'Reactivate Workstation' : 'Revoke Workstation', danger: !isRevoked, onClick: () => confirmAction('devices', d.device_id, isRevoked, { label: d.device_id }) },
+      { separator: true },
+      { label: 'Delete Device Record', danger: true, onClick: () => openDeleteDeviceDialog(d) },
+    ];
+    overflowWrap.replaceWith(createOverflowMenuKeepIds(menuItems));
+    renderInspectBody();
+    return;
+  }
+
+  const lic = data.license;
+  el('inspect-eyebrow').textContent = 'CUSTOMER LICENSE';
+  el('inspect-title').textContent = lic.customer || 'Customer License';
+  el('inspect-status-wrap').replaceChildren(
+    badge(lic.status),
+    node('span', expiryCountdown(lic.expires_at, lic.status, refTime), 'badge neutral')
+  );
+  const sub = el('inspect-sub-row');
+  sub.replaceChildren(
+    copyControl(lic.license_id, 14),
+    node('span', `Expires ${stamp(lic.expires_at)}`),
+    node('span', `Owner Sync: ${lic.last_synced_at ? timeAgo(lic.last_synced_at, refTime) : 'Never'}`)
+  );
+
+  primaryBtn.hidden = false;
+  primaryBtn.textContent = 'Renew';
+  primaryBtn.onclick = () => openRenewDialog(lic);
+
+  const isInactive = lic.status === 'REVOKED' || lic.status === 'ARCHIVED';
+  const menuItems = [
+    { label: 'Edit Configuration', onClick: () => openEditLicenseDialog(lic) },
+    { label: 'Regenerate Activation Key', onClick: () => openRegenerateKeyDialog(lic) },
+    { separator: true },
+    { label: isInactive ? 'Reactivate License' : 'Revoke License', danger: !isInactive, onClick: () => confirmAction('licenses', lic.license_id, isInactive, { label: lic.customer }) },
+  ];
+  if (lic.status !== 'ARCHIVED') {
+    menuItems.push({ label: 'Archive License', danger: true, onClick: () => openArchiveDialog(lic) });
+  }
+  overflowWrap.replaceWith(createOverflowMenuKeepIds(menuItems));
+  renderInspectBody();
+}
+
+function createOverflowMenuKeepIds(items) {
+  const wrap = createOverflowMenu(items);
+  const btn = wrap.querySelector('button');
+  btn.id = 'inspect-overflow-btn';
+  const menu = wrap.querySelector('.overflow-menu');
+  menu.id = 'inspect-overflow-menu';
+  return wrap;
+}
+
+function renderInspectBody() {
+  const body = el('inspect-body');
+  const data = inspectState.data;
+  if (!data) return;
+  body.replaceChildren();
+  const tab = inspectState.tab;
+  const refTime = data.server_time ? new Date(data.server_time) : new Date();
+
+  if (tab === 'overview') {
+    const lic = data.license;
+    const grid = node('div', null, 'inspect-summary-grid');
+    grid.append(
+      statBox('License Status', friendly(lic.status), expiryCountdown(lic.expires_at, lic.status, refTime)),
+      statBox('Desktop Capacity', `${lic.authorized_devices} / ${lic.max_devices}`, `${data.desktop_devices.length} linked workstation${data.desktop_devices.length === 1 ? '' : 's'}`),
+      statBox('Mobile Access', `${lic.mobile_authorized_count} / ${lic.mobile_limit}`, lic.mobile_pending_count ? `${lic.mobile_pending_count} pending approval` : 'All mobiles reviewed'),
+      statBox('Owner Snapshot Sync', lic.last_synced_at ? timeAgo(lic.last_synced_at, refTime) : 'Never synced', lic.last_synced_at ? stampExact(lic.last_synced_at) : 'Waiting for desktop sync')
+    );
+    body.append(grid);
+
+    // Linked desktops + mobiles cards (click jumps directly to its tab)
+    body.append(node('div', `Linked Workstations (${data.desktop_devices.length})`, 'inspect-section-title'));
+    if (!data.desktop_devices.length) {
+      body.append(node('p', 'No desktop workstations linked yet.', 'empty-state'));
+    } else {
+      const dGrid = node('div', null, 'linked-cards-grid');
+      for (const d of data.desktop_devices) {
+        const act = getDeviceActivity(d, refTime, data.heartbeat_threshold_seconds, data.recent_threshold_seconds);
+        const card = node('button', null, 'linked-summary-card');
+        card.type = 'button';
+        const head = node('div', null, 'linked-summary-head');
+        const t = node('span', null, 'linked-summary-title');
+        t.append(icon('device'), node('span', d.device_info?.os?.product_name || `Desktop (${truncateId(d.device_id, 8)})`));
+        head.append(t, badge(d.effective_status));
+        const meta1 = node('div', `${act.status} · IP ${d.ip_address || 'Not recorded'} · App v${d.app_version || '1.0.0'}`, 'linked-summary-meta');
+        const meta2 = node('div', `Last heartbeat: ${stampExact(d.last_seen)}`, 'linked-summary-meta');
+        card.append(head, meta1, meta2);
+        card.onclick = () => {
+          inspectState.selectedDesktopId = d.device_id;
+          inspectState.tab = 'desktop';
+          setHashForInspect();
+          syncInspectTabs();
+          renderInspectBody();
+        };
+        dGrid.append(card);
+      }
+      body.append(dGrid);
+    }
+
+    body.append(node('div', `Linked Mobile Devices (${data.mobile_devices.length})`, 'inspect-section-title'));
+    if (!data.mobile_devices.length) {
+      body.append(node('p', 'No mobiles connected yet.', 'empty-state'));
+    } else {
+      const mGrid = node('div', null, 'linked-cards-grid');
+      for (const m of data.mobile_devices) {
+        const card = node('button', null, 'linked-summary-card');
+        card.type = 'button';
+        const head = node('div', null, 'linked-summary-head');
+        const t = node('span', null, 'linked-summary-title');
+        t.append(icon('mobile'), node('span', m.device_name || 'Owner Mobile'));
+        head.append(t, badge(m.status));
+        const hw = [m.manufacturer, m.device_model, m.platform].filter(Boolean).join(' · ') || 'Mobile';
+        const loc = m.last_lat != null ? `${Number(m.last_lat).toFixed(4)}, ${Number(m.last_lng).toFixed(4)}` : (m.location_status_label || 'No location');
+        card.append(head, node('div', hw, 'linked-summary-meta'), node('div', `Last seen ${timeAgo(m.last_seen, refTime)} · Location: ${loc}`, 'linked-summary-meta'));
+        card.onclick = () => {
+          inspectState.focusMobileId = m.mobile_id;
+          inspectState.tab = 'mobiles';
+          setHashForInspect();
+          syncInspectTabs();
+          renderInspectBody();
+        };
+        mGrid.append(card);
+      }
+      body.append(mGrid);
+    }
+    return;
+  }
+
+  if (tab === 'desktop') {
+    const desktops = data.desktop_devices || [];
+    if (!desktops.length) {
+      body.append(node('p', 'No desktop workstations linked to this license.', 'empty-state'));
       return;
     }
-    const mobId = activeMobileAuditDevice.mobile_id || activeMobileAuditDevice.id;
-    if (tab === 'locations') {
-      const data = await api(`/mobile-devices/${encodeURIComponent(mobId)}/locations?limit=50`);
-      const locs = data.locations || [];
-      if (!locs.length) {
-        body.replaceChildren(node('p', data.location_status_label || 'No location fixes recorded for this mobile device.', 'empty'));
-        return;
+    if (desktops.length > 1) {
+      const pills = node('div', null, 'selector-pills');
+      for (const d of desktops) {
+        const p = button(
+          `${d.device_info?.os?.product_name || truncateId(d.device_id, 8)} (${friendly(d.effective_status)})`,
+          () => {
+            inspectState.selectedDesktopId = d.device_id;
+            renderInspectBody();
+          },
+          `secondary small-btn selector-pill${d.device_id === inspectState.selectedDesktopId ? ' active' : ''}`
+        );
+        pills.append(p);
       }
-      body.replaceChildren(...locs.map(loc => {
-        const item = node('div', null, 'mobile-audit-item');
-        const top = node('div', null, 'mobile-audit-item-top');
-        const acc = loc.accuracy_m != null ? ` ±${Math.round(loc.accuracy_m)}m` : '';
-        top.append(node('strong', `${Number(loc.lat).toFixed(5)}, ${Number(loc.lng).toFixed(5)}${acc}`, 'mono'), node('span', `${loc.source} · ${stampExact(loc.recorded_at)}`, 'sub-label'));
-        item.append(top);
-        const bottom = node('div', null, 'mobile-audit-item-top');
-        bottom.append(node('span', `IP: ${loc.ip_address || '—'}`, 'mono small-id'), mapsAnchor(loc.lat, loc.lng, 'Open in Maps'));
-        item.append(bottom);
-        return item;
-      }));
-    } else {
-      const data = await api(`/mobile-devices/${encodeURIComponent(mobId)}/shares?limit=50`);
-      const shares = data.shares || [];
-      if (!shares.length) {
-        body.replaceChildren(node('p', 'No bill share events logged from this mobile device.', 'empty'));
-        return;
+      body.append(pills);
+    }
+    const d = desktops.find(x => x.device_id === inspectState.selectedDesktopId) || desktops[0];
+    body.append(renderDesktopDetailTab(d, refTime, data.heartbeat_threshold_seconds || heartbeatThreshold));
+    return;
+  }
+
+  if (tab === 'mobiles') {
+    const mobiles = data.mobile_devices || [];
+    if (!mobiles.length) {
+      body.append(node('p', 'No mobiles connected yet.', 'empty-state'));
+      return;
+    }
+    const active = mobiles.filter(m => m.status !== 'revoked');
+    const revoked = mobiles.filter(m => m.status === 'revoked');
+
+    if (active.length) {
+      body.append(node('div', `Active & Pending Mobiles (${active.length})`, 'inspect-section-title'));
+      for (const m of active) {
+        body.append(renderMobileCard(m, data.license, refTime));
       }
-      body.replaceChildren(...shares.map(s => {
-        const item = node('div', null, 'mobile-audit-item');
-        const top = node('div', null, 'mobile-audit-item-top');
-        top.append(node('strong', `Bill #${s.bill_no || s.bill_id || '—'} · ₹${Number(s.amount || 0).toFixed(2)}`), badge(s.share_type));
-        item.append(top);
-        item.append(node('span', `Shared ${stampExact(s.shared_at)} (${timeAgo(s.shared_at)})`, 'sub-label'));
-        return item;
-      }));
     }
-  } catch (err) {
-    body.replaceChildren(node('p', err.message || 'Failed to load audit details', 'error'));
-  }
-}
-
-function openMobileAuditDialog(mobile, defaultTab = 'locations') {
-  activeMobileAuditDevice = mobile;
-  if (el('mobile-audit-title')) {
-    el('mobile-audit-title').textContent = mobile ? `${mobile.device_name || 'Owner Mobile'} Audit` : 'Recent Bill Share Log';
-  }
-  if (el('mobile-audit-sub')) {
-    el('mobile-audit-sub').textContent = mobile
-      ? `${[mobile.manufacturer, mobile.device_model, mobile.platform, mobile.os_version].filter(Boolean).join(' · ')} · FP: ${mobile.fingerprint_hash || '—'}`
-      : 'Latest 50 bill PDF / WhatsApp shares across all owner mobiles';
-  }
-  if (el('mobile-tab-locations')) {
-    el('mobile-tab-locations').style.display = mobile ? '' : 'none';
-  }
-  el('mobile-audit-dialog')?.showModal();
-  loadMobileAuditTab(mobile ? defaultTab : 'shares');
-}
-
-function renderAlerts(alerts, total) {
-  const target = el('alerts'); target.replaceChildren(); el('alert-count').textContent = total;
-  if (!alerts.length) {const object = node('div',null,'empty-icon');object.append(icon('check'));const empty = node('p',null,'empty');empty.append(node('strong','All installations reviewed'),node('span','No unacknowledged installation alerts.'));target.append(object,empty);}
-  for (const a of alerts) {
-    const card = node('article',null,'alert'), top = node('div',null,'alert-top');top.append(button(a.customer || 'Unassociated installation',()=>showDevice(a.device_id),'text-button alert-title'),badge('NEW'));
-    const meta = node('div',null,'alert-meta');
-    meta.append(node('div','License: ' + (a.license_id || 'Not associated'),'mono'));
-    if (a.ip_address) {
-      meta.append(node('div', `🌐 IP: ${a.ip_address}`, 'alert-ip-pill mono'));
+    if (revoked.length) {
+      const div = node('div', null, 'section-divider');
+      div.append(node('span', `Revoked Mobiles (${revoked.length})`));
+      body.append(div);
+      for (const m of revoked) {
+        body.append(renderMobileCard(m, data.license, refTime));
+      }
     }
-    const osTxt = a.device_info?.os?.product_name || `App v${a.app_version || '1.0.0'}`;
-    meta.append(node('div', `🪟 ${osTxt}`));
-    if (a.device_info?.integrity?.is_vm) {
-      meta.append(node('div', `⚠️ VM: ${a.device_info.integrity.vm_hypervisor || 'Virtual Machine'}`, 'alert-vm-pill'));
-    }
-    meta.append(node('small','First seen ' + stamp(a.first_seen)));
-    
-    const bottom = node('div',null,'alert-bottom');
-    const inspectBtn = button('Inspect', () => showDevice(a.device_id), 'mini-inspect-btn secondary');
-    const ack = button('Acknowledge',async () => {
-      ack.disabled = true;
-      try {await api(`/alerts/${encodeURIComponent(a.id)}/acknowledge`,{});el('result').textContent='Installation alert acknowledged.';await refresh();}
-      catch(error){el('error').textContent=error.message;}finally{ack.disabled=false;}
-    });
-    const actionsGroup = node('div', null, 'alert-btn-group');
-    actionsGroup.append(inspectBtn, ack);
-    bottom.append(node('span','Awaiting review'), actionsGroup);
-    card.append(top,node('p',a.device_id,'mono'),meta,bottom);
-    target.append(card);
+    return;
   }
-  if (total > alerts.length) target.append(node('p',`Showing the latest ${alerts.length} of ${total} outstanding alerts. Acknowledge reviewed alerts to reveal older records.`,'detail-note'));
-  target.setAttribute('aria-busy','false');
+
+  if (tab === 'location') {
+    const mobiles = data.mobile_devices || [];
+    let locations = data.locations || [];
+    if (mobiles.length > 1) {
+      const filterRow = node('div', null, 'toolbar');
+      const sel = document.createElement('select');
+      const allOpt = document.createElement('option');
+      allOpt.value = 'all';
+      allOpt.textContent = 'All mobile devices';
+      sel.append(allOpt);
+      for (const m of mobiles) {
+        const opt = document.createElement('option');
+        opt.value = m.mobile_id;
+        opt.textContent = `${m.device_name || 'Mobile'}${m.device_model ? ` (${m.device_model})` : ''}`;
+        sel.append(opt);
+      }
+      sel.value = inspectState.locationFilterMobileId || 'all';
+      sel.onchange = () => {
+        inspectState.locationFilterMobileId = sel.value;
+        renderInspectBody();
+      };
+      filterRow.append(sel, node('span', `${locations.length} total fixes recorded`, 'section-meta'));
+      body.append(filterRow);
+    }
+
+    if (inspectState.locationFilterMobileId && inspectState.locationFilterMobileId !== 'all') {
+      locations = locations.filter(l => l.mobile_device_id === inspectState.locationFilterMobileId);
+    }
+
+    if (!locations.length) {
+      body.append(node('p', 'No foreground location fixes recorded yet.', 'empty-state'));
+      return;
+    }
+
+    const latest = locations[0];
+    const topStrip = node('div', null, 'detail-card');
+    const topHead = node('div', null, 'detail-card-head');
+    topHead.style.marginBottom = '0';
+    topHead.style.paddingBottom = '0';
+    topHead.style.borderBottom = '0';
+    const left = node('div');
+    left.append(
+      node('div', `Latest Fix · ${latest.device_name || 'Mobile'} (${locations.length} recorded)`, 'cell-primary'),
+      node('div', `${Number(latest.lat).toFixed(5)}, ${Number(latest.lng).toFixed(5)}${latest.accuracy_m != null ? ` · ±${Math.round(latest.accuracy_m)}m` : ''} · ${stampExact(latest.recorded_at)}`, 'cell-sub mono')
+    );
+    topHead.append(left, mapsAnchor(latest.lat, latest.lng, 'Open Latest in Maps'));
+    topStrip.append(topHead);
+    body.append(topStrip);
+
+    const card = node('div', null, 'surface-card');
+    const wrap = node('div', null, 'table-wrap');
+    const tbl = document.createElement('table');
+    tbl.innerHTML = '<thead><tr><th>Time</th><th>Mobile</th><th>Coordinates</th><th>Source &amp; IP</th><th class="col-actions">Map</th></tr></thead>';
+    const tbody = document.createElement('tbody');
+    for (const loc of locations) {
+      const tr = document.createElement('tr');
+      const acc = loc.accuracy_m != null ? ` (±${Math.round(loc.accuracy_m)}m)` : '';
+      tr.append(
+        node('td', `${stampExact(loc.recorded_at)}`),
+        node('td', `${loc.device_name || 'Mobile'}${loc.device_model ? ` · ${loc.device_model}` : ''}`),
+        node('td', `${Number(loc.lat).toFixed(5)}, ${Number(loc.lng).toFixed(5)}${acc}`, 'mono'),
+        node('td', `${friendly(loc.source)} · ${loc.ip_address || '—'}`)
+      );
+      const tdMap = node('td', null, 'actions');
+      tdMap.append(mapsAnchor(loc.lat, loc.lng, 'Open in Maps'));
+      tr.append(tdMap);
+      tbody.append(tr);
+    }
+    tbl.append(tbody);
+    wrap.append(tbl);
+    card.append(wrap);
+    body.append(card);
+    return;
+  }
+
+  if (tab === 'shares') {
+    let shares = data.shares || [];
+    if (!shares.length) {
+      body.append(node('p', 'No bills shared from mobile yet.', 'empty-state'));
+      return;
+    }
+    const card = node('div', null, 'surface-card');
+    const wrap = node('div', null, 'table-wrap');
+    const tbl = document.createElement('table');
+    tbl.innerHTML = '<thead><tr><th>Bill No</th><th>Amount</th><th>Share Type</th><th>Mobile Device</th><th>Shared Time</th></tr></thead>';
+    const tbody = document.createElement('tbody');
+    for (const s of shares) {
+      const tr = document.createElement('tr');
+      tr.append(
+        node('td', `#${s.bill_no || s.bill_id || '—'}`, 'mono'),
+        node('td', `INR ${Number(s.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, 'mono')
+      );
+      const tdType = node('td');
+      tdType.append(badge('neutral', friendly(s.share_type)));
+      tr.append(
+        tdType,
+        node('td', `${s.device_name || 'Mobile'}${s.device_model ? ` (${s.device_model})` : ''}`),
+        node('td', stampExact(s.shared_at))
+      );
+      tbody.append(tr);
+    }
+    tbl.append(tbody);
+    wrap.append(tbl);
+    card.append(wrap);
+    body.append(card);
+    return;
+  }
+
+  if (tab === 'history') {
+    let history = data.history || [];
+    const filterRow = node('div', null, 'toolbar');
+    const sel = document.createElement('select');
+    for (const [val, lbl] of [['all', 'All events'], ['license', 'License events'], ['desktop', 'Desktop events'], ['mobile', 'Mobile events'], ['security', 'Security alerts']]) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = lbl;
+      sel.append(opt);
+    }
+    sel.value = inspectState.historyFilterCategory || 'all';
+    sel.onchange = () => {
+      inspectState.historyFilterCategory = sel.value;
+      renderInspectBody();
+    };
+    if (inspectState.historyFilterCategory !== 'all') {
+      history = history.filter(h => h.category === inspectState.historyFilterCategory);
+    }
+    filterRow.append(sel, node('span', `${history.length} event${history.length === 1 ? '' : 's'} (view/heartbeat noise excluded)`, 'section-meta'));
+    body.append(filterRow);
+
+    if (!history.length) {
+      body.append(node('p', 'No activity events recorded for this selection.', 'empty-state'));
+      return;
+    }
+    const card = node('div', null, 'surface-card');
+    const list = node('div', null, 'audit-timeline');
+    for (const h of history) {
+      const row = node('div', null, 'audit-row');
+      const ico = node('span', null, 'audit-icon');
+      ico.append(icon(h.category === 'license' ? 'shield' : h.category === 'mobile' ? 'mobile' : h.category === 'security' ? 'alert' : 'device'));
+      const col = node('div');
+      const t = node('div', null, 'audit-row-title');
+      t.append(node('strong', friendly(h.event)), node('span', friendly(h.category), 'badge neutral'));
+      const parts = [`Actor: ${h.actor}`];
+      if (h.detail) parts.push(h.detail);
+      if (h.ip_address) parts.push(`IP ${h.ip_address}`);
+      col.append(t, node('div', parts.join(' · '), 'audit-row-sub'));
+      row.append(ico, col, node('time', stampExact(h.created_at), 'audit-time'));
+      list.append(row);
+    }
+    card.append(list);
+    body.append(card);
+  }
 }
 
-function auditRow(a) {
-  const row = node('div',null,'audit-row'), glyph=node('span',null,'audit-icon');glyph.append(icon(a.event.includes('revok') || a.event.includes('license') ? 'shield' : a.event.includes('device') ? 'device' : 'clock'));
-  const body = node('div');body.append(node('strong',friendly(a.event)),node('p',`${a.actor}${a.device_id ? ' · '+a.device_id : ''}${a.reason ? ' · '+a.reason : ''}`));row.append(glyph,body,node('time',stamp(a.created_at),'audit-time'));return row;
+function statBox(label, val, sub) {
+  const box = node('div', null, 'inspect-stat-box');
+  box.append(node('div', label, 'label'), node('div', val, 'val'), node('div', sub, 'sub'));
+  return box;
 }
 
-const POLL_INTERVAL = 30000;
-const BASE_RETRY_DELAY = 2000;
-const MAX_RETRIES = 5;
-let pollTimer = null;
-let retryCount = 0;
-let consecutiveFailures = 0;
-let isRefreshing = false;
-let queuedRefresh = false;
+function specItem(label, value, extraCls = '') {
+  const item = node('div', null, 'spec-item');
+  item.append(node('span', label, 'spec-label'), node('span', value || '—', `spec-val ${extraCls}`));
+  return item;
+}
 
+function renderDesktopDetailTab(d, refTime, hbSec) {
+  const wrap = node('div');
+  wrap.style.display = 'flex';
+  wrap.style.flexDirection = 'column';
+  wrap.style.gap = '14px';
+
+  const info = d.device_info || {};
+  const os = info.os || {};
+  const hw = info.hardware || {};
+  const net = info.network || {};
+  const sec = info.security || {};
+  const sess = info.session || {};
+  const rt = info.runtime || {};
+  const pos = info.pos_peripherals || {};
+  const integrity = info.integrity || {};
+  const db = info.database || {};
+  const diag = info.diagnostics || {};
+  const hasTelemetry = Boolean(d.device_info && Object.keys(d.device_info).length > 0);
+  const act = getDeviceActivity(d, refTime, hbSec);
+
+  const isLowDisk = db.low_disk_warning === true || (db.disk_free_gb != null && db.disk_free_gb < 2) || (hw.disk?.free_gb != null && hw.disk.free_gb < 2);
+  const diskFreeGb = db.disk_free_gb != null ? db.disk_free_gb : hw.disk?.free_gb;
+
+  if (hasTelemetry && integrity.clock_rollback_detected) {
+    const b = node('div', null, 'alert-strip');
+    b.append(icon('alert'), node('span', `Clock tamper / rollback detected (${Math.round(integrity.clock_delta_seconds || 0)}s delta).`));
+    wrap.append(b);
+  }
+  if (hasTelemetry && isLowDisk) {
+    const b = node('div', null, 'alert-strip');
+    b.append(icon('alert'), node('span', `Low root disk space: ${diskFreeGb != null ? diskFreeGb.toFixed(1) : '<2'} GB free.`));
+    wrap.append(b);
+  }
+
+  // Identity + Actions Card
+  const idCard = node('div', null, 'detail-card');
+  const head = node('div', null, 'detail-card-head');
+  const titleWrap = node('div', null, 'detail-card-title');
+  const osName = os.product_name || (os.system ? `${os.system} ${os.release || ''}` : 'Windows Workstation');
+  titleWrap.append(icon('device'), node('h3', osName), badge(d.effective_status));
+  const actBadge = node('span', null, 'badge neutral');
+  actBadge.append(node('i', null, 'dot ' + act.dot), node('span', `${act.status} (${act.detail})`));
+  titleWrap.append(actBadge);
+
+  const menuItems = [];
+  if (!d.license_id) {
+    menuItems.push({ label: 'Authorize to License', onClick: () => openAssignDeviceDialog(d) });
+  } else {
+    menuItems.push({ label: 'Unlink from License', danger: true, onClick: () => openUnlinkDialog(d) });
+  }
+  const isRevoked = d.status === 'REVOKED';
+  menuItems.push({
+    label: isRevoked ? 'Reactivate Workstation' : 'Revoke Workstation',
+    danger: !isRevoked,
+    onClick: () => confirmAction('devices', d.device_id, isRevoked, { label: d.customer || d.device_id }),
+  });
+  menuItems.push({ separator: true });
+  menuItems.push({ label: 'Delete Device Record', danger: true, onClick: () => openDeleteDeviceDialog(d) });
+  head.append(titleWrap, createOverflowMenu(menuItems));
+
+  const grid = node('div', null, 'spec-grid');
+  const devIdItem = node('div', null, 'spec-item');
+  devIdItem.append(node('span', 'Device ID', 'spec-label'), copyControl(d.device_id, 18));
+  grid.append(
+    devIdItem,
+    specItem('Primary IP & Hostname', `${d.ip_address || net.primary_ipv4 || 'Not recorded'}${net.hostname ? ` (${net.hostname})` : ''}`, 'mono'),
+    specItem('App Version', `v${d.app_version || '1.0.0'}`),
+    specItem('Workstation User', `${sess.username && sess.username !== 'unknown' ? sess.username : (d.customer || 'User')} · ${sess.session_type || 'Console'}`),
+    specItem('Last Heartbeat', `${stampExact(d.last_seen)} (${timeAgo(d.last_seen, refTime)})`),
+    specItem('First Registered / Activated', `${stamp(d.first_seen)} · ${d.first_activation ? stamp(d.first_activation) : 'Pending'}`),
+    specItem('BIOS / Hardware Fingerprint', pos.bios_serial || hw.bios_serial || info.fingerprint_hash || 'Reported via telemetry', 'mono'),
+    specItem('Telemetry Detection', d.detection === 'NEW' ? 'Awaiting admin review' : 'Reviewed')
+  );
+  idCard.append(head, grid);
+  wrap.append(idCard);
+
+  // Security Posture Card
+  const secCard = node('div', null, 'detail-card');
+  const secHead = node('div', null, 'detail-card-head');
+  const secTitle = node('div', null, 'detail-card-title');
+  secTitle.append(icon('shield'), node('h3', 'Security & Workstation Integrity'));
+  secHead.append(secTitle);
+  secCard.append(secHead);
+  if (hasTelemetry) {
+    const chips = node('div', null, 'chip-grid');
+    chips.append(
+      postureChip('Environment', integrity.is_vm ? `Virtual Machine (${integrity.vm_hypervisor || 'Detected'})` : 'Physical PC (Bare Metal)', integrity.is_vm ? 'warn' : 'ok'),
+      postureChip('Clock Integrity', integrity.clock_rollback_detected ? `Tamper / Skew (${Math.round(integrity.clock_delta_seconds || 0)}s)` : 'Verified & Synchronized', integrity.clock_rollback_detected ? 'danger' : 'ok'),
+      postureChip('Windows Firewall', sec.firewall_enabled !== false ? 'Active' : 'Disabled', sec.firewall_enabled !== false ? 'ok' : 'warn'),
+      postureChip('Antivirus', (sec.antivirus || []).map(a => a.name).join(', ') || 'Defender / Active', 'ok'),
+      postureChip('Concurrent Instances', (integrity.concurrent_instances || 1) > 1 ? `${integrity.concurrent_instances} active` : 'Single instance', (integrity.concurrent_instances || 1) > 1 ? 'warn' : 'ok'),
+      postureChip('Privilege Level', sec.is_admin ? 'Administrator' : 'Standard User', 'ok')
+    );
+    secCard.append(chips);
+  } else {
+    secCard.append(node('p', 'Security posture will appear after the next desktop heartbeat.', 'empty-state'));
+  }
+  wrap.append(secCard);
+
+  // Hardware, Printers & Storage Card (no sales activity, no raw JSON)
+  const hwCard = node('div', null, 'detail-card');
+  const hwHead = node('div', null, 'detail-card-head');
+  const hwTitle = node('div', null, 'detail-card-title');
+  hwTitle.append(icon('database'), node('h3', 'Hardware, Peripherals & Runtime'));
+  hwHead.append(hwTitle);
+  hwCard.append(hwHead);
+  if (hasTelemetry) {
+    const screenObj = pos.screen || hw.screen || {};
+    const screenTxt = screenObj.resolution || (screenObj.width ? `${screenObj.width}x${screenObj.height}` : 'Unknown');
+    const printers = (pos.printers || []).map(p => p.name + (p.is_pos_printer ? ' [POS]' : '')).join(', ') || 'None detected';
+    const scanners = (pos.barcode_scanners || []).map(s => s.name || 'Scanner').join(', ') || (pos.has_barcode_scanner ? 'Generic HID Scanner' : 'None');
+    const hwGrid = node('div', null, 'spec-grid');
+    hwGrid.append(
+      specItem('System OS & Arch', `${osName}${os.build_number ? ` (Build ${os.build_number})` : ''} · ${os.machine || '64-bit'}`),
+      specItem('Display & Scaling', `${screenTxt}${screenObj.dpi_scaling_percent ? ` @ ${screenObj.dpi_scaling_percent}% DPI` : ''}`),
+      specItem('Connected Printers', printers),
+      specItem('Barcode Scanners', scanners),
+      specItem('Local SQLite DB', `${db.db_size_mb != null ? `${db.db_size_mb.toFixed(1)} MB` : 'Not found'} · ${db.db_path || 'pharmacy.db'}`, 'mono'),
+      specItem('Disk Free Space', diskFreeGb != null ? `${diskFreeGb.toFixed(1)} GB free / ${hw.disk?.total_gb || '—'} GB total` : '—'),
+      specItem('Process RAM & PID', `${diag.process_ram_mb != null ? `${diag.process_ram_mb.toFixed(1)} MB` : '—'} (PID ${rt.process_id || rt.pid || '—'})`, 'mono'),
+      specItem('Uptime & Startup', `${diag.process_uptime_formatted || '—'} · Startup ${diag.startup_seconds != null ? `${diag.startup_seconds.toFixed(2)}s` : '—'}`)
+    );
+    hwCard.append(hwGrid);
+  } else {
+    hwCard.append(node('p', 'Hardware & database diagnostics will appear after the next desktop heartbeat.', 'empty-state'));
+  }
+  wrap.append(hwCard);
+
+  return wrap;
+}
+
+function postureChip(label, value, state = 'ok') {
+  const chip = node('div', null, `posture-chip ${state}`);
+  chip.append(node('span', label), node('strong', value));
+  return chip;
+}
+
+function renderMobileCard(m, lic, refTime) {
+  const isRevoked = m.status === 'revoked';
+  const card = node('div', null, `mobile-card${isRevoked ? ' revoked-card' : ''}${m.mobile_id === inspectState.focusMobileId ? ' highlighted' : ''}`);
+
+  const head = node('div', null, 'mobile-card-head');
+  const titleWrap = node('div', null, 'detail-card-title');
+  titleWrap.append(icon('mobile'), node('h3', m.device_name || 'Owner Mobile'), badge(m.status));
+  if (lic && (lic.status === 'REVOKED' || lic.status === 'EXPIRED' || lic.status === 'ARCHIVED') && m.status === 'approved') {
+    titleWrap.append(badge(lic.status, `Blocked (${friendly(lic.status)} License)`));
+  }
+  if (m.revoked_fingerprint) {
+    titleWrap.append(badge('REVOKED', 'Revoked Fingerprint'));
+  }
+  head.append(titleWrap, copyControl(m.mobile_id, 12));
+  card.append(head);
+
+  const grid = node('div', null, 'spec-grid');
+  const fpItem = node('div', null, 'spec-item');
+  fpItem.append(node('span', 'Fingerprint Hash', 'spec-label'), m.fingerprint_hash ? copyControl(m.fingerprint_hash, 16) : node('span', 'Not reported (legacy app)', 'spec-val'));
+  grid.append(
+    specItem('Manufacturer & Model', [m.manufacturer, m.device_model].filter(Boolean).join(' · ') || 'Not reported'),
+    specItem('Platform & OS', `${m.platform || 'mobile'}${m.os_version ? ` · OS ${m.os_version}` : ''}`),
+    specItem('App Version / Build', m.app_version ? `v${m.app_version}${m.app_build ? ` (${m.app_build})` : ''}` : 'Old APK version'),
+    fpItem,
+    specItem('IP Address', m.last_ip || m.ip_address || 'Not recorded', 'mono'),
+    specItem('Connect Count', `${m.connect_count ?? 1}`),
+    specItem('First Seen', stamp(m.first_seen || m.created_at)),
+    specItem('Last Seen', `${stampExact(m.last_seen)} (${timeAgo(m.last_seen, refTime)})`)
+  );
+  if (m.last_lat != null && m.last_lng != null) {
+    const acc = m.location_accuracy_m != null ? ` (±${Math.round(m.location_accuracy_m)}m)` : '';
+    grid.append(
+      specItem('Last Location', `${Number(m.last_lat).toFixed(5)}, ${Number(m.last_lng).toFixed(5)}${acc}`, 'mono'),
+      specItem('Location Recorded At', m.location_at ? `${stampExact(m.location_at)} (${timeAgo(m.location_at, refTime)})` : 'Recorded')
+    );
+  } else {
+    grid.append(specItem('Location Status', m.location_status_label || 'Not shared'));
+  }
+  if (m.status_reason) {
+    grid.append(specItem('Status Note', m.status_reason));
+  }
+  card.append(grid);
+
+  const actions = node('div', null, 'mobile-card-actions');
+  const leftActs = node('div');
+  leftActs.style.display = 'flex';
+  leftActs.style.gap = '8px';
+  leftActs.style.flexWrap = 'wrap';
+  if (m.last_lat != null && m.last_lng != null) {
+    leftActs.append(mapsAnchor(m.last_lat, m.last_lng, 'Open in Maps'));
+  }
+  leftActs.append(
+    button('Location History', () => {
+      inspectState.locationFilterMobileId = m.mobile_id;
+      inspectState.tab = 'location';
+      setHashForInspect();
+      syncInspectTabs();
+      renderInspectBody();
+    }, 'secondary small-btn'),
+    button('Shares', () => {
+      inspectState.tab = 'shares';
+      setHashForInspect();
+      syncInspectTabs();
+      renderInspectBody();
+    }, 'secondary small-btn')
+  );
+  actions.append(leftActs);
+
+  if (m.status !== 'revoked') {
+    actions.append(
+      createOverflowMenu([
+        {
+          label: 'Revoke Mobile',
+          danger: true,
+          onClick: () => confirmAction('mobile-devices', m.mobile_id, false, { label: m.device_name || m.mobile_id }),
+        },
+      ])
+    );
+  }
+  card.append(actions);
+  return card;
+}
+
+// =========================================================================
+// POLLING & DASHBOARD DATA ORCHESTRATION
+// =========================================================================
 function scheduleNextPoll(delay = POLL_INTERVAL) {
   if (pollTimer) {
     clearTimeout(pollTimer);
@@ -673,7 +1707,7 @@ function scheduleNextPoll(delay = POLL_INTERVAL) {
   }
   if (document.hidden) return;
   pollTimer = setTimeout(async () => {
-    if (document.querySelector('dialog[open]')) {
+    if (document.querySelector('dialog[open]:not(#inspect-drawer)')) {
       scheduleNextPoll(POLL_INTERVAL);
       return;
     }
@@ -688,124 +1722,121 @@ async function refresh() {
   }
   isRefreshing = true;
   queuedRefresh = false;
-
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;
   }
-
   const version = ++refreshVersion;
   el('refresh').disabled = true;
-  el('refresh').setAttribute('aria-busy', 'true');
+
+  const devType = el('device-type')?.value || 'all';
+  const rawDevStatus = el('device-status')?.value || 'all';
+  let backendDevStatus = 'all';
+  let backendActivity = 'all';
+  let backendMobStatus = 'all';
+
+  if (rawDevStatus === 'ACTIVE_OK') {
+    backendDevStatus = 'AUTHORIZED';
+    backendMobStatus = 'approved';
+  } else if (rawDevStatus === 'PENDING') {
+    backendDevStatus = 'PENDING';
+    backendMobStatus = 'pending';
+  } else if (rawDevStatus === 'REVOKED') {
+    backendDevStatus = 'REVOKED';
+    backendMobStatus = 'revoked';
+  } else if (rawDevStatus === 'ONLINE') {
+    backendActivity = 'online';
+  } else if (rawDevStatus === 'OFFLINE') {
+    backendActivity = 'offline';
+  } else if (rawDevStatus === 'NEW' || rawDevStatus === 'EXPIRED' || rawDevStatus === 'UNLINKED') {
+    backendDevStatus = rawDevStatus;
+  }
+
+  const devQ = el('device-search')?.value || '';
+  const limitPerBucket = devType === 'all' ? 100 : PAGE_SIZE;
 
   const params = new URLSearchParams({
-    device_offset: offset,
-    device_limit: pageSize,
-    activity: el('activity').value,
-    device_status: el('device-status').value,
-    device_q: el('device-search').value,
+    device_offset: devType === 'desktop' ? deviceOffset : 0,
+    device_limit: limitPerBucket,
+    activity: backendActivity,
+    device_status: backendDevStatus,
+    device_q: devQ,
     license_offset: licenseOffset,
-    license_limit: pageSize,
-    license_status: el('license-status').value,
-    license_q: el('license-search').value,
-    mobile_offset: mobileOffset,
-    mobile_limit: pageSize,
-    mobile_status: el('mobile-status') ? el('mobile-status').value : 'all',
-    mobile_location: el('mobile-location') ? el('mobile-location').value : 'all',
-    mobile_q: el('mobile-search') ? el('mobile-search').value : '',
-    network_limit: networkLimit,
+    license_limit: PAGE_SIZE,
+    license_status: el('license-status')?.value || 'all',
+    license_q: el('license-search')?.value || '',
+    mobile_offset: devType === 'mobile' ? mobileOffset : 0,
+    mobile_limit: limitPerBucket,
+    mobile_status: backendMobStatus,
+    mobile_location: el('mobile-location')?.value || 'all',
+    mobile_q: devQ,
+    audit_hide_views: String(el('audit-hide-views')?.checked ?? true),
+    audit_category: el('audit-category')?.value || 'all',
+    audit_q: el('audit-search')?.value || '',
+    network_limit: 1,
   });
 
   try {
     const data = await api('/dashboard-data?' + params);
-
     if (version !== refreshVersion) return;
 
+    lastDashboardData = data;
     if (data.me) {
       csrf = data.me.csrf_token || csrf;
       if (data.me.username) el('user').textContent = data.me.username;
       if (data.me.environment) el('environment').textContent = data.me.environment;
     }
 
-    const summary = data.summary;
-    const devices = data.devices;
-    const licenses = data.licenses;
-    const alerts = data.alerts;
-    const audit = data.audit;
-    const network = data.network || devices;
-
+    const summary = data.summary || {};
     heartbeatThreshold = summary.heartbeat_threshold_seconds || 900;
     recentThreshold = summary.recent_threshold_seconds || 86400;
-    lastServerTime = network.server_time || devices.server_time || new Date().toISOString();
+    lastServerTime = data.devices?.server_time || new Date().toISOString();
 
-    // A revocation can remove the last item on a filtered final page. Return to a valid page.
-    if (offset && !devices.devices.length && devices.total <= offset) {
-      offset = Math.max(0, Math.floor(Math.max(0, devices.total - 1) / pageSize) * pageSize);
-      isRefreshing = false;
-      refresh();
-      return;
-    }
-    if (licenseOffset && !licenses.licenses.length && licenses.total <= licenseOffset) {
-      licenseOffset = Math.max(0, Math.floor(Math.max(0, licenses.total - 1) / pageSize) * pageSize);
-      isRefreshing = false;
-      refresh();
-      return;
-    }
-
-    renderSummary(summary);
-    renderDevices(devices);
-    renderLicenses(licenses);
-    renderMobileDevices(data.mobile_devices || { total: 0, mobile_devices: [] });
-    renderAlerts(alerts, summary.new_alerts);
-    el('audit').replaceChildren(...audit.map(auditRow));
-    el('audit').setAttribute('aria-busy', 'false');
-    if (!audit.length) el('audit').append(node('p', 'No administrator events recorded.', 'empty'));
+    renderKpis(summary);
+    renderAlertsPanel(
+      data.alerts || [],
+      (data.mobile_devices?.mobile_devices || []).filter(m => m.status === 'pending'),
+      summary.new_alerts
+    );
+    renderOverviewActivity(data.audit || []);
+    renderLicensesTable(data.licenses || { total: 0, licenses: [] });
+    renderUnifiedDevicesTable(data);
+    renderAuditList(data.audit || []);
 
     lastSync = new Date();
     retryCount = 0;
     consecutiveFailures = 0;
     el('error').textContent = '';
-    el('last-sync').textContent = 'Synced ' + lastSync.toLocaleTimeString(undefined, {hour:'2-digit', minute:'2-digit'});
-    connection('', 'API reachable');
-    el('connection').title = 'Last successful API sync: ' + lastSync.toLocaleString();
-    el('freshness').textContent = `*Online: heartbeat within ${heartbeatThreshold / 60} minutes. Updated ${stampExact(lastServerTime)}. Earlier heartbeats are offline, not live connections.`;
+    updateTopbarMeta();
+    setConnection('', 'API reachable');
 
-    networkDevices = network.devices;
-    el('network-count').textContent = `${network.devices.length} of ${network.total} devices`;
-    el('network-count').title = 'Latest registered devices; all installations are searchable in the inventory.';
-    renderRoster();
-    if (scene) scene.update(networkDevices);
-    else if (usingFallback) {
-      const count = el('network-stage').querySelectorAll('.fallback-device').length;
-      if (count !== networkDevices.length) fallbackNetwork();
-    } else ensureScene();
+    // Also silently keep open inspect view up to date before resolving refresh()
+    if (inspectState.open && inspectState.mode === 'license' && inspectState.licenseId) {
+      try {
+        const insData = await api(`/licenses/${encodeURIComponent(inspectState.licenseId)}/inspect`);
+        if (inspectState.open && inspectState.licenseId === insData.license?.license_id) {
+          inspectState.data = insData;
+          renderInspectDrawer();
+        }
+      } catch {
+        // Ignore background inspect refresh errors
+      }
+    }
 
     scheduleNextPoll(POLL_INTERVAL);
   } catch (error) {
     consecutiveFailures += 1;
-    if (consecutiveFailures >= 2) {
+    if (consecutiveFailures >= 2 || lastSync === null) {
       el('error').textContent = error.message;
-      connection('disconnected', 'Sync unavailable');
-      if (!lastSync) {
-        el('scene-loading').textContent = 'Device data unavailable. Refresh to retry.';
-        el('scene-state').textContent = 'Waiting for API data';
-      }
-    } else if (!lastSync) {
-      connection('pending', 'Connecting…');
-    }
-    if (retryCount < MAX_RETRIES) {
-      const delay = Math.min(BASE_RETRY_DELAY * Math.pow(2, retryCount), POLL_INTERVAL);
-      retryCount++;
-      scheduleNextPoll(delay);
+      setConnection('disconnected', 'Sync unavailable');
     } else {
-      scheduleNextPoll(POLL_INTERVAL);
+      setConnection('pending', 'Reconnecting…');
     }
+    const delay = retryCount < MAX_RETRIES ? Math.min(BASE_RETRY_DELAY * Math.pow(2, retryCount++), POLL_INTERVAL) : POLL_INTERVAL;
+    scheduleNextPoll(delay);
   } finally {
     isRefreshing = false;
-    if (version === refreshVersion) {
-      el('refresh').disabled = false;
-      el('refresh').setAttribute('aria-busy', 'false');
-    }
+    if (version === refreshVersion) el('refresh').disabled = false;
     if (queuedRefresh) {
       queuedRefresh = false;
       refresh();
@@ -813,952 +1844,28 @@ async function refresh() {
   }
 }
 
-function renderRoster() {
-  el('network-roster').replaceChildren(...networkDevices.map(d => {
-    const act = getDeviceActivity(d);
-    const b = button(null, () => showDevice(d.device_id), '');
-    b.dataset.deviceId = d.device_id;
-    b.setAttribute('aria-label', `${d.customer || 'Unassociated'} · ${d.device_id} · ${act.status} · ${friendly(d.effective_status)} · IP: ${d.ip_address || 'Not recorded'}`);
-    const ipText = d.ip_address || 'No IP';
-    b.append(
-      node('i', null, 'dot ' + deviceColor(d)),
-      node('strong', d.customer || d.device_id.slice(0, 8)),
-      node('span', ipText, 'mono small-roster-ip')
-    );
-    b.classList.toggle('selected', selectedDevice === d.device_id);
-    return b;
-  }));
-  if (!networkDevices.length) el('network-roster').append(node('p', 'No registered devices.', 'detail-note'));
-}
-
-function selectDevice(id) {
-  selectedDevice = id;
-  scene?.select(id);
-  el('network-roster').querySelectorAll('button').forEach(b => {
-    b.classList.toggle('selected', b.dataset.deviceId === id);
-    b.setAttribute('aria-pressed', String(b.dataset.deviceId === id));
-  });
-}
-
-function fallbackNetwork() {
-  usingFallback = true;
-  const stage = el('network-stage');
-  if (stage) {
-    stage.classList.add('fallback-active');
-    stage.style.height = 'auto';
-    stage.style.minHeight = '280px';
-    stage.style.overflow = 'visible';
-  }
-  // Clean up any leftovers from 3D attempts or loaders
-  stage?.querySelectorAll('.network-label, canvas, .scene-loading, .fallback-map').forEach(e => e.remove());
-
-  const map = node('div', null, 'fallback-map');
-  map.style.height = 'auto';
-  map.style.display = 'flex';
-  map.style.flexDirection = 'column';
-  map.append(node('div', 'Licensing server', 'fallback-server'));
-  for (const d of networkDevices) {
-    const act = getDeviceActivity(d);
-    const b = node('div', null, 'fallback-device');
-    b.style.flexShrink = '0';
-    b.setAttribute('role', 'button');
-    b.setAttribute('tabindex', '0');
-    b.onclick = () => showDevice(d.device_id);
-    b.onkeydown = e => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        showDevice(d.device_id);
-      }
-    };
-
-    const headerRow = node('div', null, 'fallback-dev-header');
-    headerRow.append(
-      icon('device'),
-      node('strong', d.customer || d.device_id.slice(0, 8), 'fallback-cust-name'),
-      badge(d.effective_status)
-    );
-    
-    const ipPill = node('div', d.ip_address ? `🌐 ${d.ip_address}` : 'No IP recorded', `fallback-ip-pill mono ${d.ip_address ? 'has-ip' : ''}`);
-    
-    const osText = d.device_info?.os?.product_name || `App v${d.app_version || '1.0.0'}`;
-    const osRow = node('div', `🪟 ${osText}`, 'fallback-os-text');
-
-    const sessType = d.device_info?.session?.session_type || 'Console';
-    const isRdp = sessType === 'RDP';
-    const sessPill = node('span', isRdp ? '⚠️ RDP' : '🖥️ Console', `badge ${isRdp ? 'rdp-badge' : 'console-badge'}`);
-
-    const actRow = node('div', null, 'fallback-act-row');
-    actRow.append(node('i', null, 'dot ' + act.dot), node('span', act.status), sessPill);
-
-    b.append(headerRow, ipPill, osRow, actRow);
-    map.append(b);
-  }
-  stage?.append(map);
-  el('scene-state').textContent = '3D unavailable · accessible device map';
-  el('motion-toggle').disabled = true;
-}
-
-async function ensureScene() {
-  if (!sceneVisible || sceneLoading || scene || !lastSync) return;
-  sceneLoading = true;
-  try {
-    const module = await import('./network.js');
-    scene = module.createNetwork(el('network-stage'), {
-      onSelect: id => showDevice(id),
-      onState: text => el('scene-state').textContent = text,
-      onFailure: () => { scene?.dispose(); scene = null; fallbackNetwork(); },
-      paused: motionPaused,
-      reducedMotion: reducedMotion.matches
-    });
-    scene.update(networkDevices);
-    scene.select(selectedDevice);
-    el('scene-loading')?.remove();
-  } catch {
-    fallbackNetwork();
-  }
-}
-
-const sceneObserver = new IntersectionObserver(entries => {
-  sceneVisible = entries[0].isIntersecting;
-  scene?.setVisible(sceneVisible);
-  if (sceneVisible) ensureScene();
-}, {threshold: .05});
-sceneObserver.observe(el('network-stage'));
-
-function updateMotion() {
-  el('motion-toggle').textContent = reducedMotion.matches ? 'Reduced motion enabled' : motionPaused ? 'Resume motion' : 'Pause motion';
-  el('motion-toggle').disabled = reducedMotion.matches;
-  el('motion-toggle').setAttribute('aria-pressed', String(motionPaused));
-  scene?.setMotion(motionPaused, reducedMotion.matches);
-}
-el('motion-toggle').onclick = () => { motionPaused = !motionPaused; updateMotion(); };
-reducedMotion.addEventListener('change', () => { motionPaused = reducedMotion.matches; updateMotion(); });
-updateMotion();
-
-function detailFields(fields) {
-  const grid = node('dl', null, 'detail-grid');
-  for (const [key, value] of fields) {
-    const row = node('div');
-    row.append(node('dt', key), node('dd', value ?? 'Not associated'));
-    grid.append(row);
-  }
-  return grid;
-}
-
-function openDetail(title, eyebrow) {
-  el('detail-title').textContent = title;
-  el('detail-eyebrow').textContent = eyebrow;
-  el('detail-body').replaceChildren(node('p', 'Loading information…', 'empty'));
-  el('detail-actions').replaceChildren();
-  if (!el('detail-dialog').open) el('detail-dialog').showModal();
-}
-
-function createSpecItem(label, value, valClass = '') {
-  const item = node('div', null, 'spec-item');
-  item.append(node('span', label, 'spec-label'));
-  const valNode = node('span', value ?? '—', `spec-val ${valClass}`);
-  item.append(valNode);
-  return item;
-}
-
-function createSecurityChip(iconChar, label, status, chipClass) {
-  const chip = node('div', null, `security-chip ${chipClass}`);
-  chip.append(node('span', iconChar, 'chip-icon'));
-  const textCol = node('div', null, 'chip-text-col');
-  textCol.append(node('span', label, 'chip-title'), node('strong', status, 'chip-status'));
-  chip.append(textCol);
-  return chip;
-}
-
-function createPendingBox(title, message) {
-  const pendingNotice = node('div', null, 'telemetry-pending-box');
-  pendingNotice.append(
-    node('strong', title),
-    node('p', message)
-  );
-  return pendingNotice;
-}
-
-function renderDeviceInspector(d, refTime) {
-  const container = node('div', null, 'device-inspector');
-  const info = d.device_info || {};
-  const os = info.os || {};
-  const hw = info.hardware || {};
-  const net = info.network || {};
-  const sec = info.security || {};
-  const sess = info.session || {};
-  const rt = info.runtime || {};
-  const pos = info.pos_peripherals || {};
-  const integrity = info.integrity || {};
-  const db = info.database || {};
-  const diag = info.diagnostics || {};
-  const store = info.store_activity || {};
-  const act = getDeviceActivity(d, refTime);
-
-  const hasTelemetry = Boolean(d.device_info && Object.keys(d.device_info).length > 0);
-  const isLowDisk = db.low_disk_warning === true || (db.disk_free_gb != null && db.disk_free_gb < 2) || (hw.disk?.free_gb != null && hw.disk.free_gb < 2);
-  const diskFreeGb = db.disk_free_gb != null ? db.disk_free_gb : hw.disk?.free_gb;
-
-  // 1. Hero Identity Header Card
-  const hero = node('div', null, 'device-hero-card');
-  const heroTop = node('div', null, 'device-hero-top');
-  const heroLeft = node('div', null, 'device-hero-left');
-  const iconWrap = node('div', null, 'device-avatar-icon');
-  iconWrap.append(icon('device'));
-  const titles = node('div', null, 'device-titles');
-  const titleH3 = node('h3', d.customer || 'Unassociated Workstation', 'device-title-text');
-  
-  const idRow = node('div', null, 'device-id-row');
-  const idSpan = node('span', d.device_id, 'mono device-id-text');
-  const copyIdBtn = button('Copy ID', async (e) => {
-    e.stopPropagation();
-    try {
-      await navigator.clipboard.writeText(d.device_id);
-      copyIdBtn.textContent = '✓ Copied';
-      setTimeout(() => { if (copyIdBtn) copyIdBtn.textContent = 'Copy ID'; }, 2000);
-    } catch {
-      prompt('Device ID:', d.device_id);
-    }
-  }, 'mini-copy-btn');
-  idRow.append(idSpan, copyIdBtn);
-  titles.append(titleH3, idRow);
-  heroLeft.append(iconWrap, titles);
-
-  const heroBadges = node('div', null, 'device-hero-badges');
-  heroBadges.append(badge(d.effective_status));
-  const actPill = node('span', null, `activity-badge dot-${act.dot}`);
-  actPill.append(node('i', null, 'dot ' + act.dot), node('span', act.status));
-  heroBadges.append(actPill);
-
-  if (hasTelemetry) {
-    if (integrity.is_vm) {
-      const vmPill = node('span', `⚠️ VM: ${integrity.vm_hypervisor || 'Virtual Machine'}`, 'badge vm-badge-warn');
-      vmPill.title = 'Workstation is running inside a Virtual Machine';
-      heroBadges.append(vmPill);
-    } else if (integrity.is_vm === false) {
-      const pcPill = node('span', '🛡️ Physical PC', 'badge vm-badge-ok');
-      pcPill.title = 'Verified physical bare-metal hardware';
-      heroBadges.append(pcPill);
-    }
-    if (integrity.clock_rollback_detected) {
-      const clkPill = node('span', '⚠️ Clock Tamper', 'badge clock-tamper-badge');
-      clkPill.title = `Clock rollback or delta of ${integrity.clock_delta_seconds}s detected!`;
-      heroBadges.append(clkPill);
-    }
-    if (isLowDisk) {
-      const diskPill = node('span', '⚠️ Low Disk Space', 'badge low-disk-badge');
-      diskPill.title = `Less than 2 GB remaining on root drive (${diskFreeGb != null ? diskFreeGb.toFixed(1) : '<2'} GB)`;
-      heroBadges.append(diskPill);
-    }
-  }
-
-  heroTop.append(heroLeft, heroBadges);
-  hero.append(heroTop);
-
-  // Quick 5-card metric strip
-  const metricStrip = node('div', null, 'telemetry-stat-grid');
-  
-  // Card 1: IP Address
-  const mIp = node('div', null, 'telemetry-stat-card');
-  mIp.append(
-    node('span', 'PRIMARY IP ADDRESS', 'stat-tag'),
-    node('strong', d.ip_address || net.primary_ipv4 || 'Not recorded', 'stat-main-text mono'),
-    node('span', net.hostname ? `Host: ${net.hostname}` : 'Workstation Network', 'stat-sub-text')
-  );
-
-  // Card 2: Operating System
-  const osName = os.product_name || (os.system ? `${os.system} ${os.release || ''}` : 'Windows');
-  const mOs = node('div', null, 'telemetry-stat-card');
-  mOs.append(
-    node('span', 'OPERATING SYSTEM', 'stat-tag'),
-    node('strong', osName, 'stat-main-text'),
-    node('span', os.build_number ? `Build ${os.build_number} · ${os.machine || '64-bit'}` : (d.app_version ? `App v${d.app_version}` : 'System OS'), 'stat-sub-text')
-  );
-
-  // Card 3: User & Session
-  const userName = sess.username && sess.username !== 'unknown' ? sess.username : (d.customer || 'Workstation User');
-  const sessType = sess.session_type && sess.session_type !== 'unknown' ? sess.session_type : 'Local Console';
-  const mUser = node('div', null, 'telemetry-stat-card');
-  mUser.append(
-    node('span', 'WORKSTATION USER', 'stat-tag'),
-    node('strong', userName, 'stat-main-text'),
-    node('span', `${sessType} Session`, 'stat-sub-text')
-  );
-
-  // Card 4: Local Database
-  const mDb = node('div', null, 'telemetry-stat-card');
-  const dbSizeTxt = db.db_size_mb != null ? `${db.db_size_mb.toFixed(1)} MB` : 'Not Found';
-  mDb.append(
-    node('span', 'LOCAL DATABASE', 'stat-tag'),
-    node('strong', dbSizeTxt, 'stat-main-text'),
-    node('span', db.db_found ? 'pharmacy.db · SQLite' : 'No local store DB', 'stat-sub-text')
-  );
-
-  // Card 5: App RAM & Diagnostics
-  const mRam = node('div', null, 'telemetry-stat-card');
-  const ramTxt = diag.process_ram_mb != null ? `${diag.process_ram_mb.toFixed(1)} MB RAM` : (hw.memory?.total_gb ? `${hw.memory.total_gb} GB RAM` : '—');
-  const procUptime = diag.process_uptime_formatted || (sess.uptime_seconds ? `${Math.floor(sess.uptime_seconds/3600)}h uptime` : 'Diagnostics');
-  mRam.append(
-    node('span', 'APP PROCESS RAM', 'stat-tag'),
-    node('strong', ramTxt, 'stat-main-text'),
-    node('span', procUptime, 'stat-sub-text')
-  );
-
-  metricStrip.append(mIp, mOs, mUser, mDb, mRam);
-  hero.append(metricStrip);
-  container.append(hero);
-
-  // Critical Security / System Warning Banners
-  if (integrity.clock_rollback_detected) {
-    const alertBanner = node('div', null, 'telemetry-alert-banner danger');
-    alertBanner.append(
-      node('span', '⚠️', 'alert-banner-icon'),
-      node('div', null, 'alert-banner-text')
-    );
-    alertBanner.lastChild.append(
-      node('strong', 'System Clock Tampering Detected!'),
-      node('p', `System clock rollback or skew of ${Math.round(integrity.clock_delta_seconds || 0)}s was recorded. Potential trial grace or anti-licensing bypass attempt.`)
-    );
-    container.append(alertBanner);
-  }
-  if (isLowDisk) {
-    const diskBanner = node('div', null, 'telemetry-alert-banner warn');
-    diskBanner.append(
-      node('span', '⚠️', 'alert-banner-icon'),
-      node('div', null, 'alert-banner-text')
-    );
-    diskBanner.lastChild.append(
-      node('strong', 'Critical Low Disk Space Warning (< 2 GB Free)!'),
-      node('p', `The workstation disk has only ${diskFreeGb != null ? diskFreeGb.toFixed(1) : '<2'} GB free. Immediate cleanup required to prevent SQLite database corruption.`)
-    );
-    container.append(diskBanner);
-  }
-  if (diag.pending_reboot) {
-    const rebootBanner = node('div', null, 'telemetry-alert-banner info');
-    rebootBanner.append(
-      node('span', 'ℹ️', 'alert-banner-icon'),
-      node('div', null, 'alert-banner-text')
-    );
-    const reasons = (diag.pending_reboot_reasons || []).join(', ') || 'Pending Windows updates';
-    rebootBanner.lastChild.append(
-      node('strong', 'Windows Restart Pending'),
-      node('p', `A system restart is pending to finalize file operations or updates (${reasons}).`)
-    );
-    container.append(rebootBanner);
-  }
-
-  // Section 1: 🖨️ POS Peripherals & Display Hardware
-  const posCard = node('section', null, 'spec-card');
-  const posHeader = node('div', null, 'spec-card-header');
-  posHeader.append(icon('printer'), node('h4', 'POS Peripherals & Display Hardware'));
-  posCard.append(posHeader);
-
-  if (hasTelemetry) {
-    const posBody = node('div', null, 'pos-section-body');
-
-    // Printers sub-block
-    const printerSection = node('div', null, 'pos-block');
-    const printerHeading = node('div', null, 'pos-subhead');
-    printerHeading.append(
-      node('span', 'CONNECTED PRINTERS & RECEIPT HARDWARE', 'spec-label'),
-      pos.has_receipt_printer 
-        ? node('span', '🧾 Receipt/POS Printer Detected', 'table-pill pill-pos')
-        : node('span', 'Standard Printers', 'table-pill pill-subtle')
-    );
-    printerSection.append(printerHeading);
-
-    const printersList = pos.printers || [];
-    if (printersList.length > 0) {
-      const pGrid = node('div', null, 'printers-grid');
-      for (const p of printersList) {
-        const pItem = node('div', null, `printer-card ${p.is_pos_printer ? 'is-pos' : ''}`);
-        const pTop = node('div', null, 'printer-card-top');
-        const pTitle = node('div', null, 'printer-card-title');
-        pTitle.append(
-          node('span', p.is_pos_printer ? '🧾' : '🖨️', 'printer-icon'),
-          node('strong', p.name, 'printer-name')
-        );
-        pTop.append(pTitle);
-
-        const pBadges = node('div', null, 'printer-badges');
-        if (p.is_default) pBadges.append(node('span', 'Default', 'printer-badge default'));
-        if (p.is_pos_printer) pBadges.append(node('span', 'POS / Thermal', 'printer-badge pos'));
-        pTop.append(pBadges);
-
-        const pMeta = node('div', null, 'printer-meta');
-        if (p.port) pMeta.append(node('span', `Port: ${p.port}`, 'mono'));
-        if (p.driver) pMeta.append(node('span', `Driver: ${p.driver}`));
-
-        pItem.append(pTop, pMeta);
-        pGrid.append(pItem);
-      }
-      printerSection.append(pGrid);
-    } else {
-      printerSection.append(node('p', 'No printers detected or reported on this workstation.', 'muted-note'));
-    }
-    posBody.append(printerSection);
-
-    // Grid for Screen, Barcode Scanner, BIOS Serial
-    const posGrid = node('div', null, 'spec-grid-2col');
-    
-    // Screen Resolution & DPI Scaling
-    const screenObj = pos.screen || hw.screen || {};
-    const screenRes = screenObj.resolution || (screenObj.width ? `${screenObj.width}x${screenObj.height}` : 'Unknown');
-    const screenDpi = screenObj.dpi_scaling_percent ? `${screenRes} @ ${screenObj.dpi_scaling_percent}% DPI (${screenObj.dpi || 96} DPI)` : screenRes;
-    posGrid.append(createSpecItem('Screen Resolution & DPI', screenDpi));
-
-    // Barcode Scanner
-    const scanners = pos.barcode_scanners || [];
-    const scannerVal = scanners.length > 0 
-      ? scanners.map(s => s.name || 'Scanner').join(', ') 
-      : (pos.has_barcode_scanner ? 'Detected (Generic HID)' : 'No dedicated barcode scanner detected');
-    posGrid.append(createSpecItem('Barcode Scanner', scannerVal));
-
-    // Hardware BIOS Serial
-    const biosVal = pos.bios_serial || hw.bios_serial || '—';
-    posGrid.append(createSpecItem('BIOS Serial (Anti-Cloning)', biosVal, 'mono'));
-
-    // Thermal Receipt Printers List
-    const receipts = pos.thermal_receipt_printers || [];
-    posGrid.append(createSpecItem('Receipt Thermal Printers', receipts.length > 0 ? receipts.join(', ') : (pos.has_receipt_printer ? 'POS Receipt Printer Connected' : 'None detected')));
-
-    posBody.append(posGrid);
-    posCard.append(posBody);
-  } else {
-    posCard.append(createPendingBox('POS Peripherals Pending', 'Connected receipt printers, barcode scanners, and screen resolution will report on the next heartbeat.'));
-  }
-  container.append(posCard);
-
-  // Section 2: 🛡️ Anti-Piracy & Workstation Integrity
-  const secCard = node('section', null, 'spec-card');
-  const secHeader = node('div', null, 'spec-card-header');
-  secHeader.append(icon('shield'), node('h4', 'Anti-Piracy & Workstation Integrity'));
-  secCard.append(secHeader);
-
-  if (hasTelemetry) {
-    const secGrid = node('div', null, 'spec-pill-grid');
-
-    // 1. VM Indicator: Physical PC vs Virtual Machine ⚠️
-    if (integrity.is_vm) {
-      const vmText = `Virtual Machine (${integrity.vm_hypervisor || 'Detected'})`;
-      secGrid.append(createSecurityChip('⚠️', 'Virtualization / VM', vmText, 'chip-warn'));
-    } else {
-      secGrid.append(createSecurityChip('🛡️', 'Platform Environment', 'Physical PC (Bare Metal)', 'chip-ok'));
-    }
-
-    // 2. Clock Tamper / Rollback Alert
-    if (integrity.clock_rollback_detected) {
-      const deltaText = `Rollback (${Math.round(integrity.clock_delta_seconds || 0)}s delta)`;
-      secGrid.append(createSecurityChip('⚠️', 'Clock Tamper / Skew', deltaText, 'chip-danger'));
-    } else {
-      secGrid.append(createSecurityChip('⏱️', 'System Clock Integrity', 'Verified & Synchronized', 'chip-ok'));
-    }
-
-    // 3. Concurrent App Instances
-    const instances = integrity.concurrent_instances || 1;
-    if (instances > 1) {
-      secGrid.append(createSecurityChip('⚠️', 'Concurrent Processes', `${instances} Active (Multi-Instance)`, 'chip-warn'));
-    } else {
-      secGrid.append(createSecurityChip('💻', 'Concurrent Processes', 'Single Instance (Normal)', 'chip-ok'));
-    }
-
-    // 4. Windows Firewall
-    const fwOk = sec.firewall_enabled !== false;
-    secGrid.append(createSecurityChip('🔥', 'Windows Firewall', fwOk ? 'Active & Protecting' : 'Disabled', fwOk ? 'chip-ok' : 'chip-warn'));
-
-    // 5. Antivirus Protection
-    const avList = sec.antivirus || [];
-    const avName = avList.length > 0 ? avList.map(a => a.name).join(', ') : 'Defender / Active';
-    secGrid.append(createSecurityChip('🛡️', 'Antivirus Protection', avName, 'chip-ok'));
-
-    // 6. User Privilege
-    const isAdmin = sec.is_admin === true;
-    secGrid.append(createSecurityChip(isAdmin ? '🛡️' : '👤', 'User Privilege', isAdmin ? 'Administrator' : 'Standard User', 'chip-neutral'));
-
-    secCard.append(secGrid);
-
-    // VM indicators detail list if VM detected
-    if (integrity.is_vm && integrity.vm_indicators && integrity.vm_indicators.length > 0) {
-      const vmNote = node('div', null, 'vm-indicator-details');
-      vmNote.append(
-        node('strong', 'Detected VM Signatures: '),
-        node('span', integrity.vm_indicators.join(' · '))
-      );
-      secCard.append(vmNote);
-    }
-  } else {
-    secCard.append(createPendingBox('Security & Integrity Pending', 'Virtualization checks, clock tampering checks, and security posture will report on the next heartbeat.'));
-  }
-  container.append(secCard);
-
-  // Section 3: 💾 Database & Storage Health
-  const dbCard = node('section', null, 'spec-card');
-  const dbHeader = node('div', null, 'spec-card-header');
-  dbHeader.append(icon('database'), node('h4', 'Database & Storage Health'));
-  dbCard.append(dbHeader);
-
-  if (hasTelemetry) {
-    const dbGrid = node('div', null, 'spec-grid-2col');
-
-    // Local DB Size Pill (e.g. '85 MB Database')
-    const dbSize = db.db_size_mb != null ? `${db.db_size_mb.toFixed(1)} MB` : 'Not Found';
-    const dbPillItem = node('div', null, 'spec-item');
-    dbPillItem.append(node('span', 'Local Database Size', 'spec-label'));
-    const pillWrap = node('div', null, 'pill-wrap');
-    if (db.db_size_mb != null) {
-      pillWrap.append(node('span', `💾 ${dbSize} Database`, 'table-pill pill-db size-pill-large'));
-    } else {
-      pillWrap.append(node('span', 'No local pharmacy.db found', 'table-pill pill-subtle size-pill-large'));
-    }
-    dbPillItem.append(pillWrap);
-    dbGrid.append(dbPillItem);
-
-    // Low Disk Warning Chip
-    const diskItem = node('div', null, 'spec-item');
-    diskItem.append(node('span', 'Root Drive Available Space', 'spec-label'));
-    const diskWrap = node('div', null, 'pill-wrap');
-    if (isLowDisk) {
-      diskWrap.append(
-        node('span', `⚠️ Low Disk Warning (${diskFreeGb != null ? diskFreeGb.toFixed(1) : '<2'} GB Free)`, 'table-pill pill-danger size-pill-large'),
-        node('small', 'Less than 2 GB remaining on system partition', 'sub-label danger-text')
-      );
-    } else {
-      diskWrap.append(
-        node('span', `✓ Healthy Storage (${diskFreeGb != null ? diskFreeGb.toFixed(1) + ' GB Free' : 'Adequate'})`, 'table-pill pill-activity size-pill-large'),
-        node('small', `Total: ${hw.disk?.total_gb || '—'} GB`, 'sub-label')
-      );
-    }
-    diskItem.append(diskWrap);
-    dbGrid.append(diskItem);
-
-    // Database Path
-    dbGrid.append(createSpecItem('SQLite Database Path', db.db_path || 'data/pharmacy.db', 'mono'));
-
-    // Database Status
-    dbGrid.append(createSpecItem('Database File Status', db.db_found ? '✓ Online & Accessible (Read-Only Stat)' : 'Database Not Found'));
-
-    dbCard.append(dbGrid);
-  } else {
-    dbCard.append(createPendingBox('Database Health Pending', 'Local SQLite database size and disk space statistics will report on next heartbeat.'));
-  }
-  container.append(dbCard);
-
-  // Section 4: ⚡ Technical Diagnostics & Process Runtime
-  const diagCard = node('section', null, 'spec-card');
-  const diagHeader = node('div', null, 'spec-card-header');
-  diagHeader.append(icon('zap'), node('h4', 'Technical Diagnostics & Process Runtime'));
-  diagCard.append(diagHeader);
-
-  if (hasTelemetry) {
-    const diagGrid = node('div', null, 'spec-grid-2col');
-
-    // App RAM Usage (e.g. '120 MB RAM')
-    const ramVal = diag.process_ram_mb != null ? `${diag.process_ram_mb.toFixed(1)} MB` : '—';
-    const ramItem = node('div', null, 'spec-item');
-    ramItem.append(node('span', 'Application RAM Usage', 'spec-label'));
-    const ramWrap = node('div', null, 'pill-wrap');
-    if (diag.process_ram_mb != null) {
-      ramWrap.append(node('span', `⚡ ${ramVal} RAM`, 'table-pill pill-diag size-pill-large'));
-    } else {
-      ramWrap.append(node('span', '—', 'spec-val'));
-    }
-    ramItem.append(ramWrap);
-    diagGrid.append(ramItem);
-
-    // Process Uptime
-    const uptimeStr = diag.process_uptime_formatted || (diag.process_uptime_seconds ? `${diag.process_uptime_seconds}s` : '—');
-    diagGrid.append(createSpecItem('App Process Uptime', uptimeStr));
-
-    // Startup Speed
-    const startupStr = diag.startup_seconds != null ? `${diag.startup_seconds.toFixed(2)}s` : '—';
-    diagGrid.append(createSpecItem('Application Startup Speed', startupStr));
-
-    // Windows Pending Reboot
-    const rebootStr = diag.pending_reboot 
-      ? `⚠️ Pending Restart (${(diag.pending_reboot_reasons || []).join(', ') || 'Updates pending'})` 
-      : '✓ No Pending Reboot';
-    diagGrid.append(createSpecItem('Windows Reboot Flag', rebootStr, diag.pending_reboot ? 'warn-text' : 'ok-text'));
-
-    // Process PID & Host Uptime
-    diagGrid.append(createSpecItem('Process PID', rt.process_id || rt.pid || '—', 'mono'));
-    if (sess.uptime_seconds) {
-      const h = Math.floor(sess.uptime_seconds / 3600);
-      const m = Math.floor((sess.uptime_seconds % 3600) / 60);
-      diagGrid.append(createSpecItem('Host Machine Uptime', `${h}h ${m}m`));
-    }
-
-    diagCard.append(diagGrid);
-  } else {
-    diagCard.append(createPendingBox('Diagnostics Pending', 'Process RAM usage, uptime, startup speed, and pending reboot status will report on next heartbeat.'));
-  }
-  container.append(diagCard);
-
-  // Section 5: 📊 Today's Store & Sales Activity
-  const storeCard = node('section', null, 'spec-card');
-  const storeHeader = node('div', null, 'spec-card-header');
-  storeHeader.append(icon('clock'), node('h4', "Today's Store & Sales Activity"));
-  storeCard.append(storeHeader);
-
-  if (hasTelemetry) {
-    const storeGrid = node('div', null, 'spec-grid-2col');
-
-    // Invoices Today
-    const invCount = store.invoices_today != null ? store.invoices_today : 0;
-    const invItem = node('div', null, 'spec-item');
-    invItem.append(node('span', "Today's Invoices Count", 'spec-label'));
-    const invWrap = node('div', null, 'pill-wrap');
-    invWrap.append(node('span', `🧾 ${invCount} Invoices Today`, invCount > 0 ? 'table-pill pill-activity size-pill-large' : 'table-pill pill-subtle size-pill-large'));
-    invItem.append(invWrap);
-    storeGrid.append(invItem);
-
-    // Active Store Hours
-    const storeHours = store.active_store_hours || (store.earliest_invoice_today && store.latest_invoice_today ? `${store.earliest_invoice_today} – ${store.latest_invoice_today}` : (invCount === 0 ? 'No active sales today' : '—'));
-    storeGrid.append(createSpecItem("Today's Active Store Hours", storeHours));
-
-    // Earliest & Latest Invoices
-    storeGrid.append(createSpecItem('Earliest Invoice Today', store.earliest_invoice_today || '—'));
-    storeGrid.append(createSpecItem('Latest Invoice Today', store.latest_invoice_today || '—'));
-
-    // Historical Record
-    const lastSale = store.last_invoice_date ? `${store.last_invoice_date} ${store.last_invoice_time || ''}` : 'No previous sales';
-    const totalAllTime = store.total_invoices_all_time != null ? store.total_invoices_all_time.toLocaleString() : '—';
-    storeGrid.append(createSpecItem('Last Recorded Sale', lastSale));
-    storeGrid.append(createSpecItem('All-Time Total Invoices', totalAllTime));
-
-    storeCard.append(storeGrid);
-  } else {
-    storeCard.append(createPendingBox('Store Activity Pending', 'Invoice counters and daily store operating hours will report on next heartbeat.'));
-  }
-  container.append(storeCard);
-
-  // Section 6: 🖥️ System & Hardware Telemetry
-  const hwCard = node('section', null, 'spec-card');
-  const hwHeader = node('div', null, 'spec-card-header');
-  hwHeader.append(icon('device'), node('h4', 'System & Hardware Telemetry'));
-  hwCard.append(hwHeader);
-
-  if (hasTelemetry) {
-    const hwGrid = node('div', null, 'spec-grid-2col');
-    
-    // CPU
-    const cpuVal = hw.cpu ? `${hw.cpu.logical_cores || '—'} vCPU (${hw.cpu.physical_cores || '—'} Cores)${hw.cpu.frequency_mhz ? ` @ ${hw.cpu.frequency_mhz} MHz` : ''}` : 'Detected';
-    hwGrid.append(createSpecItem('Processor (CPU)', cpuVal));
-    
-    // Memory
-    const ramVal = hw.memory ? `${hw.memory.total_gb || '—'} GB Total${hw.memory.available_gb ? ` (${hw.memory.available_gb} GB Free)` : ''}` : 'Detected';
-    hwGrid.append(createSpecItem('System Memory (RAM)', ramVal));
-
-    // Storage
-    const diskVal = hw.disk ? `${hw.disk.total_gb || '—'} GB Total${hw.disk.free_gb ? ` (${hw.disk.free_gb} GB Free · ${hw.disk.percent_used || 0}% used)` : ''}` : 'Detected';
-    hwGrid.append(createSpecItem('Disk Storage', diskVal));
-
-    // Hostname
-    hwGrid.append(createSpecItem('Computer Hostname', net.hostname || '—', 'mono'));
-
-    // OS Details
-    const fullOs = [os.product_name, os.display_version ? `ver ${os.display_version}` : null, os.build_number ? `(Build ${os.build_number})` : null].filter(Boolean).join(' ') || os.platform || 'Windows';
-    hwGrid.append(createSpecItem('OS Version & Build', fullOs));
-
-    // Machine ID
-    hwGrid.append(createSpecItem('Machine GUID', hw.machine_id ? hw.machine_id.slice(0, 24) + '...' : '—', 'mono'));
-
-    hwCard.append(hwGrid);
-  } else {
-    hwCard.append(createPendingBox('Telemetry Pending (Legacy Client)', 'This device registered from an older version. Hardware and system specs will automatically populate on the next heartbeat from the new release.'));
-  }
-  container.append(hwCard);
-
-  // Section 7: 📜 License & Authorization Details (Includes .detail-grid for compatibility)
-  const licCard = node('section', null, 'spec-card');
-  const licHeader = node('div', null, 'spec-card-header');
-  licHeader.append(icon('shield'), node('h4', 'License & Authorization'));
-  licCard.append(licHeader);
-
-  const licGrid = node('dl', null, 'detail-grid spec-grid-2col');
-  
-  function addRow(term, val, isMono = false) {
-    const row = node('div');
-    row.append(node('dt', term), node('dd', val ?? '—', isMono ? 'mono' : ''));
-    licGrid.append(row);
-  }
-
-  addRow('Device status', friendly(d.status));
-  addRow('Effective access', friendly(d.effective_status));
-  addRow('Detection', d.detection === 'NEW' ? 'Awaiting review' : 'Reviewed / seen');
-  addRow('License status', d.license_status === 'DISABLED' ? 'Revoked' : (d.license_status || 'Unlinked'));
-  addRow('License expiry', stamp(d.license_expires_at));
-  addRow('Application', 'v' + (d.app_version || '1.0.0') + (rt.pid ? ` (PID ${rt.pid})` : ''));
-  addRow('Registered', stamp(d.first_seen));
-  addRow('First activation', stamp(d.first_activation));
-  addRow('Last seen', stampExact(d.last_seen) + (d.last_seen ? ` (${timeAgo(d.last_seen, refTime)})` : ''));
-  addRow('Activity', `${act.status} (${act.detail})`);
-  addRow('IP Address', d.ip_address || 'Not recorded', true);
-
-  // Full-width license key with copy button
-  const licKeyRow = node('div', null, 'full-width-item');
-  licKeyRow.append(node('dt', 'License ID'));
-  const licKeyDd = node('dd', null, 'id-copy-row');
-  licKeyDd.append(node('span', d.license_id || 'Not assigned', 'mono'));
-  if (d.license_id) {
-    const copyLicBtn = button('Copy Key', async (e) => {
-      e.stopPropagation();
-      try {
-        await navigator.clipboard.writeText(d.license_id);
-        copyLicBtn.textContent = '✓ Copied';
-        setTimeout(() => { if (copyLicBtn) copyLicBtn.textContent = 'Copy Key'; }, 2000);
-      } catch {
-        prompt('Copy License Key:', d.license_id);
-      }
-    }, 'mini-copy-btn');
-    licKeyDd.append(copyLicBtn);
-  }
-  licKeyRow.append(licKeyDd);
-  licGrid.append(licKeyRow);
-
-  licCard.append(licGrid);
-  container.append(licCard);
-
-  // Section 8: 🌐 Network & Interfaces
-  const netCard = node('section', null, 'spec-card');
-  const netHeader = node('div', null, 'spec-card-header');
-  netHeader.append(icon('signal'), node('h4', 'Network & Runtime Environment'));
-  netCard.append(netHeader);
-
-  const netGrid = node('div', null, 'spec-grid-2col');
-  netGrid.append(createSpecItem('Primary IPv4 Address', d.ip_address || net.primary_ipv4 || 'Not recorded', 'mono'));
-  netGrid.append(createSpecItem('Local Hostname', net.hostname || '—', 'mono'));
-  
-  if (net.mac_addresses && net.mac_addresses.length) {
-    netGrid.append(createSpecItem('Hardware MAC Address', net.mac_addresses[0], 'mono'));
-  }
-  
-  if (sess.uptime_seconds) {
-    const hours = Math.floor(sess.uptime_seconds / 3600);
-    const mins = Math.floor((sess.uptime_seconds % 3600) / 60);
-    netGrid.append(createSpecItem('System Host Uptime', `${hours}h ${mins}m (Boot: ${sess.boot_time ? new Date(sess.boot_time * 1000).toLocaleTimeString() : '—'})`));
-  }
-  
-  if (rt.timezone) {
-    netGrid.append(createSpecItem('System Timezone', rt.timezone));
-  }
-  if (rt.cwd) {
-    netGrid.append(createSpecItem('Executable Directory', rt.cwd, 'mono'));
-  }
-
-  netCard.append(netGrid);
-  container.append(netCard);
-
-  // Section 9: 🔍 Advanced Diagnostic Telemetry Payload (Collapsible Accordion)
-  if (hasTelemetry) {
-    const rawDetails = node('details', null, 'raw-diag-details');
-    const rawSummary = node('summary', null, 'raw-diag-summary');
-    rawSummary.append(
-      node('span', '⚙️ Raw Diagnostic Telemetry Payload (JSON)'),
-      node('span', `${Object.keys(d.device_info).length} categories · Click to view`, 'raw-diag-tag')
-    );
-    rawDetails.append(rawSummary);
-
-    const rawBody = node('div', null, 'raw-diag-body');
-    const copyJsonBtn = button('📋 Copy Raw Payload', async (e) => {
-      e.stopPropagation();
-      try {
-        await navigator.clipboard.writeText(JSON.stringify(d.device_info, null, 2));
-        copyJsonBtn.textContent = '✓ Copied to Clipboard!';
-        setTimeout(() => { if (copyJsonBtn) copyJsonBtn.textContent = '📋 Copy Raw Payload'; }, 2000);
-      } catch {
-        prompt('Raw Payload JSON:', JSON.stringify(d.device_info));
-      }
-    }, 'mini-copy-btn');
-    
-    const pre = node('pre', null, 'raw-json-block');
-    const code = node('code', JSON.stringify(d.device_info, null, 2));
-    pre.append(code);
-    rawBody.append(copyJsonBtn, pre);
-    rawDetails.append(rawBody);
-    container.append(rawDetails);
-  }
-
-  container.append(node('p', 'Activity reports the last observed heartbeat. Licensing authorization is a separate status.', 'detail-note'));
-  return container;
-}
-
-async function showDevice(id) {
-  selectDevice(id);
-  const version = ++detailVersion;
-  openDetail('Device details', 'INSTALLATION INFORMATION');
-  try {
-    const d = await api(`/devices/${encodeURIComponent(id)}`);
-    if (version !== detailVersion || !el('detail-dialog').open) return;
-    const refTime = lastServerTime ? new Date(lastServerTime) : new Date();
-    
-    el('detail-body').replaceChildren(renderDeviceInspector(d, refTime));
-    
-    const deviceDetailActions = [
-      button('Activity history', () => { el('detail-dialog').close(); showHistory(id); })
-    ];
-    if (d.license_id) {
-      deviceDetailActions.push(button('Unlink device', () => { el('detail-dialog').close(); openUnlinkDialog(d); }, 'danger'));
-    }
-    deviceDetailActions.push(button(d.status === 'REVOKED' ? 'Reactivate device' : 'Revoke device', () => confirmAction('devices', id, d.status === 'REVOKED'), d.status === 'REVOKED' ? 'secondary' : 'danger'));
-    el('detail-actions').replaceChildren(...deviceDetailActions);
-  } catch (error) {
-    if (version === detailVersion) el('detail-body').replaceChildren(node('p', error.message, 'error'));
-  }
-}
-
-async function showLicense(l) {
-  const version = ++detailVersion;
-  openDetail('License & devices', 'SOFTWARE AUTHORIZATION');
-  const identity = node('div', null, 'detail-identity');
-  identity.append(icon('shield'), node('h3', l.customer), badge(l.status), node('p', l.license_id, 'mono'));
-  const associations = node('div', null, 'associated-devices');
-  associations.append(node('h3', 'Desktop workstations'), node('p', 'Loading devices…', 'detail-note'));
-  const mobileSection = node('div', null, 'associated-mobile-devices');
-  mobileSection.append(node('h3', 'Owner mobile devices'), node('p', 'Loading mobile devices…', 'detail-note'));
-  const mobApproved = l.mobile_authorized_count ?? 0;
-  const mobLimit = l.mobile_limit ?? 2;
-  const mobPending = l.mobile_pending_count ?? 0;
-  const mobileSummaryTxt = `${mobApproved} / ${mobLimit} approved${mobPending ? ` (${mobPending} pending)` : ''}`;
-  el('detail-body').replaceChildren(identity, detailFields([
-    ['Customer ID', l.customer_id],
-    ['Expires', stamp(l.expires_at)],
-    ['Desktop authorized', `${l.authorized_devices} / ${l.max_devices} devices`],
-    ['Mobile access', mobileSummaryTxt],
-    ['Last owner sync', l.last_synced_at ? `${stampExact(l.last_synced_at)} (${timeAgo(l.last_synced_at)})` : 'Never synced']
-  ]), associations, mobileSection);
-  const isInactive = l.status === 'REVOKED' || l.status === 'ARCHIVED';
-  const licenseDetailActions = [
-    button('Renew license', () => { el('detail-dialog').close(); openRenewDialog(l); }),
-    button('Edit configuration', () => { el('detail-dialog').close(); openEditLicenseDialog(l); }),
-    button('License history', () => { el('detail-dialog').close(); showLicenseHistory(l.license_id, l.customer); }),
-    button(isInactive ? 'Reactivate license' : 'Revoke license', () => confirmAction('licenses', l.license_id, isInactive), isInactive ? 'secondary' : 'danger')
-  ];
-  if (l.status !== 'ARCHIVED') {
-    licenseDetailActions.push(button('Archive license', () => { el('detail-dialog').close(); openArchiveDialog(l); }, 'danger'));
-  }
-  el('detail-actions').replaceChildren(...licenseDetailActions);
-  try {
-    const data = await api(`/licenses/${encodeURIComponent(l.license_id)}/devices`);
-    if (version !== detailVersion || !el('detail-dialog').open) return;
-    const desktopDevices = data.desktop_devices || [];
-    associations.replaceChildren(node('h3', `Desktop workstations (${desktopDevices.length})`));
-    for (const d of desktopDevices) {
-      const b = button(null, () => showDevice(d.device_id), '');
-      b.append(node('span', `${d.device_id.slice(0, 8)} · App ${d.app_version}${d.ip_address ? ' · ' + d.ip_address : ''}`), badge(d.effective_status));
-      associations.append(b);
-    }
-    associations.append(node('p', desktopDevices.length ? `Showing ${desktopDevices.length} registered desktop workstation${desktopDevices.length === 1 ? '' : 's'}.` : 'No associated desktop workstations.', 'detail-note'));
-
-    const mobileDevices = data.mobile_devices || [];
-    mobileSection.replaceChildren(node('h3', `Owner mobile devices (${data.mobile_authorized_count ?? 0}/${data.mobile_limit ?? mobLimit})`));
-    if (!mobileDevices.length) {
-      mobileSection.append(node('p', 'No mobile devices linked to this license.', 'detail-note'));
-    } else {
-      for (const m of mobileDevices) {
-        const card = node('div', null, 'mobile-device-card');
-        const head = node('div', null, 'mobile-device-head');
-        const titleWrap = node('div', null, 'mobile-device-title');
-        titleWrap.append(icon('mobile'), node('strong', m.device_name || 'Owner Mobile'));
-        const modelStr = [m.manufacturer, m.device_model, m.platform, m.os_version ? `OS ${m.os_version}` : ''].filter(Boolean).join(' · ');
-        if (modelStr) {
-          titleWrap.append(node('span', modelStr, 'mobile-device-model'));
-        }
-        if (m.revoked_fingerprint) {
-          titleWrap.append(node('span', '⚠️ Revoked Fingerprint', 'revoked-fp-pill'));
-        }
-        head.append(titleWrap, badge(m.status));
-        const meta = node('div', null, 'mobile-device-meta');
-        meta.append(
-          node('span', `App version: ${m.app_version ? `v${m.app_version}${m.app_build ? ` (${m.app_build})` : ''}` : 'Old / Unknown'}`),
-          node('span', `Fingerprint: ${m.fingerprint_hash ? `${m.fingerprint_hash.slice(0, 14)}…` : '—'}`, 'mono'),
-          node('span', `First seen: ${stamp(m.first_seen || m.created_at)}`),
-          node('span', `Last seen: ${stampExact(m.last_seen)} (${timeAgo(m.last_seen)})`),
-          node('span', `Connect count: ${m.connect_count ?? 1}`),
-          node('span', `IP: ${m.last_ip || m.ip_address || 'Not recorded'}`, 'mono'),
-          node('span', `Requested: ${stamp(m.created_at)}`),
-          node('span', `Approved: ${m.approved_at ? stamp(m.approved_at) : '—'}`)
-        );
-        if (m.last_lat != null && m.last_lng != null) {
-          const acc = m.location_accuracy_m != null ? ` ±${Math.round(m.location_accuracy_m)}m` : '';
-          meta.append(node('span', `Location: ${Number(m.last_lat).toFixed(5)}, ${Number(m.last_lng).toFixed(5)}${acc}`, 'mono'));
-          meta.append(node('span', `Location at: ${m.location_at ? `${stampExact(m.location_at)} (${timeAgo(m.location_at)})` : 'Recorded'}`));
-        } else {
-          meta.append(node('span', `Location: ${m.location_status_label || 'Not shared'}`));
-        }
-        if (m.status_reason) {
-          meta.append(node('span', `Note: ${m.status_reason}`));
-        }
-        card.append(head, meta);
-        const actionsRow = node('div', null, 'mobile-device-actions');
-        if (m.last_lat != null && m.last_lng != null) {
-          actionsRow.append(mapsAnchor(m.last_lat, m.last_lng, '📍 Open in Maps'));
-        }
-        actionsRow.append(
-          button('Location History (50)', () => { el('detail-dialog').close(); openMobileAuditDialog(m, 'locations'); }, 'secondary'),
-          button('Share Log', () => { el('detail-dialog').close(); openMobileAuditDialog(m, 'shares'); }, 'secondary')
-        );
-        if (m.status !== 'revoked') {
-          actionsRow.append(
-            button('Revoke', () => confirmAction('mobile-devices', m.mobile_id, false, {label: m.device_name || m.mobile_id}), 'danger')
-          );
-        }
-        card.append(actionsRow);
-        mobileSection.append(card);
-      }
-    }
-    const shareRows = data.bill_shares || [];
-    if (shareRows.length) {
-      mobileSection.append(node('h4', `Recent bill shares (${shareRows.length})`, 'detail-note'));
-      for (const s of shareRows.slice(0, 10)) {
-        const sItem = node('div', null, 'mobile-audit-item');
-        const sTop = node('div', null, 'mobile-audit-item-top');
-        sTop.append(node('strong', `Bill #${s.bill_no || s.bill_id || '—'} · ₹${Number(s.amount || 0).toFixed(2)}`), badge(s.share_type));
-        sItem.append(sTop, node('span', `${s.device_name || 'Mobile'} · ${stampExact(s.shared_at)}`, 'sub-label'));
-        mobileSection.append(sItem);
-      }
-    }
-  } catch (error) {
-    if (version === detailVersion) {
-      associations.replaceChildren(node('p', error.message, 'error'));
-      mobileSection.replaceChildren();
-    }
-  }
-}
-
+// =========================================================================
+// EXISTING MODALS & SECURE MUTATION HANDLERS (AUTH + CSRF + CONFIRM)
+// =========================================================================
 function confirmAction(kind, id, reactivate, meta = null) {
-  el('detail-dialog').close();
-  pending = {kind, id, action: reactivate ? 'reactivate' : 'revoke', meta};
+  pending = { kind, id, action: reactivate ? 'reactivate' : 'revoke', meta };
   if (kind === 'mobile-devices') {
-    el('action-title').textContent = 'Revoke mobile device';
+    el('action-title').textContent = 'Revoke Mobile Device';
     el('action-device').textContent = meta?.label ? `${meta.label} · ${id}` : id;
-    el('action-description').textContent = 'Revocation immediately blocks this owner mobile session on its next API call. Re-connecting requires desktop approval.';
+    el('action-description').textContent = 'Immediately terminates this mobile session on its next API request. Re-connecting requires fresh desktop approval.';
   } else {
-    el('action-title').textContent = `${reactivate ? 'Reactivate' : 'Revoke'} ${kind === 'licenses' ? 'license' : 'device'}`;
-    el('action-device').textContent = id;
-    el('action-description').textContent = reactivate ? 'Access resumes after a successful signed validation. License reactivation keeps individually revoked devices revoked.' : `Revocation applies to ${kind === 'licenses' ? 'all associated devices' : 'this device'} after the next successful validation. Active database transactions finish safely.`;
+    el('action-title').textContent = `${reactivate ? 'Reactivate' : 'Revoke'} ${kind === 'licenses' ? 'License' : 'Workstation'}`;
+    el('action-device').textContent = meta?.label ? `${meta.label} · ${id}` : id;
+    el('action-description').textContent = reactivate
+      ? 'Restores access on the next signed validation. Individually revoked devices remain revoked.'
+      : `Access locks ${kind === 'licenses' ? 'across all linked workstations and mobiles' : 'for this workstation'} on next validation.`;
   }
   el('reason').value = '';
   el('confirm').checked = false;
   el('action-error').textContent = '';
-  el('apply').className = reactivate ? '' : 'danger';
+  el('apply').className = reactivate ? 'primary' : 'danger';
   el('confirmation').showModal();
   el('reason').focus();
-}
-
-async function showHistory(id, change = 0) {
-  if (historyDevice !== id) historyOffset = 0;
-  historyDevice = id;
-  historyOffset = Math.max(0, historyOffset + change);
-  try {
-    const data = await api(`/devices/${encodeURIComponent(id)}/history?offset=${historyOffset}&limit=${pageSize}`);
-    el('history-device').textContent = `${id} · Registered ${stamp(data.first_seen)} · First activation ${stamp(data.first_activation)}`;
-    el('history').replaceChildren(...data.events.map(auditRow));
-    if (!data.events.length) el('history').append(node('p', 'No activation events recorded.', 'empty'));
-    pager('history-', historyOffset, data.events.length, data.total);
-    if (!el('history-dialog').open) el('history-dialog').showModal();
-  } catch (error) {
-    el('error').textContent = error.message;
-  }
 }
 
 el('action').onsubmit = async event => {
@@ -1767,14 +1874,18 @@ el('action').onsubmit = async event => {
   el('cancel').disabled = true;
   try {
     const match = pending.kind === 'licenses'
-      ? {confirmed_license_id: pending.id}
+      ? { confirmed_license_id: pending.id }
       : pending.kind === 'mobile-devices'
-        ? {confirmed_mobile_id: pending.id}
-        : {confirmed_device_id: pending.id};
-    const result = await api(`/${pending.kind}/${encodeURIComponent(pending.id)}/${pending.action}`, {confirm: el('confirm').checked, ...match, reason: el('reason').value});
-    el('result').textContent = result.message;
+        ? { confirmed_mobile_id: pending.id }
+        : { confirmed_device_id: pending.id };
+    const result = await api(`/${pending.kind}/${encodeURIComponent(pending.id)}/${pending.action}`, {
+      confirm: el('confirm').checked,
+      ...match,
+      reason: el('reason').value,
+    });
     el('confirmation').close();
     await refresh();
+    el('result').textContent = result.message;
   } catch (error) {
     el('action-error').textContent = error.message;
   } finally {
@@ -1782,82 +1893,45 @@ el('action').onsubmit = async event => {
     el('cancel').disabled = false;
   }
 };
-
-el('confirmation').addEventListener('cancel', event => { if (el('apply').disabled) event.preventDefault(); });
 el('cancel').onclick = () => el('confirmation').close();
-el('detail-close').onclick = () => el('detail-dialog').close();
-el('detail-dialog').addEventListener('close', () => { detailVersion++; });
-el('history-close').onclick = () => el('history-dialog').close();
-el('history-previous').onclick = () => showHistory(historyDevice, -pageSize);
-el('history-next').onclick = () => showHistory(historyDevice, pageSize);
 
+// Issue License
 el('open-issue-license').onclick = () => {
   el('issue-customer').value = '';
   el('issue-notes').value = '';
-  el('issue-error').textContent = '';
   el('issue-error').style.display = 'none';
   el('issue-max-devices').value = '1';
-
   const today = new Date();
-  const pad = n => String(n).padStart(2, '0');
-  const todayStr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
   const nextYear = new Date(today);
   nextYear.setFullYear(today.getFullYear() + 1);
-  const nextYearStr = `${nextYear.getFullYear()}-${pad(nextYear.getMonth() + 1)}-${pad(nextYear.getDate())}`;
-
-  el('issue-expiry').min = todayStr;
-  el('issue-expiry').value = nextYearStr;
-
+  el('issue-expiry').min = formatDateInput(today);
+  el('issue-expiry').value = formatDateInput(nextYear);
   el('issue-dialog').showModal();
   el('issue-customer').focus();
 };
-
 el('issue-cancel').onclick = () => el('issue-dialog').close();
 el('issue-dismiss').onclick = () => el('issue-dialog').close();
-el('issue-dialog').addEventListener('cancel', event => { if (el('issue-submit').disabled) event.preventDefault(); });
 
 el('issue-form').onsubmit = async event => {
   event.preventDefault();
-
   const customer = el('issue-customer').value.trim();
-  if (!customer) {
-    el('issue-error').textContent = 'Customer / Pharmacy Name is required.';
-    el('issue-error').style.display = 'block';
-    return;
-  }
-
   const expiryVal = el('issue-expiry').value;
   const expiryDate = new Date(expiryVal + 'T23:59:59Z');
-  const now = new Date();
-  const pad = n => String(n).padStart(2, '0');
-  const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-
-  if (!expiryVal || isNaN(expiryDate.getTime()) || expiryVal < todayStr || expiryDate <= now) {
-    el('issue-error').textContent = 'Please select a valid future expiration date.';
-    el('issue-error').style.display = 'block';
-    return;
-  }
-
   const maxDevices = parseInt(el('issue-max-devices').value, 10);
-  if (isNaN(maxDevices) || maxDevices < 1) {
-    el('issue-error').textContent = 'Maximum allowed devices must be at least 1.';
+  if (!customer || !expiryVal || isNaN(expiryDate.getTime()) || expiryDate <= new Date() || isNaN(maxDevices) || maxDevices < 1) {
+    el('issue-error').textContent = 'Please provide a valid customer, future expiry date, and device capacity.';
     el('issue-error').style.display = 'block';
     return;
   }
-
   el('issue-error').style.display = 'none';
-  el('issue-error').textContent = '';
   el('issue-submit').disabled = true;
-  el('issue-dismiss').disabled = true;
-
   try {
     const result = await api('/licenses/issue', {
       customer,
       expires_at: expiryDate.toISOString(),
       max_devices: maxDevices,
-      notes: el('issue-notes').value.trim()
+      notes: el('issue-notes').value.trim(),
     });
-
     el('issue-dialog').close();
     el('generated-key-input').value = result.activation_key;
     el('issued-customer').textContent = result.customer;
@@ -1873,136 +1947,96 @@ el('issue-form').onsubmit = async event => {
     el('issue-error').style.display = 'block';
   } finally {
     el('issue-submit').disabled = false;
-    el('issue-dismiss').disabled = false;
   }
 };
-
 el('copy-key-btn').onclick = async () => {
   const key = el('generated-key-input').value;
   if (!key) return;
   try {
-    if (!navigator.clipboard?.writeText) {
-      throw new Error('Clipboard API unavailable');
-    }
     await navigator.clipboard.writeText(key);
     el('copy-btn-text').textContent = 'Copied!';
-    el('copy-feedback').textContent = '✓ Activation key copied to clipboard';
-    setTimeout(() => { if (el('copy-btn-text')) el('copy-btn-text').textContent = 'Copy Key'; }, 3000);
+    el('copy-feedback').textContent = 'Activation key copied to clipboard.';
   } catch {
     el('generated-key-input').select();
-    el('copy-feedback').textContent = 'Clipboard access denied. Please select and copy manually.';
+    el('copy-feedback').textContent = 'Select and copy the key manually.';
   }
 };
-
 el('success-key-close').onclick = () => el('success-key-dialog').close();
 el('success-done-btn').onclick = () => el('success-key-dialog').close();
+el('success-key-dialog').addEventListener('close', () => { el('generated-key-input').value = ''; });
 
-el('success-key-dialog').addEventListener('close', () => {
-  el('generated-key-input').value = '';
-  el('copy-feedback').textContent = '';
-});
-
+// Renew License
 function applyRenewPreset(days) {
   if (!pendingRenew) return;
   const isExpired = pendingRenew.status === 'EXPIRED' || (pendingRenew.expires_at && new Date(pendingRenew.expires_at).getTime() <= Date.now());
   const baseDate = isExpired || !pendingRenew.expires_at ? new Date() : new Date(pendingRenew.expires_at);
   const newDate = new Date(baseDate.getTime() + days * 86400 * 1000);
   el('renew-custom-date').value = formatDateInput(newDate);
-  ['30', '90', '365'].forEach(d => {
-    el('renew-preset-' + d)?.classList.toggle('active', parseInt(d, 10) === days);
-  });
+  ['30', '90', '365'].forEach(d => el('renew-preset-' + d)?.classList.toggle('active', parseInt(d, 10) === days));
   renewTargetDate = newDate;
   renewExtensionDays = days;
-  const currentStamp = stamp(pendingRenew.expires_at);
-  const newStamp = stamp(newDate);
-  el('renew-preview-text').textContent = `Current: ${currentStamp} → New: ${newStamp}`;
+  el('renew-preview-text').textContent = `${stamp(pendingRenew.expires_at)} -> ${stamp(newDate)}`;
 }
-
 function openRenewDialog(license) {
   pendingRenew = license;
-  const isExpired = license.status === 'EXPIRED' || (license.expires_at && new Date(license.expires_at).getTime() <= Date.now());
   el('renew-license-id').textContent = license.license_id;
   el('renew-customer-name').textContent = license.customer || 'Unknown';
-  el('renew-current-expiry').textContent = stamp(license.expires_at) + (isExpired ? ' (Expired)' : '');
+  el('renew-current-expiry').textContent = stamp(license.expires_at);
   el('renew-reason').value = '';
   el('renew-confirm').checked = false;
-  el('renew-error').textContent = '';
   el('renew-error').style.display = 'none';
   el('renew-custom-date').min = formatDateInput(new Date());
   applyRenewPreset(30);
   el('renew-dialog').showModal();
   el('renew-reason').focus();
 }
-
 for (const days of [30, 90, 365]) {
   el('renew-preset-' + days).onclick = () => applyRenewPreset(days);
 }
-
 el('renew-custom-date').oninput = () => {
   if (!pendingRenew) return;
   ['30', '90', '365'].forEach(d => el('renew-preset-' + d)?.classList.remove('active'));
   renewExtensionDays = null;
   const val = el('renew-custom-date').value;
   if (!val) {
-    el('renew-preview-text').textContent = 'Please select a valid date';
     renewTargetDate = null;
+    el('renew-preview-text').textContent = 'Select a valid date';
     return;
   }
-  const newDate = new Date(val + 'T23:59:59Z');
-  renewTargetDate = newDate;
-  const currentStamp = stamp(pendingRenew.expires_at);
-  const newStamp = stamp(newDate);
-  el('renew-preview-text').textContent = `Current: ${currentStamp} → New: ${newStamp}`;
+  renewTargetDate = new Date(val + 'T23:59:59Z');
+  el('renew-preview-text').textContent = `${stamp(pendingRenew.expires_at)} -> ${stamp(renewTargetDate)}`;
 };
-
 el('renew-cancel').onclick = () => el('renew-dialog').close();
-el('renew-dialog').addEventListener('cancel', event => { if (el('renew-submit').disabled) event.preventDefault(); });
-
 el('renew-form').onsubmit = async event => {
   event.preventDefault();
-  if (!pendingRenew) return;
-  const reason = el('renew-reason').value.trim();
-  if (reason.length < 3) {
-    el('renew-error').textContent = 'Please provide a valid reason (at least 3 characters).';
-    el('renew-error').style.display = 'block';
-    return;
-  }
-  if (!el('renew-confirm').checked) {
-    el('renew-error').textContent = 'Please check the confirmation box.';
-    el('renew-error').style.display = 'block';
-    return;
-  }
-  if (!renewTargetDate || isNaN(renewTargetDate.getTime()) || renewTargetDate.getTime() <= Date.now()) {
-    el('renew-error').textContent = 'Renewal expiration date must be in the future.';
+  if (!pendingRenew || !renewTargetDate || renewTargetDate <= new Date()) {
+    el('renew-error').textContent = 'Select a valid future expiration date.';
     el('renew-error').style.display = 'block';
     return;
   }
   el('renew-error').style.display = 'none';
   el('renew-submit').disabled = true;
-  el('renew-cancel').disabled = true;
   try {
     const payload = {
       confirm: true,
       confirmed_license_id: pendingRenew.license_id,
       expires_at: renewTargetDate.toISOString(),
-      reason
+      reason: el('renew-reason').value.trim(),
     };
-    if (renewExtensionDays) {
-      payload.extension_days = renewExtensionDays;
-    }
+    if (renewExtensionDays) payload.extension_days = renewExtensionDays;
     const result = await api(`/licenses/${encodeURIComponent(pendingRenew.license_id)}/renew`, payload);
     el('renew-dialog').close();
-    el('result').textContent = result.message || 'License renewed successfully.';
     await refresh();
+    el('result').textContent = result.message || 'License renewed successfully.';
   } catch (error) {
     el('renew-error').textContent = error.message;
     el('renew-error').style.display = 'block';
   } finally {
     el('renew-submit').disabled = false;
-    el('renew-cancel').disabled = false;
   }
 };
 
+// Edit License
 function openEditLicenseDialog(license) {
   pendingEdit = license;
   el('edit-license-id').textContent = license.license_id;
@@ -2013,432 +2047,293 @@ function openEditLicenseDialog(license) {
   el('edit-expiry-date').value = license.expires_at ? license.expires_at.slice(0, 10) : '';
   el('edit-license-reason').value = '';
   el('edit-license-confirm').checked = false;
-  el('edit-license-error').textContent = '';
   el('edit-license-error').style.display = 'none';
   el('edit-license-dialog').showModal();
   el('edit-customer-name').focus();
 }
-
 el('edit-license-cancel').onclick = () => el('edit-license-dialog').close();
-el('edit-license-dialog').addEventListener('cancel', event => { if (el('edit-license-submit').disabled) event.preventDefault(); });
-
 el('edit-license-form').onsubmit = async event => {
   event.preventDefault();
   if (!pendingEdit) return;
-  const customer_name = el('edit-customer-name').value.trim();
-  if (!customer_name) {
-    el('edit-license-error').textContent = 'Customer name cannot be blank.';
-    el('edit-license-error').style.display = 'block';
-    return;
-  }
-  const max_devices = parseInt(el('edit-max-devices').value, 10);
-  if (isNaN(max_devices) || max_devices < 1) {
-    el('edit-license-error').textContent = 'Maximum devices must be at least 1.';
-    el('edit-license-error').style.display = 'block';
-    return;
-  }
-  const expiryVal = el('edit-expiry-date').value;
-  if (!expiryVal) {
-    el('edit-license-error').textContent = 'Expiration date is required.';
-    el('edit-license-error').style.display = 'block';
-    return;
-  }
-  const expiryDate = new Date(expiryVal + 'T23:59:59Z');
-  if (isNaN(expiryDate.getTime()) || expiryDate.getTime() <= Date.now()) {
+  const expiryDate = new Date(el('edit-expiry-date').value + 'T23:59:59Z');
+  if (isNaN(expiryDate.getTime()) || expiryDate <= new Date()) {
     el('edit-license-error').textContent = 'Expiration date must be in the future.';
-    el('edit-license-error').style.display = 'block';
-    return;
-  }
-  const reason = el('edit-license-reason').value.trim();
-  if (reason.length < 3) {
-    el('edit-license-error').textContent = 'Please provide a reason (at least 3 characters).';
-    el('edit-license-error').style.display = 'block';
-    return;
-  }
-  if (!el('edit-license-confirm').checked) {
-    el('edit-license-error').textContent = 'Please check the confirmation box.';
     el('edit-license-error').style.display = 'block';
     return;
   }
   el('edit-license-error').style.display = 'none';
   el('edit-license-submit').disabled = true;
-  el('edit-license-cancel').disabled = true;
   try {
     const result = await api(`/licenses/${encodeURIComponent(pendingEdit.license_id)}/edit`, {
       confirm: true,
       confirmed_license_id: pendingEdit.license_id,
-      customer_name,
-      max_devices,
+      customer_name: el('edit-customer-name').value.trim(),
+      max_devices: parseInt(el('edit-max-devices').value, 10),
       expires_at: expiryDate.toISOString(),
-      reason
+      reason: el('edit-license-reason').value.trim(),
     });
     el('edit-license-dialog').close();
-    el('result').textContent = result.message || 'License updated successfully.';
     await refresh();
+    el('result').textContent = result.message || 'License updated.';
   } catch (error) {
     el('edit-license-error').textContent = error.message;
     el('edit-license-error').style.display = 'block';
   } finally {
     el('edit-license-submit').disabled = false;
-    el('edit-license-cancel').disabled = false;
   }
 };
 
+// Archive License
 function openArchiveDialog(license) {
   pendingArchive = license;
   el('archive-license-id').textContent = license.license_id;
   el('archive-customer-name').textContent = license.customer || 'Unknown';
   el('archive-reason').value = '';
   el('archive-confirm').checked = false;
-  el('archive-error').textContent = '';
   el('archive-error').style.display = 'none';
   el('archive-license-dialog').showModal();
   el('archive-reason').focus();
 }
-
 el('archive-cancel').onclick = () => el('archive-license-dialog').close();
-el('archive-license-dialog').addEventListener('cancel', event => { if (el('archive-submit').disabled) event.preventDefault(); });
-
 el('archive-license-form').onsubmit = async event => {
   event.preventDefault();
   if (!pendingArchive) return;
-  const reason = el('archive-reason').value.trim();
-  if (reason.length < 3) {
-    el('archive-error').textContent = 'Please provide a reason (at least 3 characters).';
-    el('archive-error').style.display = 'block';
-    return;
-  }
-  if (!el('archive-confirm').checked) {
-    el('archive-error').textContent = 'Please confirm archiving this license.';
-    el('archive-error').style.display = 'block';
-    return;
-  }
-  el('archive-error').style.display = 'none';
   el('archive-submit').disabled = true;
-  el('archive-cancel').disabled = true;
   try {
     const result = await api(`/licenses/${encodeURIComponent(pendingArchive.license_id)}/archive`, {
       confirm: true,
       confirmed_license_id: pendingArchive.license_id,
-      reason
+      reason: el('archive-reason').value.trim(),
     });
     el('archive-license-dialog').close();
-    el('result').textContent = result.message || 'License safely archived.';
     await refresh();
+    el('result').textContent = result.message || 'License archived.';
   } catch (error) {
     el('archive-error').textContent = error.message;
     el('archive-error').style.display = 'block';
   } finally {
     el('archive-submit').disabled = false;
-    el('archive-cancel').disabled = false;
   }
 };
 
-async function showLicenseHistory(license_id, customerName) {
-  el('license-history-id').textContent = license_id;
-  el('license-history-customer').textContent = customerName ? `${customerName} · License Audit` : 'License Audit Timeline';
-  el('license-history').replaceChildren(node('p', 'Loading audit history…', 'empty'));
-  if (!el('license-history-dialog').open) el('license-history-dialog').showModal();
-  try {
-    const data = await api(`/licenses/${encodeURIComponent(license_id)}/history`);
-    const events = data.events || data;
-    el('license-history').replaceChildren(...events.map(auditRow));
-    if (!events.length) {
-      el('license-history').append(node('p', 'No audit events recorded for this license.', 'empty'));
-    }
-  } catch (error) {
-    el('license-history').replaceChildren(node('p', error.message, 'error'));
-  }
-}
-el('license-history-close').onclick = () => el('license-history-dialog').close();
-
-function openUnlinkDialog(device) {
-  pendingUnlink = device;
-  el('unlink-device-id').textContent = device.device_id;
-  el('unlink-customer').textContent = `${device.customer || 'Unassociated'} (License: ${device.license_id || 'None'})`;
+// Unlink & Delete Device
+function openUnlinkDialog(d) {
+  pendingUnlink = d;
+  el('unlink-device-id').textContent = d.device_id;
+  el('unlink-customer').textContent = d.customer ? `${d.customer} (${truncateId(d.license_id, 8)})` : 'Linked License';
   el('unlink-reason').value = '';
   el('unlink-confirm').checked = false;
-  el('unlink-error').textContent = '';
   el('unlink-error').style.display = 'none';
   el('unlink-device-dialog').showModal();
   el('unlink-reason').focus();
 }
-
 el('unlink-cancel').onclick = () => el('unlink-device-dialog').close();
-el('unlink-device-dialog').addEventListener('cancel', event => { if (el('unlink-submit').disabled) event.preventDefault(); });
-
 el('unlink-device-form').onsubmit = async event => {
   event.preventDefault();
   if (!pendingUnlink) return;
-  const reason = el('unlink-reason').value.trim();
-  if (reason.length < 3) {
-    el('unlink-error').textContent = 'Please provide a reason (at least 3 characters).';
-    el('unlink-error').style.display = 'block';
-    return;
-  }
-  if (!el('unlink-confirm').checked) {
-    el('unlink-error').textContent = 'Please check the confirmation box.';
-    el('unlink-error').style.display = 'block';
-    return;
-  }
-  el('unlink-error').style.display = 'none';
   el('unlink-submit').disabled = true;
-  el('unlink-cancel').disabled = true;
   try {
     const result = await api(`/devices/${encodeURIComponent(pendingUnlink.device_id)}/unlink`, {
       confirm: true,
       confirmed_device_id: pendingUnlink.device_id,
-      reason
+      reason: el('unlink-reason').value.trim(),
     });
     el('unlink-device-dialog').close();
-    el('result').textContent = result.message || 'Device unlinked successfully.';
     await refresh();
+    el('result').textContent = result.message || 'Device unlinked.';
   } catch (error) {
     el('unlink-error').textContent = error.message;
     el('unlink-error').style.display = 'block';
   } finally {
     el('unlink-submit').disabled = false;
-    el('unlink-cancel').disabled = false;
   }
 };
 
-function openDeleteDeviceDialog(device) {
-  pendingDeleteDevice = device;
-  el('delete-device-id').textContent = device.device_id;
-  el('delete-device-customer').textContent = `${device.customer || 'Unassociated'} (License: ${device.license_id || 'None'})`;
+function openDeleteDeviceDialog(d) {
+  pendingDeleteDevice = d;
+  el('delete-device-id').textContent = d.device_id;
+  el('delete-device-customer').textContent = d.customer ? `${d.customer}` : 'Unassociated';
   el('delete-device-reason').value = '';
   el('delete-device-confirm').checked = false;
-  el('delete-device-error').textContent = '';
   el('delete-device-error').style.display = 'none';
   el('delete-device-dialog').showModal();
   el('delete-device-reason').focus();
 }
-
 el('delete-device-cancel').onclick = () => el('delete-device-dialog').close();
-el('delete-device-dialog').addEventListener('cancel', event => { if (el('delete-device-submit').disabled) event.preventDefault(); });
-
 el('delete-device-form').onsubmit = async event => {
   event.preventDefault();
   if (!pendingDeleteDevice) return;
-  const reason = el('delete-device-reason').value.trim();
-  if (reason.length < 3) {
-    el('delete-device-error').textContent = 'Please provide a reason (at least 3 characters).';
-    el('delete-device-error').style.display = 'block';
-    return;
-  }
-  if (!el('delete-device-confirm').checked) {
-    el('delete-device-error').textContent = 'Please check the confirmation box.';
-    el('delete-device-error').style.display = 'block';
-    return;
-  }
-  el('delete-device-error').style.display = 'none';
   el('delete-device-submit').disabled = true;
-  el('delete-device-cancel').disabled = true;
   try {
     const result = await api(`/devices/${encodeURIComponent(pendingDeleteDevice.device_id)}/delete`, {
       confirm: true,
       confirmed_device_id: pendingDeleteDevice.device_id,
-      reason
+      reason: el('delete-device-reason').value.trim(),
     });
     el('delete-device-dialog').close();
-    el('result').textContent = result.message || 'Device deleted successfully.';
+    if (inspectState.open && inspectState.deviceId === pendingDeleteDevice.device_id) {
+      closeInspectDrawer();
+    }
     await refresh();
+    el('result').textContent = result.message || 'Device deleted.';
   } catch (error) {
     el('delete-device-error').textContent = error.message;
     el('delete-device-error').style.display = 'block';
   } finally {
     el('delete-device-submit').disabled = false;
-    el('delete-device-cancel').disabled = false;
   }
 };
 
-async function openAssignDeviceDialog(device) {
-  pendingAssignDevice = device;
-  const idInput = el('assign-device-id-input');
-  if (device) {
-    if (idInput) idInput.value = device.device_id;
-    el('assign-device-id').textContent = device.device_id;
-    el('assign-device-status').textContent = device.effective_status || device.status || 'PENDING';
-    el('assign-device-ip').textContent = device.ip_address || 'Not recorded';
-  } else {
-    if (idInput) idInput.value = '';
-    el('assign-device-id').textContent = 'New Workstation';
-    el('assign-device-status').textContent = 'Direct Authorization';
-    el('assign-device-ip').textContent = '—';
-  }
-  el('assign-device-reason').value = 'Authorized customer workstation';
-  el('assign-device-error').textContent = '';
+// Authorize Device
+async function openAssignDeviceDialog(d) {
+  pendingAssignDevice = d;
+  el('assign-device-id-input').value = d?.device_id || '';
+  el('assign-device-id-input').readOnly = Boolean(d?.device_id);
+  el('assign-device-ip').textContent = d?.ip_address || 'Will capture on next heartbeat';
+  el('assign-device-status').textContent = d ? 'Existing Workstation' : 'Pre-authorize New Device';
+  el('assign-device-reason').value = '';
   el('assign-device-error').style.display = 'none';
-  el('assign-device-submit').disabled = false;
   el('assign-device-dialog').showModal();
 
   const select = el('assign-device-license-select');
   select.innerHTML = '<option value="">Loading active licenses…</option>';
   try {
-    const data = await api('/licenses?status=ACTIVE&limit=100');
+    const res = await api('/licenses?status=ACTIVE&limit=200');
+    const available = (res.licenses || []).filter(l => l.authorized_devices < l.max_devices);
     select.innerHTML = '';
-    const available = data.licenses.filter(l => l.authorized_devices < l.max_devices);
     if (!available.length) {
-      select.innerHTML = '<option value="">No licenses with available capacity found</option>';
+      select.innerHTML = '<option value="">No active licenses with free seats</option>';
       el('assign-device-submit').disabled = true;
       return;
     }
     for (const l of available) {
       const opt = document.createElement('option');
       opt.value = l.license_id;
-      opt.textContent = `${l.customer} (Seats: ${l.authorized_devices}/${l.max_devices} used | Expires: ${new Date(l.expires_at).toLocaleDateString()})`;
+      opt.textContent = `${l.customer} (${l.authorized_devices}/${l.max_devices} seats · Exp ${new Date(l.expires_at).toLocaleDateString()})`;
       select.append(opt);
     }
     el('assign-device-submit').disabled = false;
   } catch (err) {
-    select.innerHTML = '<option value="">Failed to load licenses</option>';
     el('assign-device-error').textContent = err.message;
     el('assign-device-error').style.display = 'block';
-    el('assign-device-submit').disabled = true;
   }
 }
-
+el('open-authorize-device').onclick = () => openAssignDeviceDialog(null);
 el('assign-device-cancel').onclick = () => el('assign-device-dialog').close();
-el('assign-device-dialog').addEventListener('cancel', event => { if (el('assign-device-submit').disabled) event.preventDefault(); });
-
-if (el('open-authorize-device')) {
-  el('open-authorize-device').onclick = () => openAssignDeviceDialog(null);
-}
-
 el('assign-device-form').onsubmit = async event => {
   event.preventDefault();
-  const idInput = el('assign-device-id-input');
-  const targetDeviceId = (idInput ? idInput.value : (pendingAssignDevice?.device_id || '')).trim();
-  if (!targetDeviceId) {
-    el('assign-device-error').textContent = 'Please enter or paste a valid Computer Device ID.';
+  const device_id = el('assign-device-id-input').value.trim();
+  const license_id = el('assign-device-license-select').value;
+  if (!device_id || !license_id) {
+    el('assign-device-error').textContent = 'Device ID and customer license are required.';
     el('assign-device-error').style.display = 'block';
     return;
   }
-  const licenseId = el('assign-device-license-select').value;
-  if (!licenseId) {
-    el('assign-device-error').textContent = 'Please select a customer license.';
-    el('assign-device-error').style.display = 'block';
-    return;
-  }
-  const reason = el('assign-device-reason').value.trim() || 'Authorized customer workstation';
-  el('assign-device-error').style.display = 'none';
   el('assign-device-submit').disabled = true;
-  el('assign-device-cancel').disabled = true;
   try {
     const result = await api('/devices/authorize', {
-      device_id: targetDeviceId,
-      license_id: licenseId,
-      reason
+      device_id,
+      license_id,
+      reason: el('assign-device-reason').value.trim() || 'Authorized customer workstation',
     });
     el('assign-device-dialog').close();
-    el('result').textContent = result.message || 'Workstation authorized successfully.';
     await refresh();
+    el('result').textContent = result.message || 'Workstation authorized.';
   } catch (error) {
     el('assign-device-error').textContent = error.message;
     el('assign-device-error').style.display = 'block';
   } finally {
     el('assign-device-submit').disabled = false;
-    el('assign-device-cancel').disabled = false;
   }
 };
 
+// Regenerate Key
 function openRegenerateKeyDialog(license) {
   pendingRegenerateKey = license;
   el('regenerate-key-license-id').textContent = license.license_id;
   el('regenerate-key-customer-name').textContent = license.customer || 'Unknown';
   el('regenerate-key-reason').value = '';
   el('regenerate-key-confirm').checked = false;
-  el('regenerate-key-error').textContent = '';
   el('regenerate-key-error').style.display = 'none';
   el('regenerate-key-dialog').showModal();
   el('regenerate-key-reason').focus();
 }
-
 el('regenerate-key-cancel').onclick = () => el('regenerate-key-dialog').close();
-el('regenerate-key-dialog').addEventListener('cancel', event => { if (el('regenerate-key-submit').disabled) event.preventDefault(); });
-
 el('regenerate-key-form').onsubmit = async event => {
   event.preventDefault();
   if (!pendingRegenerateKey) return;
-  const reason = el('regenerate-key-reason').value.trim();
-  if (reason.length < 3) {
-    el('regenerate-key-error').textContent = 'Please provide a reason (at least 3 characters).';
-    el('regenerate-key-error').style.display = 'block';
-    return;
-  }
-  if (!el('regenerate-key-confirm').checked) {
-    el('regenerate-key-error').textContent = 'Please confirm replacement of the key.';
-    el('regenerate-key-error').style.display = 'block';
-    return;
-  }
-  el('regenerate-key-error').style.display = 'none';
   el('regenerate-key-submit').disabled = true;
-  el('regenerate-key-cancel').disabled = true;
   try {
     const result = await api(`/licenses/${encodeURIComponent(pendingRegenerateKey.license_id)}/regenerate-key`, {
       confirm: true,
       confirmed_license_id: pendingRegenerateKey.license_id,
-      reason
+      reason: el('regenerate-key-reason').value.trim(),
     });
     el('regenerate-key-dialog').close();
     el('generated-key-input').value = result.activation_key;
-    el('issued-customer').textContent = result.customer;
-    el('issued-license-id').textContent = result.license_id;
-    el('issued-expires').textContent = stamp(result.expires_at);
-    el('issued-devices').textContent = `${result.max_devices} workstation${result.max_devices > 1 ? 's' : ''}`;
+    el('issued-customer').textContent = pendingRegenerateKey.customer;
+    el('issued-license-id').textContent = pendingRegenerateKey.license_id;
+    el('issued-expires').textContent = stamp(pendingRegenerateKey.expires_at);
+    el('issued-devices').textContent = `${pendingRegenerateKey.max_devices} workstation${pendingRegenerateKey.max_devices > 1 ? 's' : ''}`;
     el('copy-btn-text').textContent = 'Copy Key';
     el('copy-feedback').textContent = '';
     el('success-key-dialog').showModal();
-    el('result').textContent = result.message || 'New activation key generated successfully.';
     await refresh();
   } catch (error) {
     el('regenerate-key-error').textContent = error.message;
     el('regenerate-key-error').style.display = 'block';
   } finally {
     el('regenerate-key-submit').disabled = false;
-    el('regenerate-key-cancel').disabled = false;
   }
 };
 
+// =========================================================================
+// TOOLBAR CONTROLS, POLLING, SIGN OUT & INIT
+// =========================================================================
 el('refresh').onclick = () => {
   retryCount = 0;
   refresh();
 };
 
-let searchTimer;
-for (const id of ['device-search', 'license-search', 'mobile-search']) {
-  if (!el(id)) continue;
-  el(id).addEventListener('input', () => {
+let searchTimer = null;
+for (const id of ['license-search', 'device-search', 'audit-search']) {
+  el(id)?.addEventListener('input', () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
-      if (id === 'device-search') offset = 0;
-      else if (id === 'license-search') licenseOffset = 0;
-      else mobileOffset = 0;
+      if (id === 'license-search') licenseOffset = 0;
+      else if (id === 'device-search') {
+        deviceOffset = 0;
+        mobileOffset = 0;
+      }
       refresh();
-    }, 300);
+    }, 260);
   });
 }
 
-for (const id of ['activity', 'device-status', 'license-status', 'mobile-status', 'mobile-location']) {
-  if (!el(id)) continue;
-  el(id).onchange = () => {
+for (const id of ['license-status', 'device-type', 'device-status', 'mobile-location', 'audit-category', 'audit-hide-views']) {
+  el(id)?.addEventListener('change', () => {
     if (id === 'license-status') licenseOffset = 0;
-    else if (id === 'mobile-status' || id === 'mobile-location') mobileOffset = 0;
-    else offset = 0;
+    else if (id === 'device-type' || id === 'device-status' || id === 'mobile-location') {
+      deviceOffset = 0;
+      mobileOffset = 0;
+      updateDeviceFilterVisibility();
+    }
     refresh();
-  };
+  });
 }
 
-el('previous').onclick = () => { offset = Math.max(0, offset - pageSize); refresh(); };
-el('next').onclick = () => { offset += pageSize; refresh(); };
-el('licenses-previous').onclick = () => { licenseOffset = Math.max(0, licenseOffset - pageSize); refresh(); };
-el('licenses-next').onclick = () => { licenseOffset += pageSize; refresh(); };
-if (el('mobiles-previous')) el('mobiles-previous').onclick = () => { mobileOffset = Math.max(0, mobileOffset - pageSize); refresh(); };
-if (el('mobiles-next')) el('mobiles-next').onclick = () => { mobileOffset += pageSize; refresh(); };
-if (el('open-bill-share-logs')) el('open-bill-share-logs').onclick = () => openMobileAuditDialog(null, 'shares');
-if (el('mobile-audit-close')) el('mobile-audit-close').onclick = () => el('mobile-audit-dialog').close();
-if (el('mobile-tab-locations')) el('mobile-tab-locations').onclick = () => loadMobileAuditTab('locations');
-if (el('mobile-tab-shares')) el('mobile-tab-shares').onclick = () => loadMobileAuditTab('shares');
+el('licenses-previous').onclick = () => { licenseOffset = Math.max(0, licenseOffset - PAGE_SIZE); refresh(); };
+el('licenses-next').onclick = () => { licenseOffset += PAGE_SIZE; refresh(); };
+el('previous').onclick = () => {
+  if (el('device-type').value === 'mobile') mobileOffset = Math.max(0, mobileOffset - PAGE_SIZE);
+  else deviceOffset = Math.max(0, deviceOffset - PAGE_SIZE);
+  refresh();
+};
+el('next').onclick = () => {
+  if (el('device-type').value === 'mobile') mobileOffset += PAGE_SIZE;
+  else deviceOffset += PAGE_SIZE;
+  refresh();
+};
 
 el('logout').onclick = async () => {
   el('logout').disabled = true;
@@ -2451,63 +2346,6 @@ el('logout').onclick = async () => {
   }
 };
 
-function closeNavigation() {
-  el('main-navigation').classList.remove('open');
-  el('nav-toggle').setAttribute('aria-expanded', 'false');
-  el('nav-toggle').setAttribute('aria-label', 'Open navigation');
-  const backdrop = el('nav-backdrop');
-  if (backdrop) backdrop.classList.remove('open');
-}
-el('nav-toggle').onclick = () => {
-  const open = el('main-navigation').classList.toggle('open');
-  el('nav-toggle').setAttribute('aria-expanded', String(open));
-  el('nav-toggle').setAttribute('aria-label', open ? 'Close navigation' : 'Open navigation');
-  const backdrop = el('nav-backdrop');
-  if (backdrop) backdrop.classList.toggle('open', open);
-};
-const navBackdrop = el('nav-backdrop');
-if (navBackdrop) navBackdrop.onclick = closeNavigation;
-
-el('main-navigation').addEventListener('keydown', event => {
-  if (event.key === 'Escape') {
-    closeNavigation();
-    el('nav-toggle').focus();
-  }
-});
-
-function setActiveNav(hash) {
-  document.querySelectorAll('.nav-link').forEach(a => {
-    const isTarget = a.getAttribute('href') === hash;
-    a.classList.toggle('active', isTarget);
-    if (isTarget) a.setAttribute('aria-current', 'location');
-    else a.removeAttribute('aria-current');
-  });
-}
-
-for (const link of document.querySelectorAll('.nav-link')) {
-  link.addEventListener('click', () => {
-    setActiveNav(link.hash);
-    closeNavigation();
-    const target = document.querySelector(link.hash);
-    if (target && !reducedMotion.matches) target.animate([{transform:'perspective(1400px) rotateX(.6deg)'}, {transform:'none'}], {duration:400, easing:'ease-out'});
-  });
-}
-
-const footerSync = el('footer-sync-link');
-if (footerSync) {
-  footerSync.addEventListener('click', e => {
-    e.preventDefault();
-    refresh();
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  });
-}
-
-const freshnessWatchdog = setInterval(() => {
-  if (lastSync && Date.now() - lastSync.getTime() > 65000 && !document.hidden) {
-    connection('pending', 'Sync outdated');
-  }
-}, 15000);
-
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     if (pollTimer) {
@@ -2515,27 +2353,41 @@ document.addEventListener('visibilitychange', () => {
       pollTimer = null;
     }
   } else {
-    if (document.querySelector('dialog[open]')) return;
-    const now = Date.now();
-    const elapsed = lastSync ? now - lastSync.getTime() : Infinity;
-    if (elapsed >= POLL_INTERVAL) {
-      refresh();
-    } else {
-      scheduleNextPoll(POLL_INTERVAL - elapsed);
-    }
+    const elapsed = lastSync ? Date.now() - lastSync.getTime() : Infinity;
+    if (elapsed >= POLL_INTERVAL) refresh();
+    else scheduleNextPoll(POLL_INTERVAL - elapsed);
   }
 });
 
-window.addEventListener('pagehide', () => {
-  if (pollTimer) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
+window.addEventListener('hashchange', () => {
+  const parsed = parseHash();
+  if (parsed.kind === 'inspect_license') {
+    openInspectLicense(parsed.licenseId, parsed.tab, {
+      deviceId: parsed.focus,
+      mobileId: parsed.focus,
+    });
+  } else if (parsed.kind === 'inspect_device') {
+    openInspectFromDesktop({ device_id: parsed.deviceId, license_id: null });
+  } else {
+    if (inspectState.open) closeInspectDrawer(true);
+    switchView(parsed.view, { keepHash: true });
   }
-  clearTimeout(searchTimer);
-  clearInterval(freshnessWatchdog);
-  sceneObserver.disconnect();
-  scene?.dispose();
-  for (const c of counters.values()) cancelAnimationFrame(c.frame);
 });
 
+// Boot
+updateDeviceFilterVisibility();
+const initialRoute = parseHash();
+if (initialRoute.kind === 'view') {
+  switchView(initialRoute.view, { keepHash: true });
+} else {
+  switchView('licenses', { keepHash: true });
+  if (initialRoute.kind === 'inspect_license') {
+    openInspectLicense(initialRoute.licenseId, initialRoute.tab, {
+      deviceId: initialRoute.focus,
+      mobileId: initialRoute.focus,
+    });
+  } else if (initialRoute.kind === 'inspect_device') {
+    openInspectFromDesktop({ device_id: initialRoute.deviceId, license_id: null });
+  }
+}
 refresh();

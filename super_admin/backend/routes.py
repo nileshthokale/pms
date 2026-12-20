@@ -436,8 +436,13 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
                 "new_alerts": count(Alert, Alert.acknowledged_at.is_(None)), "revoked": count(Device, Device.status == "REVOKED"),
                 "active_licenses": count(License, License.status == "ACTIVE", License.expires_at > now),
                 "revoked_licenses": count(License, License.status == "DISABLED"),
+                "expired_licenses": count(License, License.status == "ACTIVE", License.expires_at <= now),
+                "archived_licenses": count(License, License.status == "ARCHIVED"),
+                "total_licenses": count(License),
                 "mobile_approved": count(MobileDevice, MobileDevice.status == "approved"),
                 "mobile_pending": count(MobileDevice, MobileDevice.status == "pending"),
+                "mobile_revoked": count(MobileDevice, MobileDevice.status == "revoked"),
+                "mobile_total": count(MobileDevice),
                 "heartbeat_threshold_seconds": settings.heartbeat_threshold, "recent_threshold_seconds": settings.recent_threshold}
 
     def _query_alerts(session: Session) -> list[dict]:
@@ -909,6 +914,177 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             ],
         }
 
+    def _audit_event_category(event_name: str) -> str:
+        ev = (event_name or "").lower()
+        if any(k in ev for k in ("rejected", "failed", "tamper", "csrf", "revok", "denied")):
+            if "mobile" in ev:
+                return "mobile"
+            if "license" in ev:
+                return "license"
+            return "security"
+        if "mobile" in ev or "bill_shared" in ev or "snapshot" in ev:
+            return "mobile"
+        if "license" in ev:
+            return "license"
+        return "desktop"
+
+    @router.get("/admin/licenses/{license_id}/inspect")
+    def license_inspect(license_id: uuid.UUID, auth=Depends(admin), session: Session = Depends(db)):
+        lic = session.get(License, str(license_id))
+        if not lic:
+            raise HTTPException(404, "License not found")
+        now = clock()
+        customer = session.get(Customer, lic.customer_id)
+        desktop_rows = session.execute(
+            device_query().where(Device.license_id == lic.id).order_by(Device.first_seen.desc(), Device.id)
+        ).all()
+        mobile_rows = list(
+            session.scalars(
+                select(MobileDevice)
+                .where(MobileDevice.license_id == lic.id)
+                .order_by(MobileDevice.last_seen.desc(), MobileDevice.created_at.desc(), MobileDevice.id)
+            )
+        )
+        revoked_fps = _revoked_fingerprints(session)
+        snap = session.get(ShopSyncSnapshot, lic.id)
+
+        mobile_lookup = {m.id: m for m in mobile_rows}
+        location_rows = list(
+            session.scalars(
+                select(DeviceLocationLog)
+                .where(DeviceLocationLog.license_id == lic.id)
+                .order_by(DeviceLocationLog.recorded_at.desc(), DeviceLocationLog.id.desc())
+                .limit(250)
+            )
+        )
+        share_rows = list(
+            session.scalars(
+                select(BillShareLog)
+                .where(BillShareLog.license_id == lic.id)
+                .order_by(BillShareLog.shared_at.desc(), BillShareLog.id.desc())
+                .limit(200)
+            )
+        )
+
+        target_ids = [lic.id, *[d.id for d, _, _, _ in desktop_rows], *[m.id for m in mobile_rows]]
+        audit_cond = [Audit.reason.icontains(lic.id, autoescape=True)]
+        if target_ids:
+            audit_cond.append(Audit.device_id.in_(target_ids))
+        raw_audits = list(
+            session.scalars(
+                select(Audit)
+                .where(
+                    or_(*audit_cond),
+                    ~Audit.event.ilike("%_viewed"),
+                )
+                .order_by(Audit.created_at.desc(), Audit.id.desc())
+                .limit(200)
+            )
+        )
+        raw_owner_audits = list(
+            session.scalars(
+                select(OwnerAuditLog)
+                .where(OwnerAuditLog.license_id == lic.id)
+                .order_by(OwnerAuditLog.created_at.desc(), OwnerAuditLog.id.desc())
+                .limit(200)
+            )
+        )
+
+        merged_history: list[dict] = []
+        for a in raw_audits:
+            merged_history.append(
+                {
+                    "source": "licensing",
+                    "category": _audit_event_category(a.event),
+                    "event": a.event,
+                    "actor": a.actor,
+                    "target_id": a.device_id or lic.id,
+                    "detail": a.reason or "",
+                    "created_at": utc(a.created_at).isoformat(),
+                }
+            )
+        for oa in raw_owner_audits:
+            merged_history.append(
+                {
+                    "source": "owner_mobile",
+                    "category": "license" if oa.event == "shop_snapshot_synced" else "mobile",
+                    "event": oa.event,
+                    "actor": oa.actor,
+                    "target_id": oa.mobile_device_id or oa.desktop_device_id or lic.id,
+                    "detail": oa.detail or "",
+                    "ip_address": oa.ip_address,
+                    "created_at": utc(oa.created_at).isoformat(),
+                }
+            )
+        merged_history.sort(key=lambda item: item["created_at"], reverse=True)
+
+        lic_status = (
+            "ARCHIVED"
+            if lic.status == "ARCHIVED"
+            else ("REVOKED" if lic.status == "DISABLED" else ("EXPIRED" if utc(lic.expires_at) <= now else "ACTIVE"))
+        )
+        auth_desktops = sum(1 for d, _, _, _ in desktop_rows if d.status == "AUTHORIZED")
+
+        record_view(session, auth[0], "admin_license_inspect_viewed", lic.id, token_hash=auth[1].token_hash)
+        return {
+            "server_time": now.isoformat(),
+            "heartbeat_threshold_seconds": settings.heartbeat_threshold,
+            "recent_threshold_seconds": settings.recent_threshold,
+            "license": {
+                "license_id": lic.id,
+                "customer_id": lic.customer_id,
+                "customer": customer.name if customer else None,
+                "status": lic_status,
+                "expires_at": utc(lic.expires_at).isoformat(),
+                "max_devices": lic.max_devices,
+                "authorized_devices": auth_desktops,
+                "mobile_limit": settings.owner_mobile_limit,
+                "mobile_authorized_count": sum(1 for m in mobile_rows if m.status == "approved"),
+                "mobile_pending_count": sum(1 for m in mobile_rows if m.status == "pending"),
+                "last_synced_at": utc(snap.synced_at).isoformat() if snap else None,
+            },
+            "desktop_devices": [device_record(d, l, c, a, now) for d, l, c, a in desktop_rows],
+            "mobile_devices": [
+                _serialize_admin_mobile(
+                    m,
+                    revoked_fps=revoked_fps,
+                    customer_name=customer.name if customer else None,
+                )
+                for m in mobile_rows
+            ],
+            "locations": [
+                {
+                    "id": loc.id,
+                    "mobile_device_id": loc.mobile_device_id,
+                    "device_name": (mobile_lookup[loc.mobile_device_id].device_name if loc.mobile_device_id in mobile_lookup else "Mobile"),
+                    "device_model": (mobile_lookup[loc.mobile_device_id].device_model if loc.mobile_device_id in mobile_lookup else ""),
+                    "lat": loc.lat,
+                    "lng": loc.lng,
+                    "accuracy_m": loc.accuracy_m,
+                    "ip_address": loc.ip_address,
+                    "source": loc.source,
+                    "recorded_at": utc(loc.recorded_at).isoformat(),
+                    "maps_url": f"https://www.google.com/maps?q={loc.lat:.6f},{loc.lng:.6f}",
+                }
+                for loc in location_rows
+            ],
+            "shares": [
+                {
+                    "id": s.id,
+                    "mobile_device_id": s.mobile_device_id,
+                    "bill_id": s.bill_id,
+                    "bill_no": s.bill_no,
+                    "amount": float(s.amount or 0.0),
+                    "share_type": s.share_type,
+                    "device_name": s.device_name,
+                    "device_model": s.device_model,
+                    "shared_at": utc(s.shared_at).isoformat(),
+                }
+                for s in share_rows
+            ],
+            "history": merged_history[:200],
+        }
+
     @router.get("/admin/mobile-devices")
     def all_mobile_devices(
         offset: int = 0,
@@ -1330,14 +1506,51 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             "status": "ACTIVE",
         }
 
-    def _query_audit(session: Session) -> list[dict]:
-        rows = list(session.scalars(select(Audit).order_by(Audit.created_at.desc()).limit(200)))
-        return [{"event": a.event, "actor": a.actor, "device_id": a.device_id,
-                 "reason": a.reason, "created_at": utc(a.created_at).isoformat()} for a in rows]
+    def _query_audit(
+        session: Session,
+        *,
+        hide_views: bool = False,
+        category: str = "all",
+        q: str = "",
+    ) -> list[dict]:
+        query = select(Audit)
+        if hide_views:
+            query = query.where(~Audit.event.ilike("%_viewed"))
+        if q.strip():
+            term = q.strip()
+            query = query.where(
+                or_(
+                    Audit.event.icontains(term, autoescape=True),
+                    Audit.actor.icontains(term, autoescape=True),
+                    Audit.device_id.icontains(term, autoescape=True),
+                    Audit.reason.icontains(term, autoescape=True),
+                )
+            )
+        rows = list(session.scalars(query.order_by(Audit.created_at.desc(), Audit.id.desc()).limit(200)))
+        items = [
+            {
+                "event": a.event,
+                "category": _audit_event_category(a.event),
+                "actor": a.actor,
+                "device_id": a.device_id,
+                "reason": a.reason,
+                "created_at": utc(a.created_at).isoformat(),
+            }
+            for a in rows
+        ]
+        if category != "all":
+            items = [item for item in items if item["category"] == category]
+        return items
 
     @router.get("/admin/audit")
-    def audit_list(auth=Depends(admin), session: Session = Depends(db)):
-        result = _query_audit(session)
+    def audit_list(
+        hide_views: bool = False,
+        category: Literal["all", "license", "desktop", "mobile", "security"] = "all",
+        q: str = Query(default="", max_length=200),
+        auth=Depends(admin),
+        session: Session = Depends(db),
+    ):
+        result = _query_audit(session, hide_views=hide_views, category=category, q=q)
         record_view(session, auth[0], "admin_audit_viewed", token_hash=auth[1].token_hash)
         return result
 
@@ -1358,6 +1571,9 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         mobile_status: Literal["all", "pending", "approved", "revoked"] = "all",
         mobile_location: Literal["all", "shared", "old_app", "missing"] = "all",
         mobile_q: str = Query(default="", max_length=200),
+        audit_hide_views: bool = False,
+        audit_category: Literal["all", "license", "desktop", "mobile", "security"] = "all",
+        audit_q: str = Query(default="", max_length=200),
         network_limit: int = 24,
         auth=Depends(admin),
         session: Session = Depends(db),
@@ -1381,7 +1597,12 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             license_id=license_id,
         )
         alerts_data = _query_alerts(session)
-        audit_data = _query_audit(session)
+        audit_data = _query_audit(
+            session,
+            hide_views=audit_hide_views,
+            category=audit_category,
+            q=audit_q,
+        )
         if (device_offset == 0 and activity == "all" and device_status == "all"
                 and not device_q.strip() and license_id is None and device_limit == network_limit):
             network_data = devices_data
