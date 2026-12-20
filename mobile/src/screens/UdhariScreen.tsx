@@ -24,6 +24,7 @@ interface UdhariScreenProps {
   fromCache: boolean;
   cachedAt: string | null;
   error: string | null;
+  nowMs?: number;
   onRefresh: () => void;
   onAuthError: (err: unknown) => void;
 }
@@ -40,6 +41,7 @@ export function UdhariScreen({
   fromCache,
   cachedAt,
   error,
+  nowMs,
   onRefresh,
   onAuthError,
 }: UdhariScreenProps) {
@@ -101,6 +103,7 @@ export function UdhariScreen({
         fromCache={fromCache}
         cachedAt={cachedAt}
         error={error}
+        nowMs={nowMs}
         onRetry={onRefresh}
       />
 

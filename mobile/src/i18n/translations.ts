@@ -204,7 +204,7 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     pullToRefresh: 'Pull down to refresh',
     releaseToRefresh: 'Release to refresh',
     lastSynced: 'Last synced',
-    cachedOfflineBanner: 'Showing saved data (offline or slow network)',
+    cachedOfflineBanner: 'Offline, showing last synced',
     neverSynced: 'Not synced yet',
     noSnapshotTitle: 'Waiting for Desktop Sync',
     noSnapshotDesc:
@@ -386,7 +386,7 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     pullToRefresh: 'ताजे करण्यासाठी खाली खेचा',
     releaseToRefresh: 'ताजे करण्यासाठी सोडा',
     lastSynced: 'शेवटचे सिंक',
-    cachedOfflineBanner: 'जतन केलेली माहिती दिसत आहे (ऑफलाइन किंवा मंद नेटवर्क)',
+    cachedOfflineBanner: 'ऑफलाइन, शेवटचे सिंक दाखवत आहे',
     neverSynced: 'अद्याप सिंक झालेले नाही',
     noSnapshotTitle: 'डेस्कटॉप सिंकची प्रतीक्षा आहे',
     noSnapshotDesc:

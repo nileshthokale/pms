@@ -19,6 +19,7 @@ interface StockScreenProps {
   fromCache: boolean;
   cachedAt: string | null;
   error: string | null;
+  nowMs?: number;
   onRefresh: () => void;
 }
 
@@ -74,6 +75,7 @@ export function StockScreen({
   fromCache,
   cachedAt,
   error,
+  nowMs,
   onRefresh,
 }: StockScreenProps) {
   const strings = t(lang);
@@ -99,6 +101,7 @@ export function StockScreen({
         fromCache={fromCache}
         cachedAt={cachedAt}
         error={error}
+        nowMs={nowMs}
         onRetry={onRefresh}
       />
 

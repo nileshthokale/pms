@@ -1047,3 +1047,37 @@ def test_schema_compat_adds_mobile_columns_on_sqlite():
     assert "device_location_log" in tables
     assert "bill_share_log" in tables
 
+
+def test_polling_last_seen_write_throttle_60s(activated):
+    """Confirm /owner/status and /owner/summary keep 60s last_seen DB write throttle under 5s polling."""
+    env = activated
+    desk_hdrs = _desktop_headers(env["client"])
+    con = env["api"].post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "Poll Phone", "platform": "android"},
+    ).json()
+    mob_id, mob_tok = con["device_id"], con["mobile_token"]
+    mob_hdrs = {"Authorization": f"Bearer {mob_tok}", "Accept-Encoding": "gzip"}
+    assert env["api"].post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+    assert env["api"].post("/owner/desktop/sync", headers=desk_hdrs, json=_sample_snapshot()).status_code == 200
+
+    with env["app"].state.sessions() as session:
+        t0 = utc(session.get(MobileDevice, mob_id).last_seen)
+
+    # Polls within 60s must NOT rewrite last_seen
+    for _ in range(4):
+        env["clock"].advance(5)
+        assert env["api"].get("/owner/status", headers=mob_hdrs).status_code == 200
+        assert env["api"].get("/owner/summary", headers=mob_hdrs).status_code == 200
+
+    with env["app"].state.sessions() as session:
+        t_mid = utc(session.get(MobileDevice, mob_id).last_seen)
+        assert t_mid == t0
+
+    # Advancing past 60s updates last_seen once cleanly
+    env["clock"].advance(45)
+    assert env["api"].get("/owner/status", headers=mob_hdrs).status_code == 200
+    with env["app"].state.sessions() as session:
+        t_after = utc(session.get(MobileDevice, mob_id).last_seen)
+        assert t_after > t0
+

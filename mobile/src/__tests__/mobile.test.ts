@@ -9,7 +9,7 @@ import {
   sanitizeBillFileName,
 } from '../utils/billPdf';
 import { TRANSLATIONS, t } from '../i18n/translations';
-import { detectDeviceDefaults, formatINR, formatNumberIN } from '../utils/format';
+import { detectDeviceDefaults, formatClockHHMM, formatINR, formatNumberIN, formatRelativeAge } from '../utils/format';
 import { getOrCreateStableInstallId } from '../utils/deviceInfo';
 import {
   LocationAccessError,
@@ -226,7 +226,7 @@ describe('API config & revocation cache wiping', () => {
 
   it('persists approved status for instant cached boot and keeps pagination cache clean', async () => {
     expect(STATUS_POLL_INTERVAL_MS).toBe(2000);
-    expect(AUTO_REFRESH_INTERVAL_MS).toBe(30000);
+    expect(AUTO_REFRESH_INTERVAL_MS).toBe(5000);
     expect(LIST_PAGE_SIZE).toBe(50);
 
     const store = new MemoryStorage();
@@ -557,5 +557,22 @@ describe('Location security gate, device traits, and bill share logging', () => 
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('formats live second-by-second sync age and offline HH:MM fallback', () => {
+    const baseMs = Date.UTC(2026, 11, 20, 5, 0, 0);
+    const syncedIso = new Date(baseMs).toISOString();
+
+    expect(formatRelativeAge(syncedIso, 'en', baseMs + 2000)).toBe('just now');
+    expect(formatRelativeAge(syncedIso, 'en', baseMs + 5000)).toBe('5s ago');
+    expect(formatRelativeAge(syncedIso, 'en', baseMs + 42000)).toBe('42s ago');
+    expect(formatRelativeAge(syncedIso, 'en', baseMs + 125000)).toBe('2m ago');
+
+    expect(formatRelativeAge(syncedIso, 'mr', baseMs + 2000)).toBe('आत्ताच');
+    expect(formatRelativeAge(syncedIso, 'mr', baseMs + 5000)).toBe('5 सेकंदांपूर्वी');
+
+    const hhmm = formatClockHHMM(syncedIso, 'en');
+    expect(hhmm).toMatch(/^\d{2}:\d{2}$/);
+    expect(TRANSLATIONS.en.cachedOfflineBanner).toContain('Offline');
   });
 });

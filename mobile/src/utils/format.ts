@@ -98,6 +98,27 @@ export function formatSyncTimestamp(
   }
 }
 
+export function formatClockHHMM(
+  iso: string | null | undefined,
+  lang: Lang = 'en'
+): string | null {
+  if (!iso) return null;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const locale = lang === 'mr' ? 'mr-IN' : 'en-IN';
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(parsed);
+  } catch {
+    const hh = String(parsed.getHours()).padStart(2, '0');
+    const mm = String(parsed.getMinutes()).padStart(2, '0');
+    return `${hh}:${mm}`;
+  }
+}
+
 export function formatRelativeAge(
   iso: string | null | undefined,
   lang: Lang,
@@ -107,8 +128,11 @@ export function formatRelativeAge(
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) return null;
   const diffSec = Math.max(0, Math.floor((nowMs - parsed.getTime()) / 1000));
-  if (diffSec < 60) {
+  if (diffSec < 5) {
     return lang === 'mr' ? 'आत्ताच' : 'just now';
+  }
+  if (diffSec < 60) {
+    return lang === 'mr' ? `${diffSec} सेकंदांपूर्वी` : `${diffSec}s ago`;
   }
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) {

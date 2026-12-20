@@ -653,17 +653,22 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
         auth_mobile: MobileDevice = Depends(require_mobile),
         session: Session = Depends(db),
     ):
-        mobile = session.scalar(
-            select(MobileDevice).where(MobileDevice.id == auth_mobile.id).with_for_update()
-        )
+        mobile = session.get(MobileDevice, auth_mobile.id)
         now = clock()
         client_ip = request_ip(request)
-        if mobile.status != "revoked":
-            mobile.last_seen = now
-            if client_ip and (mobile.ip_address != client_ip or mobile.last_ip != client_ip):
-                mobile.ip_address = client_ip
-                mobile.last_ip = client_ip
-            session.commit()
+        if mobile and mobile.status != "revoked":
+            last_seen_dt = utc(mobile.last_seen) if mobile.last_seen else None
+            needs_touch = (
+                last_seen_dt is None
+                or (now - last_seen_dt).total_seconds() >= 60
+                or (client_ip and (mobile.ip_address != client_ip or mobile.last_ip != client_ip))
+            )
+            if needs_touch:
+                mobile.last_seen = now
+                if client_ip and (mobile.ip_address != client_ip or mobile.last_ip != client_ip):
+                    mobile.ip_address = client_ip
+                    mobile.last_ip = client_ip
+                session.commit()
 
         lic = session.get(License, mobile.license_id)
         cust = session.get(Customer, lic.customer_id) if lic else None

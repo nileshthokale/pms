@@ -32,6 +32,7 @@ interface BillsScreenProps {
   fromCache: boolean;
   cachedAt: string | null;
   error: string | null;
+  nowMs?: number;
   onRefresh: () => void;
   onAuthError: (err: unknown) => void;
 }
@@ -52,6 +53,7 @@ export function BillsScreen({
   fromCache,
   cachedAt,
   error,
+  nowMs,
   onRefresh,
   onAuthError,
 }: BillsScreenProps) {
@@ -175,6 +177,7 @@ export function BillsScreen({
         fromCache={fromCache}
         cachedAt={cachedAt}
         error={error}
+        nowMs={nowMs}
         onRetry={onRefresh}
       />
 

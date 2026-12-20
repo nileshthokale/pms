@@ -1,7 +1,7 @@
 import { AlertTriangle, Clock, RefreshCw, WifiOff } from 'lucide-react';
 import type { Lang } from '../types';
 import { t } from '../i18n/translations';
-import { formatSyncTimestamp } from '../utils/format';
+import { formatClockHHMM, formatRelativeAge, formatSyncTimestamp } from '../utils/format';
 
 interface SyncStatusBarProps {
   lang: Lang;
@@ -9,6 +9,7 @@ interface SyncStatusBarProps {
   fromCache?: boolean;
   cachedAt?: string | null;
   error?: string | null;
+  nowMs?: number;
   onRetry?: () => void;
 }
 
@@ -18,6 +19,7 @@ export function SyncStatusBar({
   fromCache,
   cachedAt,
   error,
+  nowMs,
   onRetry,
 }: SyncStatusBarProps) {
   const strings = t(lang);
@@ -46,12 +48,16 @@ export function SyncStatusBar({
   }
 
   if (fromCache) {
-    const labelTime = formatSyncTimestamp(lastSyncedAt || cachedAt, lang);
+    const refIso = lastSyncedAt || cachedAt;
+    const hhmm = formatClockHHMM(refIso, lang);
+    const labelTime = formatSyncTimestamp(refIso, lang);
     return (
       <div className="banner warn" role="status">
         <WifiOff size={17} style={{ flexShrink: 0, marginTop: 1 }} />
         <div>
-          <div style={{ fontWeight: 700 }}>{strings.cachedOfflineBanner}</div>
+          <div style={{ fontWeight: 700 }}>
+            {hhmm ? `${strings.cachedOfflineBanner} ${hhmm}` : strings.cachedOfflineBanner}
+          </div>
           <div>
             {strings.lastSynced}: {labelTime}
           </div>
@@ -64,11 +70,14 @@ export function SyncStatusBar({
     return null;
   }
 
+  const relAge = formatRelativeAge(lastSyncedAt, lang, nowMs);
+
   return (
     <div className="banner teal" role="status" style={{ padding: '8px 12px' }}>
       <Clock size={15} style={{ flexShrink: 0, marginTop: 2 }} />
       <span>
-        {strings.lastSynced}: <strong>{formatSyncTimestamp(lastSyncedAt, lang)}</strong>
+        {strings.lastSynced}:{' '}
+        <strong>{relAge ? `${relAge} (${formatClockHHMM(lastSyncedAt, lang) || formatSyncTimestamp(lastSyncedAt, lang)})` : formatSyncTimestamp(lastSyncedAt, lang)}</strong>
       </span>
     </div>
   );

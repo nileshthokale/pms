@@ -999,7 +999,13 @@ def test_controller_allow_triggers_sync_and_failures_do_not_block_billing(
 def test_debounced_sync_trigger_coalesces_bursts_and_resyncs():
     """Verify rapid edits coalesce into one sync and mid-run edits schedule follow-up."""
     import threading
-    from licensing.mobile_sync import DebouncedSyncTrigger
+    from licensing.mobile_sync import (
+        DebouncedSyncTrigger,
+        SYNC_DEBOUNCE_SECONDS,
+        SYNC_INTERVAL_SECONDS,
+    )
+    assert SYNC_DEBOUNCE_SECONDS == 2
+    assert SYNC_INTERVAL_SECONDS == 900
 
     calls: list[float] = []
     entered = threading.Event()
@@ -1115,7 +1121,13 @@ def test_e2e_desktop_bill_insert_syncs_via_debounce_to_mobile_api(tmp_path, monk
     from license_server.models import Customer as LicCustomer, License as LicModel
     from license_server.security import digest
     from license_server.settings import Settings
-    from licensing.mobile_sync import DebouncedSyncTrigger
+    from licensing.mobile_sync import (
+        DebouncedSyncTrigger,
+        SYNC_DEBOUNCE_SECONDS,
+        SYNC_INTERVAL_SECONDS,
+    )
+    assert SYNC_DEBOUNCE_SECONDS == 2
+    assert SYNC_INTERVAL_SECONDS == 900
     from licensing.protocol import sign_license
     from database.sync_events import register_sync_listener, unregister_sync_listener
     from tests.licensing.conftest import ServiceTransport
@@ -1256,7 +1268,7 @@ def test_e2e_desktop_bill_insert_syncs_via_debounce_to_mobile_api(tmp_path, monk
         if res.get("ok"):
             synced_event.set()
 
-    debouncer = DebouncedSyncTrigger(_run_sync, delay_seconds=0.1)
+    debouncer = DebouncedSyncTrigger(_run_sync)  # uses real 2s SYNC_DEBOUNCE_SECONDS
     register_sync_listener(debouncer.trigger)
     try:
         batches = StockDAO.get_all()
@@ -1292,9 +1304,10 @@ def test_e2e_desktop_bill_insert_syncs_via_debounce_to_mobile_api(tmp_path, monk
                 }
             ],
         )
-        assert synced_event.wait(timeout=5.0)
+        assert synced_event.wait(timeout=6.0)
         assert last_sync_res["ok"] is True
         assert last_sync_res["compressed_bytes"] < last_sync_res["raw_bytes"]
+        assert debouncer.execution_count == 1
 
         bills_res = api.get(
             "/owner/bills?q=E2E-INSTANT-99&limit=50&offset=0",
@@ -1304,7 +1317,7 @@ def test_e2e_desktop_bill_insert_syncs_via_debounce_to_mobile_api(tmp_path, monk
         assert bills_res.status_code == 200
         bills = bills_res.json()["bills"]
         assert any(b["bill_no"] == "E2E-INSTANT-99" and b["net_amount"] == 150.0 for b in bills)
-        assert elapsed_s < 5.0
+        assert elapsed_s < 4.5  # 2s debounce + upload + read << 8s target even with 5s poll worst-case
     finally:
         unregister_sync_listener(debouncer.trigger)
         debouncer.cancel()

@@ -19,6 +19,7 @@ interface HomeScreenProps {
   fromCache: boolean;
   cachedAt: string | null;
   error: string | null;
+  nowMs?: number;
   onRefresh: () => void;
   onOpenStockFilter: (filter: StockFilter) => void;
   onOpenUdhari: (type: PartyType) => void;
@@ -31,6 +32,7 @@ export function HomeScreen({
   fromCache,
   cachedAt,
   error,
+  nowMs,
   onRefresh,
   onOpenStockFilter,
   onOpenUdhari,
@@ -47,6 +49,7 @@ export function HomeScreen({
         fromCache={fromCache}
         cachedAt={cachedAt}
         error={error}
+        nowMs={nowMs}
         onRetry={onRefresh}
       />
 

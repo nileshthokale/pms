@@ -35,7 +35,7 @@ log = logging.getLogger("pharmacy.licensing.mobile_sync")
 SETTINGS_FILENAME = "mobile_sync_settings.json"
 MAX_SNAPSHOT_BYTES = 5_000_000
 SYNC_INTERVAL_SECONDS = 900  # 15 minutes periodic backup sync
-SYNC_DEBOUNCE_SECONDS = 5  # Coalesce rapid desktop edits into one background sync
+SYNC_DEBOUNCE_SECONDS = 2  # Coalesce rapid desktop edits into one background sync
 POLL_INTERVAL_SECONDS = 25
 
 _VALID_STATUSES = {"never", "ok", "error"}

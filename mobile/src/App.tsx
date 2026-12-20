@@ -152,6 +152,13 @@ export function App() {
   const [billsLoadingMore, setBillsLoadingMore] = useState(false);
   const lastAutoRefreshRef = useRef<number>(0);
   const lastLocationSyncRef = useRef<number>(0);
+  const stockCountRef = useRef<number>(LIST_PAGE_SIZE);
+  const billsCountRef = useRef<number>(LIST_PAGE_SIZE);
+
+  const [isForeground, setIsForeground] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
+  );
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
 
   const [locationGate, setLocationGate] = useState<LocationGateView>(() =>
     hasAcceptedLocationConsent() ? 'checking' : 'disclosure'
@@ -265,10 +272,10 @@ export function App() {
     return () => window.clearTimeout(id);
   }, [billsSearch]);
 
-  // Loaders
+  // Loaders (update in place when cached/previous data exists; keep data + honest offline banner on failure)
   const loadSummary = useCallback(async () => {
     if (!token) return;
-    setSummaryState((prev) => ({ ...prev, loading: true, error: null }));
+    setSummaryState((prev) => (prev.data ? prev : { ...prev, loading: true, error: null }));
     try {
       const res = await getOwnerSummary(token);
       setSummaryState({
@@ -283,11 +290,22 @@ export function App() {
       }
     } catch (err) {
       if (handleApiError(err)) return;
-      setSummaryState((prev) => ({
-        ...prev,
-        loading: false,
-        error: err instanceof Error ? err.message : strings.loadErrorTitle,
-      }));
+      setSummaryState((prev) => {
+        if (prev.data) {
+          return {
+            ...prev,
+            loading: false,
+            fromCache: true,
+            cachedAt: prev.cachedAt || prev.data.last_synced_at || new Date().toISOString(),
+            error: null,
+          };
+        }
+        return {
+          ...prev,
+          loading: false,
+          error: err instanceof Error ? err.message : strings.loadErrorTitle,
+        };
+      });
     }
   }, [token, handleApiError, strings.loadErrorTitle]);
 
@@ -296,21 +314,26 @@ export function App() {
     if (append) {
       setStockLoadingMore(true);
     } else {
-      setStockState((prev) => ({ ...prev, loading: true, error: null }));
+      setStockState((prev) => (prev.data ? prev : { ...prev, loading: true, error: null }));
     }
+    const requestLimit = append
+      ? LIST_PAGE_SIZE
+      : Math.min(500, Math.max(LIST_PAGE_SIZE, stockCountRef.current));
     try {
       const res = await getOwnerStock(token, {
         q: debouncedStockSearch,
         filter: stockFilter,
-        limit: LIST_PAGE_SIZE,
+        limit: requestLimit,
         offset,
       });
       setStockState((prev) => {
         if (append && prev.data) {
+          const merged = [...prev.data.items, ...res.data.items];
+          stockCountRef.current = Math.max(LIST_PAGE_SIZE, merged.length);
           return {
             data: {
               ...res.data,
-              items: [...prev.data.items, ...res.data.items],
+              items: merged,
             },
             loading: false,
             fromCache: res.fromCache,
@@ -318,6 +341,7 @@ export function App() {
             error: null,
           };
         }
+        stockCountRef.current = Math.max(LIST_PAGE_SIZE, res.data.items.length);
         return {
           data: res.data,
           loading: false,
@@ -329,11 +353,22 @@ export function App() {
     } catch (err) {
       if (handleApiError(err)) return;
       if (!append) {
-        setStockState((prev) => ({
-          ...prev,
-          loading: false,
-          error: err instanceof Error ? err.message : strings.loadErrorTitle,
-        }));
+        setStockState((prev) => {
+          if (prev.data) {
+            return {
+              ...prev,
+              loading: false,
+              fromCache: true,
+              cachedAt: prev.cachedAt || prev.data.last_synced_at || new Date().toISOString(),
+              error: null,
+            };
+          }
+          return {
+            ...prev,
+            loading: false,
+            error: err instanceof Error ? err.message : strings.loadErrorTitle,
+          };
+        });
       }
     } finally {
       if (append) {
@@ -352,7 +387,7 @@ export function App() {
 
   const loadUdhari = useCallback(async () => {
     if (!token) return;
-    setUdhariState((prev) => ({ ...prev, loading: true, error: null }));
+    setUdhariState((prev) => (prev.data ? prev : { ...prev, loading: true, error: null }));
     try {
       const res = await getOwnerOutstanding(token, {
         type: 'all',
@@ -367,11 +402,22 @@ export function App() {
       });
     } catch (err) {
       if (handleApiError(err)) return;
-      setUdhariState((prev) => ({
-        ...prev,
-        loading: false,
-        error: err instanceof Error ? err.message : strings.loadErrorTitle,
-      }));
+      setUdhariState((prev) => {
+        if (prev.data) {
+          return {
+            ...prev,
+            loading: false,
+            fromCache: true,
+            cachedAt: prev.cachedAt || prev.data.last_synced_at || new Date().toISOString(),
+            error: null,
+          };
+        }
+        return {
+          ...prev,
+          loading: false,
+          error: err instanceof Error ? err.message : strings.loadErrorTitle,
+        };
+      });
     }
   }, [token, debouncedUdhariSearch, handleApiError, strings.loadErrorTitle]);
 
@@ -380,21 +426,26 @@ export function App() {
     if (append) {
       setBillsLoadingMore(true);
     } else {
-      setBillsState((prev) => ({ ...prev, loading: true, error: null }));
+      setBillsState((prev) => (prev.data ? prev : { ...prev, loading: true, error: null }));
     }
+    const requestLimit = append
+      ? LIST_PAGE_SIZE
+      : Math.min(500, Math.max(LIST_PAGE_SIZE, billsCountRef.current));
     try {
       const res = await getOwnerBills(token, {
         q: debouncedBillsSearch,
         saleType: billsSaleType,
-        limit: LIST_PAGE_SIZE,
+        limit: requestLimit,
         offset,
       });
       setBillsState((prev) => {
         if (append && prev.data) {
+          const merged = [...prev.data.bills, ...res.data.bills];
+          billsCountRef.current = Math.max(LIST_PAGE_SIZE, merged.length);
           return {
             data: {
               ...res.data,
-              bills: [...prev.data.bills, ...res.data.bills],
+              bills: merged,
             },
             loading: false,
             fromCache: res.fromCache,
@@ -402,6 +453,7 @@ export function App() {
             error: null,
           };
         }
+        billsCountRef.current = Math.max(LIST_PAGE_SIZE, res.data.bills.length);
         return {
           data: res.data,
           loading: false,
@@ -413,11 +465,22 @@ export function App() {
     } catch (err) {
       if (handleApiError(err)) return;
       if (!append) {
-        setBillsState((prev) => ({
-          ...prev,
-          loading: false,
-          error: err instanceof Error ? err.message : strings.loadErrorTitle,
-        }));
+        setBillsState((prev) => {
+          if (prev.data) {
+            return {
+              ...prev,
+              loading: false,
+              fromCache: true,
+              cachedAt: prev.cachedAt || prev.data.last_synced_at || new Date().toISOString(),
+              error: null,
+            };
+          }
+          return {
+            ...prev,
+            loading: false,
+            error: err instanceof Error ? err.message : strings.loadErrorTitle,
+          };
+        });
       }
     } finally {
       if (append) {
@@ -526,45 +589,88 @@ export function App() {
     void loadBills();
   }, [authView, token, locationGate, activeTab, loadBills]);
 
-  const refreshActiveTab = useCallback(async () => {
-    if (authView !== 'approved' || !token) return;
-    // Also verify status isn't revoked
-    try {
-      const st = await getOwnerStatus(token);
-      if (!st.license_valid || st.status === 'revoked') {
-        triggerRevoked(
-          st.reason || null,
-          (st.license_status || '').toUpperCase() === 'EXPIRED'
-        );
-        return;
+  const refreshActiveTab = useCallback(
+    async (quiet = false) => {
+      if (authView !== 'approved' || !token) return;
+      if (!quiet) {
+        // Explicit pull/button refresh checks status directly too
+        try {
+          const st = await getOwnerStatus(token);
+          if (!st.license_valid || st.status === 'revoked') {
+            triggerRevoked(
+              st.reason || null,
+              (st.license_status || '').toUpperCase() === 'EXPIRED'
+            );
+            return;
+          }
+        } catch (err) {
+          if (handleApiError(err)) return;
+        }
       }
-    } catch (err) {
-      if (handleApiError(err)) return;
-    }
 
-    if (activeTab === 'home') await loadSummary();
-    else if (activeTab === 'stock') await loadStock();
-    else if (activeTab === 'udhari') await loadUdhari();
-    else if (activeTab === 'bills') await loadBills();
-    else if (activeTab === 'more') await loadSummary();
-  }, [
-    authView,
-    token,
-    activeTab,
-    loadSummary,
-    loadStock,
-    loadUdhari,
-    loadBills,
-    triggerRevoked,
-    handleApiError,
-  ]);
+      if (activeTab === 'home') await loadSummary();
+      else if (activeTab === 'stock') await loadStock();
+      else if (activeTab === 'udhari') await loadUdhari();
+      else if (activeTab === 'bills') await loadBills();
+      else if (activeTab === 'more') await loadSummary();
+    },
+    [
+      authView,
+      token,
+      activeTab,
+      loadSummary,
+      loadStock,
+      loadUdhari,
+      loadBills,
+      triggerRevoked,
+      handleApiError,
+    ]
+  );
 
   const refreshRef = useRef(refreshActiveTab);
   useEffect(() => {
     refreshRef.current = refreshActiveTab;
   }, [refreshActiveTab]);
 
-  // Auto-refresh every 30s while open and immediately on foreground / reconnect
+  // Track app foreground/background state accurately across web + Capacitor Android/iOS
+  useEffect(() => {
+    const onVisibility = () => {
+      if (typeof document !== 'undefined') {
+        setIsForeground(document.visibilityState !== 'hidden');
+      }
+    };
+    let capListenerRemove: (() => Promise<void>) | null = null;
+    try {
+      void CapApp.addListener('appStateChange', ({ isActive }) => {
+        setIsForeground(Boolean(isActive));
+      })
+        .then((handle) => {
+          capListenerRemove = () => handle.remove();
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore in plain web/test runtime
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (capListenerRemove) {
+        void capListenerRemove();
+      }
+    };
+  }, []);
+
+  // Live 1s relative-age ticker while open in foreground ("just now", "5s ago", ...)
+  useEffect(() => {
+    if (!isForeground || authView !== 'approved' || locationGate !== 'granted') return;
+    setNowTickMs(Date.now());
+    const tickId = window.setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(tickId);
+  }, [isForeground, authView, locationGate]);
+
+  // Foreground-only 5s auto-refresh; completely paused when backgrounded/screen off; immediate refresh on foreground/online
   useEffect(() => {
     if (authView !== 'approved' || !token) return;
     const triggerAutoRefresh = (minGapMs: number, checkLocation = false) => {
@@ -575,46 +681,31 @@ export function App() {
       const now = Date.now();
       if (now - lastAutoRefreshRef.current < minGapMs) return;
       lastAutoRefreshRef.current = now;
-      void refreshRef.current();
+      void refreshRef.current(true);
     };
-    const intervalId = window.setInterval(
-      () => triggerAutoRefresh(AUTO_REFRESH_INTERVAL_MS - 1000, false),
-      AUTO_REFRESH_INTERVAL_MS
-    );
-    const onVisibility = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        triggerAutoRefresh(2000, true);
-      }
-    };
-    const onFocus = () => triggerAutoRefresh(2000, true);
-    const onOnline = () => triggerAutoRefresh(1000, false);
 
-    let capListenerRemove: (() => Promise<void>) | null = null;
-    try {
-      void CapApp.addListener('appStateChange', ({ isActive }) => {
-        if (isActive) {
-          triggerAutoRefresh(2000, true);
-        }
-      }).then((handle) => {
-        capListenerRemove = () => handle.remove();
-      }).catch(() => {});
-    } catch {
-      // Ignore in plain web/test runtime
+    if (!isForeground) {
+      return;
     }
 
-    document.addEventListener('visibilitychange', onVisibility);
+    // Resume from background or initial active mount -> refresh immediately if stale > 1s
+    triggerAutoRefresh(1000, true);
+
+    const intervalId = window.setInterval(
+      () => triggerAutoRefresh(AUTO_REFRESH_INTERVAL_MS - 500, false),
+      AUTO_REFRESH_INTERVAL_MS
+    );
+    const onFocus = () => triggerAutoRefresh(1000, true);
+    const onOnline = () => triggerAutoRefresh(200, false);
+
     window.addEventListener('focus', onFocus);
     window.addEventListener('online', onOnline);
     return () => {
       window.clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onOnline);
-      if (capListenerRemove) {
-        void capListenerRemove();
-      }
     };
-  }, [authView, token, locationGate, syncLocationOnOpen]);
+  }, [authView, token, isForeground, locationGate, syncLocationOnOpen]);
 
   const {
     pullDistance,
@@ -623,7 +714,7 @@ export function App() {
     triggerRefresh,
     touchHandlers,
   } = usePullToRefresh({
-    onRefresh: refreshActiveTab,
+    onRefresh: () => refreshActiveTab(false),
   });
 
   // Auth transitions
@@ -776,7 +867,7 @@ export function App() {
     billsState.data?.last_synced_at ||
     null;
 
-  const syncAge = formatRelativeAge(latestSyncIso, lang);
+  const syncAge = formatRelativeAge(latestSyncIso, lang, nowTickMs);
   const currentTabTitle: Record<TabKey, string> = {
     home: shopTitle,
     stock: `${shopTitle} · ${strings.navStock}`,
@@ -857,6 +948,7 @@ export function App() {
             fromCache={summaryState.fromCache}
             cachedAt={summaryState.cachedAt}
             error={summaryState.error}
+            nowMs={nowTickMs}
             onRefresh={() => void triggerRefresh()}
             onOpenStockFilter={(f) => {
               setStockFilter(f);
@@ -886,6 +978,7 @@ export function App() {
             fromCache={stockState.fromCache}
             cachedAt={stockState.cachedAt}
             error={stockState.error}
+            nowMs={nowTickMs}
             onRefresh={() => void triggerRefresh()}
           />
         )}
@@ -903,6 +996,7 @@ export function App() {
             fromCache={udhariState.fromCache}
             cachedAt={udhariState.cachedAt}
             error={udhariState.error}
+            nowMs={nowTickMs}
             onRefresh={() => void triggerRefresh()}
             onAuthError={handleApiError}
           />
@@ -927,6 +1021,7 @@ export function App() {
             fromCache={billsState.fromCache}
             cachedAt={billsState.cachedAt}
             error={billsState.error}
+            nowMs={nowTickMs}
             onRefresh={() => void triggerRefresh()}
             onAuthError={handleApiError}
           />
