@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { MessageCircle, Search, Share2, X } from 'lucide-react';
+import { Download, FileText, MessageCircle, RefreshCw, Search, X } from 'lucide-react';
 import type {
   BillDetailResponse,
   BillsResponse,
@@ -9,6 +9,8 @@ import type {
 } from '../types';
 import { t } from '../i18n/translations';
 import { getOwnerBillDetail } from '../services/api';
+import { generateBillPdf } from '../utils/billPdf';
+import { downloadBillPdf, shareBillPdf } from '../utils/billShare';
 import { formatINR, formatNumberIN } from '../utils/format';
 import { buildBillWhatsAppText, buildWhatsAppShareUrl } from '../utils/whatsapp';
 import { SkeletonList } from '../components/SkeletonList';
@@ -60,8 +62,12 @@ export function BillsScreen({
   const [billDetailRes, setBillDetailRes] = useState<BillDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [pdfBusy, setPdfBusy] = useState<'share' | 'download' | null>(null);
+  const [pdfNotice, setPdfNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
+    setPdfBusy(null);
+    setPdfNotice(null);
     if (!selectedBill) {
       setBillDetailRes(null);
       setDetailError(null);
@@ -110,20 +116,43 @@ export function BillsScreen({
     : '';
   const whatsappUrl = whatsappText ? buildWhatsAppShareUrl(whatsappText) : '#';
 
-  const handleNativeShare = async () => {
-    if (!whatsappText || !activeBill) return;
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-      try {
-        await navigator.share({
-          title: `Bill ${activeBill.bill_no}`,
-          text: whatsappText,
-        });
-        return;
-      } catch {
-        // Fallback to WhatsApp link below
+  const handleSharePdf = async () => {
+    if (!activeBill || pdfBusy) return;
+    setPdfBusy('share');
+    setPdfNotice(null);
+    try {
+      const pdf = await generateBillPdf(activeBill, activeShop);
+      const outcome = await shareBillPdf(pdf, activeBill, activeShop);
+      if (outcome.kind === 'downloaded_fallback') {
+        setPdfNotice({ kind: 'info', text: strings.pdfDownloadFallback });
       }
+    } catch {
+      setPdfNotice({ kind: 'error', text: strings.pdfError });
+    } finally {
+      setPdfBusy(null);
     }
-    window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!activeBill || pdfBusy) return;
+    setPdfBusy('download');
+    setPdfNotice(null);
+    try {
+      const pdf = await generateBillPdf(activeBill, activeShop);
+      const outcome = await downloadBillPdf(pdf);
+      if (outcome.kind === 'downloaded') {
+        setPdfNotice({ kind: 'info', text: `${strings.pdfDownloaded} (${pdf.fileName})` });
+      } else if (outcome.kind === 'saved_native') {
+        setPdfNotice({
+          kind: 'info',
+          text: `${strings.pdfSavedNative} (${outcome.detail || pdf.fileName})`,
+        });
+      }
+    } catch {
+      setPdfNotice({ kind: 'error', text: strings.pdfError });
+    } finally {
+      setPdfBusy(null);
+    }
   };
 
   return (
@@ -442,28 +471,57 @@ export function BillsScreen({
                     )}
                   </div>
 
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <a
-                      href={whatsappUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn btn-whatsapp"
-                      style={{ flex: 1, textDecoration: 'none' }}
+                  {pdfNotice && (
+                    <div
+                      className={`banner ${pdfNotice.kind === 'error' ? 'error' : 'teal'}`}
+                      role="status"
                     >
-                      <MessageCircle size={18} />
-                      {strings.shareWhatsApp}
-                    </a>
-                    {typeof navigator !== 'undefined' &&
-                      typeof navigator.share === 'function' && (
-                        <button
-                          type="button"
-                          className="btn btn-outline"
-                          onClick={() => void handleNativeShare()}
-                          aria-label="Share"
-                        >
-                          <Share2 size={18} />
-                        </button>
+                      <span>{pdfNotice.text}</span>
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-full"
+                      onClick={() => void handleSharePdf()}
+                      disabled={pdfBusy !== null}
+                    >
+                      {pdfBusy === 'share' ? (
+                        <RefreshCw size={18} className="spin" />
+                      ) : (
+                        <FileText size={18} />
                       )}
+                      {pdfBusy === 'share' ? strings.generatingPdf : strings.shareBillPdf}
+                    </button>
+
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        style={{ flex: 1 }}
+                        onClick={() => void handleDownloadPdf()}
+                        disabled={pdfBusy !== null}
+                      >
+                        {pdfBusy === 'download' ? (
+                          <RefreshCw size={16} className="spin" />
+                        ) : (
+                          <Download size={16} />
+                        )}
+                        {strings.downloadPdf}
+                      </button>
+
+                      <a
+                        href={whatsappUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-outline"
+                        style={{ flex: 1, textDecoration: 'none' }}
+                      >
+                        <MessageCircle size={16} />
+                        {strings.shareAsText}
+                      </a>
+                    </div>
                   </div>
                 </>
               ) : null}

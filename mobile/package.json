@@ -14,7 +14,10 @@
   "dependencies": {
     "@capacitor/android": "^7.4.4",
     "@capacitor/core": "^7.4.4",
+    "@capacitor/filesystem": "^7.1.9",
     "@capacitor/ios": "^7.4.4",
+    "@capacitor/share": "^7.0.4",
+    "jspdf": "^4.2.1",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

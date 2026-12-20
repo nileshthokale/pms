@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { inflateSync } from 'node:zlib';
 import { API_BASE, AUTO_REFRESH_INTERVAL_MS, LIST_PAGE_SIZE, STATUS_POLL_INTERVAL_MS } from '../config';
+import {
+  amountToIndianWords,
+  formatAmountIN2,
+  formatBillExpiry,
+  generateBillPdf,
+  sanitizeBillFileName,
+} from '../utils/billPdf';
 import { TRANSLATIONS, t } from '../i18n/translations';
 import { detectDeviceDefaults, formatINR, formatNumberIN } from '../utils/format';
 import { buildBillWhatsAppText, buildWhatsAppShareUrl } from '../utils/whatsapp';
@@ -269,5 +277,167 @@ describe('API config & revocation cache wiping', () => {
       globalThis.fetch = originalFetch;
       (globalThis as { window?: unknown }).window = originalWindow;
     }
+  });
+});
+
+function extractPdfTextStreams(pdfBytes: Uint8Array): string {
+  const buf = Buffer.from(pdfBytes);
+  const latin = buf.toString('latin1');
+  const chunks: string[] = [latin];
+  const marker = /stream\r?\n/g;
+  let match: RegExpExecArray | null;
+  while ((match = marker.exec(latin)) !== null) {
+    const start = match.index + match[0].length;
+    const end = latin.indexOf('endstream', start);
+    if (end === -1) break;
+    let slice = buf.subarray(start, end);
+    while (slice.length > 0 && (slice[slice.length - 1] === 0x0a || slice[slice.length - 1] === 0x0d)) {
+      slice = slice.subarray(0, slice.length - 1);
+    }
+    try {
+      chunks.push(inflateSync(slice).toString('latin1'));
+    } catch {
+      // Non-FlateDecode or raw stream; ignore
+    }
+  }
+  return chunks.join('\n');
+}
+
+describe('A5 Bill PDF generation', () => {
+  it('formats Indian words, expiry, and Bill-<bill_no>.pdf filename safely', () => {
+    expect(sanitizeBillFileName('2026-2027/042')).toBe('Bill-2026-2027-042.pdf');
+    expect(sanitizeBillFileName('CS 204')).toBe('Bill-CS-204.pdf');
+    expect(formatAmountIN2(123456)).toBe('1,23,456.00');
+    expect(formatBillExpiry('2027-05-01')).toBe('01/05/2027');
+    expect(formatBillExpiry('12/27')).toBe('12/2027');
+    expect(amountToIndianWords(0)).toBe('Rupees Zero Only');
+    expect(amountToIndianWords(123456)).toBe(
+      'Rupees One Lakh Twenty Three Thousand Four Hundred Fifty Six Only'
+    );
+    expect(amountToIndianWords(123456.5)).toBe(
+      'Rupees One Lakh Twenty Three Thousand Four Hundred Fifty Six and Fifty Paise Only'
+    );
+  });
+
+  it('generates valid A5 PDF containing bill no, grand total, GST breakup, and optional rate', async () => {
+    const pdf = await generateBillPdf(
+      {
+        id: 1,
+        bill_no: '2026-2027-042',
+        sale_date: '2026-12-20',
+        sale_time: '09:45 AM',
+        sale_type: 'Cash',
+        patient_name: 'Ramesh Patil',
+        customer_phone: '9876543210',
+        doctor_name: 'Dr. Deshmukh',
+        total_amount: 124000,
+        discount: 544,
+        round_off: 0,
+        net_amount: 123456,
+        paid_amount: 123456,
+        gst_breakup: [
+          { gst_rate: 12, taxable_amount: 110228.57, cgst_amount: 6613.71, sgst_amount: 6613.72 },
+        ],
+        items: [
+          {
+            item_name: 'Augmentin 625 Duo Tablet',
+            batch_no: 'AG901',
+            expiry: '11/27',
+            qty: 100,
+            mrp: 223.5,
+            rate: 195.0,
+            amount: 19500,
+          },
+          {
+            item_name: 'Human Insulin Penfill',
+            batch_no: 'IN440',
+            expiry: '2027-08-31',
+            qty: 120,
+            mrp: 900.0,
+            rate: 870.83,
+            amount: 104500,
+          },
+        ],
+      },
+      {
+        name: 'SHREE SAMARTH MEDICAL AND GEN STORE',
+        address: 'GHORPADE HOSPITAL, RAHURI',
+        jurisdiction: 'AHMEDNAGAR',
+        phone: '9822001122',
+        gstin: '27ABCDE1234F1Z5',
+        licence: '20-MH-AHM-61069,21-MH-AHM-61070',
+      }
+    );
+
+    expect(pdf.fileName).toBe('Bill-2026-2027-042.pdf');
+    expect(pdf.pageCount).toBe(1);
+    expect(pdf.hasRateColumn).toBe(true);
+    expect(pdf.hasGstBreakup).toBe(true);
+    expect(pdf.hasOverlap).toBe(false);
+    expect(pdf.bytes.length).toBeGreaterThan(1500);
+
+    const header = Buffer.from(pdf.bytes.subarray(0, 5)).toString('ascii');
+    const tail = Buffer.from(pdf.bytes.subarray(pdf.bytes.length - 10)).toString('ascii');
+    expect(header).toBe('%PDF-');
+    expect(tail).toContain('%%EOF');
+
+    const text = extractPdfTextStreams(pdf.bytes);
+    expect(text).toContain('2026-2027-042');
+    expect(text).toContain('1,23,456.00');
+    expect(text).toContain('SHREE SAMARTH MEDICAL AND GEN STORE');
+    expect(text).toContain('Rupees One Lakh Twenty Three Thousand');
+    expect(text).toContain('27ABCDE1234F1Z5');
+    expect(text).toContain('Page 1 of 1');
+    expect(text).not.toContain('undefined');
+    expect(text).not.toContain('NaN');
+  });
+
+  it('paginates multi-item bills cleanly without overlap and keeps totals on final page only', async () => {
+    const items = Array.from({ length: 46 }, (_, i) => ({
+      item_name: `Medicine Sample Tablet ${i + 1} Extra Strength Extended Release 500mg`,
+      batch_no: `B${String(i + 1).padStart(4, '0')}`,
+      expiry: '12/27',
+      qty: (i % 5) + 1,
+      mrp: 45 + i,
+      amount: ((i % 5) + 1) * (45 + i),
+    }));
+    const subtotal = items.reduce((sum, it) => sum + it.amount, 0);
+
+    const pdf = await generateBillPdf(
+      {
+        id: 2,
+        bill_no: '2026-2027-999',
+        sale_date: '2026-12-20',
+        sale_time: '10:15 AM',
+        sale_type: 'Credit',
+        patient_name: 'Sunita Kulkarni',
+        total_amount: subtotal,
+        discount: 0,
+        round_off: 0,
+        net_amount: subtotal,
+        paid_amount: 0,
+        items,
+      },
+      {
+        name: 'SHREE SAMARTH MEDICAL AND GEN STORE',
+        address: 'GHORPADE HOSPITAL, RAHURI',
+        licence: '20-MH-AHM-61069',
+      }
+    );
+
+    expect(pdf.pageCount).toBeGreaterThanOrEqual(2);
+    expect(pdf.hasRateColumn).toBe(false);
+    expect(pdf.hasGstBreakup).toBe(false);
+    expect(pdf.hasOverlap).toBe(false);
+    expect(pdf.totalsPage).toBe(pdf.pageCount);
+    expect(pdf.itemPlacements.length).toBe(46);
+
+    const text = extractPdfTextStreams(pdf.bytes);
+    expect(text).toContain('2026-2027-999');
+    expect(text).toContain(formatAmountIN2(subtotal));
+    expect(text).toContain(`Page ${pdf.pageCount} of ${pdf.pageCount}`);
+    expect(text).toContain('Continued on next page');
+    expect(text).not.toContain('undefined');
+    expect(text).not.toContain('NaN');
   });
 });

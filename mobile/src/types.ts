@@ -42,6 +42,7 @@ export interface OwnerStatusResponse {
 export interface ShopProfile {
   name?: string;
   address?: string;
+  jurisdiction?: string;
   phone?: string;
   gstin?: string;
   licence?: string;
@@ -161,6 +162,14 @@ export interface PartyLedgerResponse {
   ledger: LedgerEntry[];
 }
 
+export interface GstSlabBreakup {
+  label?: string;
+  gst_rate?: number;
+  taxable_amount: number;
+  cgst_amount: number;
+  sgst_amount: number;
+}
+
 export interface BillSummary {
   id: string | number;
   bill_no: string;
@@ -168,6 +177,7 @@ export interface BillSummary {
   sale_time?: string;
   sale_type?: 'Cash' | 'Credit' | string;
   customer_name?: string;
+  customer_phone?: string;
   patient_name?: string;
   doctor_name?: string;
   total_amount?: number | null;
@@ -176,6 +186,8 @@ export interface BillSummary {
   net_amount?: number | null;
   paid_amount?: number | null;
   items_count?: number | null;
+  remarks?: string;
+  gst_breakup?: GstSlabBreakup[];
 }
 
 export interface BillLineItem {
@@ -184,6 +196,7 @@ export interface BillLineItem {
   expiry?: string;
   qty: number;
   mrp?: number | null;
+  rate?: number | null;
   discount?: number | null;
   amount?: number | null;
 }

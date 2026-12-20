@@ -146,6 +146,14 @@ export interface TranslationStrings {
   netAmountLabel: string;
   paidAmountLabel: string;
   shareWhatsApp: string;
+  shareBillPdf: string;
+  downloadPdf: string;
+  shareAsText: string;
+  generatingPdf: string;
+  pdfDownloaded: string;
+  pdfSavedNative: string;
+  pdfDownloadFallback: string;
+  pdfError: string;
   sharedNotice: string;
 
   // More
@@ -310,6 +318,15 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     netAmountLabel: 'Net Amount',
     paidAmountLabel: 'Paid',
     shareWhatsApp: 'Share on WhatsApp',
+    shareBillPdf: 'Share Bill PDF',
+    downloadPdf: 'Download PDF',
+    shareAsText: 'Share as text',
+    generatingPdf: 'Preparing PDF...',
+    pdfDownloaded: 'PDF downloaded.',
+    pdfSavedNative: 'PDF saved to Documents.',
+    pdfDownloadFallback:
+      'Direct PDF sharing is not supported in this browser — PDF downloaded instead.',
+    pdfError: 'Could not generate or share PDF. Please try again.',
     sharedNotice: 'Opening share sheet...',
 
     moreTitle: 'Shop & Settings',
@@ -471,6 +488,15 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     netAmountLabel: 'निव्वळ रक्कम',
     paidAmountLabel: 'जमा रक्कम',
     shareWhatsApp: 'व्हॉट्सअॅपवर शेअर करा',
+    shareBillPdf: 'बिल PDF शेअर करा',
+    downloadPdf: 'PDF डाउनलोड करा',
+    shareAsText: 'मजकूर म्हणून शेअर करा',
+    generatingPdf: 'PDF तयार होत आहे...',
+    pdfDownloaded: 'PDF डाउनलोड झाली.',
+    pdfSavedNative: 'PDF Documents मध्ये जतन झाली.',
+    pdfDownloadFallback:
+      'या ब्राउझरमध्ये थेट PDF शेअर उपलब्ध नाही — त्याऐवजी PDF डाउनलोड केली आहे.',
+    pdfError: 'PDF तयार किंवा शेअर करता आली नाही. कृपया पुन्हा प्रयत्न करा.',
     sharedNotice: 'शेअर पर्याय उघडत आहे...',
 
     moreTitle: 'दुकान आणि सेटिंग्ज',
