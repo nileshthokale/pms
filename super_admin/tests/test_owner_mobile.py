@@ -1437,4 +1437,43 @@ def test_15_valid_connects_succeed_11_invalid_throttled_and_admin_reset_limit(ac
     assert home.json()["summary"]["today_sales"] == 15250.50
 
 
+def test_every_owner_connect_hit_is_audit_logged_including_422_without_secrets(activated):
+    """Every POST /owner/connect arrival (including 422 and 429) writes OwnerAuditLog (never secrets) & shows in Admin Audit."""
+    env = activated
+    admin_login(env)
+
+    # 1. 422 validation failure (lat without lng; secret key must never appear in logs)
+    secret_val = "SECRET-KEY-VALUE-DO-NOT-LOG"
+    r422 = env["api"].post(
+        "/owner/connect",
+        json={"license_key": secret_val, "device_name": "V2117", "lat": 19.3919},
+    )
+    assert r422.status_code == 422
+    assert r422.json()["detail"] == "Invalid request fields"
+
+    # 2. 429 throttle hit also creates OwnerAuditLog
+    for idx in range(10):
+        assert env["api"].post("/owner/connect", json={"license_key": f"bad-hit-{idx}"}).status_code == 401
+    r429 = env["api"].post("/owner/connect", json={"license_key": "bad-hit-10"})
+    assert r429.status_code == 429
+
+    with env["app"].state.sessions() as session:
+        rows = list(session.scalars(select(OwnerAuditLog).order_by(OwnerAuditLog.created_at.desc())))
+        events = [r.event for r in rows]
+        details = " | ".join(r.detail or "" for r in rows)
+        assert "mobile_connect_validation_error" in events
+        assert "mobile_connect_failed" in events
+        assert "mobile_connect_throttled" in events
+        assert secret_val not in details
+
+    # Verify global Super Admin /admin/audit surfaces these mobile request-arrival events cleanly
+    audit_res = env["api"].get("/admin/audit?category=mobile&hide_views=true")
+    assert audit_res.status_code == 200
+    audit_events = [item["event"] for item in audit_res.json()]
+    assert "mobile_connect_validation_error" in audit_events
+    assert "mobile_connect_throttled" in audit_events
+    assert all(secret_val not in (item.get("reason") or "") for item in audit_res.json())
+
+
+
 

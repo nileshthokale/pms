@@ -1,16 +1,20 @@
 import { useState } from 'react';
 import {
+  Activity,
   Building2,
   Clock,
   Globe,
   LogOut,
+  RefreshCw,
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
 import { APP_PHASE_LABEL } from '../config';
-import type { Lang, ShopProfile, StoredDeviceMeta } from '../types';
+import type { ConnectAttemptDiagnostics, Lang, ServerPingResult, ShopProfile, StoredDeviceMeta } from '../types';
 import { t } from '../i18n/translations';
+import { getActiveTransportKind, getApiBaseHost, pingOwnerServer } from '../services/api';
 import { formatSyncTimestamp } from '../utils/format';
+import { readConnectDiagnostics } from '../utils/storage';
 import { LanguageToggle } from '../components/LanguageToggle';
 
 interface MoreScreenProps {
@@ -34,6 +38,19 @@ export function MoreScreen({
 }: MoreScreenProps) {
   const strings = t(lang);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [lastDiag] = useState<ConnectAttemptDiagnostics | null>(() => readConnectDiagnostics());
+  const [pinging, setPinging] = useState(false);
+  const [pingResult, setPingResult] = useState<ServerPingResult | null>(null);
+
+  const handleRunPing = async () => {
+    setPinging(true);
+    try {
+      const res = await pingOwnerServer();
+      setPingResult(res);
+    } finally {
+      setPinging(false);
+    }
+  };
 
   const handleLogoutClick = async () => {
     setLoggingOut(true);
@@ -159,6 +176,108 @@ export function MoreScreen({
             </span>
           </span>
         </div>
+      </div>
+
+      {/* Diagnostics */}
+      <div className="card">
+        <div className="card-header-row">
+          <h2
+            className="section-title"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}
+          >
+            <Activity size={17} color="var(--teal-700)" />
+            {strings.diagnosticsTitle}
+          </h2>
+          <button
+            type="button"
+            className="btn btn-outline"
+            style={{ minHeight: 34, padding: '4px 10px', fontSize: '0.76rem' }}
+            onClick={() => void handleRunPing()}
+            disabled={pinging}
+          >
+            <RefreshCw size={13} className={pinging ? 'spin' : ''} />
+            {pinging ? strings.diagnosticsPinging : strings.diagnosticsRunPing}
+          </button>
+        </div>
+
+        <div className="kv-row">
+          <span className="kv-key">{strings.diagnosticsApiHost}</span>
+          <span className="kv-val tabular-nums">{lastDiag?.apiBaseHost || getApiBaseHost()}</span>
+        </div>
+        <div className="kv-row">
+          <span className="kv-key">{strings.diagnosticsTransport}</span>
+          <span className="kv-val">
+            {(lastDiag?.transport || getActiveTransportKind()) === 'native_http'
+              ? 'CapacitorHttp (Native)'
+              : 'Web Fetch'}
+          </span>
+        </div>
+
+        {lastDiag ? (
+          <>
+            <div className="kv-row">
+              <span className="kv-key">{strings.diagnosticsLastAttempt}</span>
+              <span className="kv-val tabular-nums">
+                {formatSyncTimestamp(lastDiag.timestamp, lang)}
+              </span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">{strings.diagnosticsStepReached}</span>
+              <span className="kv-val">
+                {lastDiag.stepReached}
+                {lastDiag.retried ? ' (retried)' : ''}
+              </span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">{strings.diagnosticsHttpStatus}</span>
+              <span className="kv-val tabular-nums">
+                {lastDiag.httpStatus !== null
+                  ? String(lastDiag.httpStatus)
+                  : lastDiag.errorType || '—'}
+              </span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">{strings.diagnosticsServerReachable}</span>
+              <span className="kv-val">
+                {pingResult
+                  ? pingResult.reachable
+                    ? `${strings.diagnosticsYes} (HTTP ${pingResult.status})`
+                    : `${strings.diagnosticsNo}${pingResult.errorMessage ? ` — ${pingResult.errorMessage}` : ''}`
+                  : lastDiag.serverReachable === true
+                    ? `${strings.diagnosticsYes} (HTTP ${lastDiag.pingStatus ?? 'OK'})`
+                    : lastDiag.serverReachable === false
+                      ? `${strings.diagnosticsNo}${lastDiag.pingError ? ` — ${lastDiag.pingError}` : ''}`
+                      : '—'}
+              </span>
+            </div>
+            {lastDiag.errorMessage && (
+              <div style={{ fontSize: '0.76rem', color: 'var(--red-text)', marginTop: 6 }}>
+                {lastDiag.errorMessage}
+              </div>
+            )}
+            {(lastDiag.oemRestrictionHint || (pingResult && !pingResult.reachable)) && (
+              <div className="banner warn" style={{ marginTop: 8, fontSize: '0.76rem' }}>
+                <span>{strings.diagnosticsOemNote}</span>
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            {pingResult && (
+              <div className="kv-row">
+                <span className="kv-key">{strings.diagnosticsServerReachable}</span>
+                <span className="kv-val">
+                  {pingResult.reachable
+                    ? `${strings.diagnosticsYes} (HTTP ${pingResult.status})`
+                    : `${strings.diagnosticsNo}${pingResult.errorMessage ? ` — ${pingResult.errorMessage}` : ''}`}
+                </span>
+              </div>
+            )}
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 4 }}>
+              {strings.diagnosticsNoAttempt}
+            </div>
+          </>
+        )}
       </div>
 
       {/* Logout Button */}

@@ -266,3 +266,30 @@ export interface CachedEnvelope<T> {
   cachedAt: string;
   data: T;
 }
+
+export type ConnectStep = 'location' | 'traits' | 'request' | 'response';
+
+export interface ConnectAttemptDiagnostics {
+  timestamp: string;
+  apiBaseHost: string;
+  transport: 'native_http' | 'web_fetch';
+  stepReached: ConnectStep;
+  httpStatus: number | null;
+  errorType: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  serverReachable: boolean | null;
+  pingStatus: number | null;
+  pingError: string | null;
+  retried: boolean;
+  oemRestrictionHint: boolean;
+}
+
+export interface ServerPingResult {
+  reachable: boolean;
+  status: number;
+  host: string;
+  transport: 'native_http' | 'web_fetch';
+  errorType: string | null;
+  errorMessage: string | null;
+}

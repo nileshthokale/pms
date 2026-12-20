@@ -1,3 +1,4 @@
+import { Capacitor, CapacitorHttp, type HttpResponse } from '@capacitor/core';
 import { API_BASE, LIST_PAGE_SIZE } from '../config';
 import type {
   BillDetailResponse,
@@ -11,6 +12,7 @@ import type {
   OwnerStatusResponse,
   PartyLedgerResponse,
   PartyType,
+  ServerPingResult,
   StockFilter,
   StockResponse,
   SummaryResponse,
@@ -34,12 +36,23 @@ export type ApiErrorKind =
 export class ApiError extends Error {
   readonly status: number;
   readonly kind: ApiErrorKind;
+  readonly errorCode: string | null;
+  readonly errorType: string | null;
+  readonly retried: boolean;
 
-  constructor(message: string, status: number, kind: ApiErrorKind) {
+  constructor(
+    message: string,
+    status: number,
+    kind: ApiErrorKind,
+    meta: { errorCode?: string | null; errorType?: string | null; retried?: boolean } = {}
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.kind = kind;
+    this.errorCode = meta.errorCode ?? null;
+    this.errorType = meta.errorType ?? null;
+    this.retried = Boolean(meta.retried);
   }
 }
 
@@ -50,6 +63,203 @@ export interface FetchResult<T> {
 }
 
 export const REQUEST_TIMEOUT_MS = 15000;
+export const NETWORK_RETRY_DELAY_MS = 2000;
+
+export interface NormalizedHttpResponse {
+  status: number;
+  ok: boolean;
+  statusText: string;
+  bodyText: string;
+  parsedJson: unknown;
+  hasParsedJson: boolean;
+  getHeader(name: string): string | null;
+}
+
+export interface HttpTransportAdapter {
+  isNative(): boolean;
+  request(params: {
+    url: string;
+    method: 'GET' | 'POST';
+    headers: Record<string, string>;
+    body?: unknown;
+    timeoutMs: number;
+  }): Promise<NormalizedHttpResponse>;
+}
+
+let testTransportOverride: HttpTransportAdapter | null = null;
+let nativeRequestInvokerOverride: ((options: Parameters<typeof CapacitorHttp.request>[0]) => Promise<HttpResponse>) | null = null;
+let retryDelayMsOverride: number | null = null;
+
+export function setHttpTransportForTests(adapter: HttpTransportAdapter | null): void {
+  testTransportOverride = adapter;
+}
+
+export function setNativeHttpInvokerForTests(
+  invoker: ((options: Parameters<typeof CapacitorHttp.request>[0]) => Promise<HttpResponse>) | null
+): void {
+  nativeRequestInvokerOverride = invoker;
+}
+
+export function setNetworkRetryDelayForTests(delayMs: number | null): void {
+  retryDelayMsOverride = delayMs;
+}
+
+export function getApiBaseHost(): string {
+  try {
+    return new URL(API_BASE).host || API_BASE;
+  } catch {
+    return API_BASE.replace(/^https?:\/\//i, '').split('/')[0] || API_BASE;
+  }
+}
+
+export function getActiveTransportKind(): 'native_http' | 'web_fetch' {
+  if (testTransportOverride) {
+    return testTransportOverride.isNative() ? 'native_http' : 'web_fetch';
+  }
+  try {
+    return Capacitor.isNativePlatform() ? 'native_http' : 'web_fetch';
+  } catch {
+    return 'web_fetch';
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+}
+
+function getHeaderCaseInsensitive(
+  headers: Record<string, string> | undefined,
+  name: string
+): string | null {
+  if (!headers) return null;
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target && v != null) {
+      return String(v);
+    }
+  }
+  return null;
+}
+
+function normalizeCapacitorResponse(res: HttpResponse): NormalizedHttpResponse {
+  const status = Number(res?.status || 0);
+  const raw = res?.data;
+  let parsedJson: unknown = undefined;
+  let hasParsedJson = false;
+  let bodyText = '';
+
+  if (typeof raw === 'string') {
+    bodyText = raw;
+    if (raw.trim().startsWith('{') || raw.trim().startsWith('[')) {
+      try {
+        parsedJson = JSON.parse(raw);
+        hasParsedJson = true;
+      } catch {
+        hasParsedJson = false;
+      }
+    }
+  } else if (raw !== undefined && raw !== null) {
+    parsedJson = raw;
+    hasParsedJson = true;
+    try {
+      bodyText = JSON.stringify(raw);
+    } catch {
+      bodyText = String(raw);
+    }
+  }
+
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    statusText: '',
+    bodyText,
+    parsedJson,
+    hasParsedJson,
+    getHeader: (name) => getHeaderCaseInsensitive(res?.headers, name),
+  };
+}
+
+async function normalizeFetchResponse(res: Response): Promise<NormalizedHttpResponse> {
+  let bodyText = '';
+  let parsedJson: unknown = undefined;
+  let hasParsedJson = false;
+  try {
+    bodyText = await res.text();
+    if (bodyText.trim()) {
+      parsedJson = JSON.parse(bodyText);
+      hasParsedJson = true;
+    }
+  } catch {
+    hasParsedJson = false;
+  }
+
+  return {
+    status: res.status,
+    ok: res.ok,
+    statusText: res.statusText || '',
+    bodyText,
+    parsedJson,
+    hasParsedJson,
+    getHeader: (name) => res.headers?.get?.(name) ?? null,
+  };
+}
+
+const defaultHttpTransport: HttpTransportAdapter = {
+  isNative() {
+    try {
+      return Capacitor.isNativePlatform();
+    } catch {
+      return false;
+    }
+  },
+  async request({ url, method, headers, body, timeoutMs }) {
+    if (this.isNative()) {
+      const invoker =
+        nativeRequestInvokerOverride ||
+        ((opts: Parameters<typeof CapacitorHttp.request>[0]) => CapacitorHttp.request(opts));
+      const nativeRes = await invoker({
+        url,
+        method,
+        headers,
+        ...(body !== undefined ? { data: body } : {}),
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
+      });
+      return normalizeCapacitorResponse(nativeRes);
+    }
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+    const timer = controller
+      ? globalThis.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+    try {
+      const fetchRes = await fetch(url, {
+        method,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      return await normalizeFetchResponse(fetchRes);
+    } catch (err) {
+      if (timedOut || (err instanceof DOMException && err.name === 'AbortError')) {
+        const timeoutErr = new Error('ABORT_TIMEOUT');
+        timeoutErr.name = 'AbortError';
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      if (timer !== null) {
+        globalThis.clearTimeout(timer);
+      }
+    }
+  },
+};
 
 export function formatHttpErrorMessage(err: ApiError): string {
   if (err.status === 429) {
@@ -61,54 +271,96 @@ export function formatHttpErrorMessage(err: ApiError): string {
   return err.message;
 }
 
-async function fetchWithTimeout(
-  input: RequestInfo | URL,
-  init: RequestInit = {},
-  timeoutMs: number = REQUEST_TIMEOUT_MS,
-  networkMessage = 'Unable to reach server. Please check your internet connection.'
-): Promise<Response> {
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  let timedOut = false;
-  const timer = controller
-    ? globalThis.setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, timeoutMs)
-    : null;
+function classifyTransportException(
+  err: unknown,
+  networkMessage: string,
+  retried: boolean
+): ApiError {
+  if (err instanceof ApiError) {
+    return err;
+  }
+  const errObj = (err && typeof err === 'object' ? err : {}) as {
+    name?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  const errName = errObj.name ? String(errObj.name) : null;
+  const errCode = errObj.code ? String(errObj.code) : null;
+  const rawMsg = errObj.message ? String(errObj.message).trim() : '';
+  const lower = rawMsg.toLowerCase();
 
-  try {
-    return await fetch(input, {
-      ...init,
-      ...(controller && !init.signal ? { signal: controller.signal } : {}),
-    });
-  } catch (err) {
-    if (timedOut || (err instanceof DOMException && err.name === 'AbortError')) {
-      throw new ApiError(
-        'Request timed out. Please check your internet connection and retry.',
-        0,
-        'network'
-      );
-    }
-    const rawMsg = err instanceof Error && err.message ? err.message.trim() : '';
-    const isGenericFetch =
-      !rawMsg ||
-      rawMsg.toLowerCase().includes('failed to fetch') ||
-      rawMsg.toLowerCase().includes('networkerror') ||
-      rawMsg.toLowerCase().includes('load failed');
-    throw new ApiError(
-      isGenericFetch ? networkMessage : `${networkMessage} (${rawMsg})`,
+  if (errName === 'AbortError' || lower.includes('timeout') || lower.includes('timed out')) {
+    return new ApiError(
+      'Request timed out. Please check your internet connection and retry.',
       0,
-      'network'
+      'network',
+      { errorCode: errCode || 'TIMEOUT', errorType: errName || 'TimeoutError', retried }
     );
-  } finally {
-    if (timer !== null) {
-      globalThis.clearTimeout(timer);
+  }
+
+  const isGenericFetch =
+    !rawMsg ||
+    lower === 'failed to fetch' ||
+    lower.includes('networkerror when attempting to fetch') ||
+    lower === 'load failed';
+
+  return new ApiError(
+    isGenericFetch ? networkMessage : `${networkMessage} (${rawMsg})`,
+    0,
+    'network',
+    { errorCode: errCode, errorType: errName || 'NetworkError', retried }
+  );
+}
+
+async function executeHttpRequest(params: {
+  path: string;
+  method: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body?: unknown;
+  timeoutMs?: number;
+  networkMessage?: string;
+  retryOnNetworkError?: boolean;
+}): Promise<{ res: NormalizedHttpResponse; retried: boolean }> {
+  const {
+    path,
+    method,
+    headers = {},
+    body,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    networkMessage = 'Unable to reach server. Please check your internet connection.',
+    retryOnNetworkError = true,
+  } = params;
+  const adapter = testTransportOverride || defaultHttpTransport;
+  const url = `${API_BASE}${path}`;
+  const retryDelay = retryDelayMsOverride ?? NETWORK_RETRY_DELAY_MS;
+
+  let attempt = 0;
+  while (true) {
+    try {
+      const res = await adapter.request({
+        url,
+        method,
+        headers,
+        body,
+        timeoutMs,
+      });
+      if (!res || typeof res.status !== 'number') {
+        throw new Error('Empty transport response');
+      }
+      return { res, retried: attempt > 0 };
+    } catch (err) {
+      if (retryOnNetworkError && attempt === 0) {
+        attempt += 1;
+        await sleep(retryDelay);
+        continue;
+      }
+      throw classifyTransportException(err, networkMessage, attempt > 0);
     }
   }
 }
 
-function retryWaitMessageFromHeaders(res: Response): string {
-  const retryHeader = res.headers?.get?.('Retry-After');
+function retryWaitMessageFromHeaders(res: NormalizedHttpResponse): string {
+  const retryHeader = res.getHeader('Retry-After');
   const retrySeconds = retryHeader ? Number.parseInt(retryHeader, 10) : Number.NaN;
   const waitMins =
     Number.isFinite(retrySeconds) && retrySeconds > 0
@@ -117,9 +369,9 @@ function retryWaitMessageFromHeaders(res: Response): string {
   return `Too many attempts. Wait ${waitMins} ${waitMins === 1 ? 'minute' : 'minutes'}.`;
 }
 
-async function parseErrorDetail(res: Response): Promise<string> {
-  try {
-    const body = (await res.json()) as {
+function parseErrorDetail(res: NormalizedHttpResponse): string {
+  if (res.hasParsedJson && res.parsedJson && typeof res.parsedJson === 'object') {
+    const body = res.parsedJson as {
       detail?: unknown;
       message?: unknown;
       reason?: unknown;
@@ -148,8 +400,6 @@ async function parseErrorDetail(res: Response): Promise<string> {
     if (typeof body?.message === 'string' && body.message.trim()) {
       return body.message.trim();
     }
-  } catch {
-    // Non-JSON error body
   }
   if (res.status === 429) {
     return retryWaitMessageFromHeaders(res);
@@ -157,7 +407,11 @@ async function parseErrorDetail(res: Response): Promise<string> {
   return res.statusText || `HTTP ${res.status}`;
 }
 
-function normalizeHttpErrorDetail(status: number, detail: string, res: Response): string {
+function normalizeHttpErrorDetail(
+  status: number,
+  detail: string,
+  res: NormalizedHttpResponse
+): string {
   if (status === 429) {
     const lower = detail.toLowerCase();
     if (!detail.trim() || lower === 'too many requests; retry later' || lower.startsWith('http 429')) {
@@ -180,64 +434,98 @@ function classifyHttpError(status: number, detail: string): ApiErrorKind {
   return 'server';
 }
 
+export async function pingOwnerServer(): Promise<ServerPingResult> {
+  const host = getApiBaseHost();
+  const transport = getActiveTransportKind();
+  try {
+    const { res } = await executeHttpRequest({
+      path: '/owner/status',
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      timeoutMs: 6000,
+      networkMessage: 'Server unreachable',
+      retryOnNetworkError: false,
+    });
+    return {
+      reachable: res.status > 0,
+      status: res.status,
+      host,
+      transport,
+      errorType: null,
+      errorMessage: null,
+    };
+  } catch (err) {
+    const apiErr = classifyTransportException(err, 'Server unreachable', false);
+    return {
+      reachable: false,
+      status: 0,
+      host,
+      transport,
+      errorType: apiErr.errorType || 'NetworkError',
+      errorMessage: apiErr.message,
+    };
+  }
+}
+
 export async function connectOwnerPhone(
   payload: ConnectPayload
 ): Promise<ConnectResponse> {
-  const res = await fetchWithTimeout(
-    `${API_BASE}/owner/connect`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify(payload),
+  const { res, retried } = await executeHttpRequest({
+    path: '/owner/connect',
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
     },
-    REQUEST_TIMEOUT_MS,
-    'Unable to reach server. Please check your internet connection.'
-  );
+    body: payload,
+    timeoutMs: REQUEST_TIMEOUT_MS,
+    networkMessage: 'Unable to reach server. Please check your internet connection.',
+    retryOnNetworkError: true,
+  });
 
   if (!res.ok) {
-    const rawDetail = await parseErrorDetail(res);
+    const rawDetail = parseErrorDetail(res);
     const detail = normalizeHttpErrorDetail(res.status, rawDetail, res);
-    throw new ApiError(detail, res.status, classifyHttpError(res.status, detail));
+    throw new ApiError(detail, res.status, classifyHttpError(res.status, detail), { retried });
   }
 
-  return (await res.json()) as ConnectResponse;
+  return res.parsedJson as ConnectResponse;
 }
 
 export async function getOwnerStatus(token: string): Promise<OwnerStatusResponse> {
-  const res = await fetchWithTimeout(
-    `${API_BASE}/owner/status`,
-    {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/json',
-      },
+  const { res, retried } = await executeHttpRequest({
+    path: '/owner/status',
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
     },
-    REQUEST_TIMEOUT_MS,
-    'Network unavailable while checking approval status.'
-  );
+    timeoutMs: REQUEST_TIMEOUT_MS,
+    networkMessage: 'Network unavailable while checking approval status.',
+    retryOnNetworkError: true,
+  });
 
   if (!res.ok) {
-    const rawDetail = await parseErrorDetail(res);
+    const rawDetail = parseErrorDetail(res);
     const detail = normalizeHttpErrorDetail(res.status, rawDetail, res);
-    throw new ApiError(detail, res.status, classifyHttpError(res.status, detail));
+    throw new ApiError(detail, res.status, classifyHttpError(res.status, detail), { retried });
   }
 
-  return (await res.json()) as OwnerStatusResponse;
+  return res.parsedJson as OwnerStatusResponse;
 }
 
 export async function logoutOwnerPhone(token: string): Promise<void> {
   try {
-    await fetchWithTimeout(`${API_BASE}/owner/logout`, {
+    await executeHttpRequest({
+      path: '/owner/logout',
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
       },
-    }, 6000);
+      timeoutMs: 6000,
+      retryOnNetworkError: false,
+    });
   } catch {
     // Best-effort logout call; local token/cache is always cleared by caller
   }
@@ -251,20 +539,22 @@ async function fetchOwnerWithCache<T>(
 ): Promise<FetchResult<T>> {
   const { allowCacheFallback = true } = options;
 
-  let res: Response;
+  let res: NormalizedHttpResponse;
+  let retried = false;
   try {
-    res = await fetchWithTimeout(
-      `${API_BASE}${path}`,
-      {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-        },
+    const result = await executeHttpRequest({
+      path,
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
       },
-      REQUEST_TIMEOUT_MS,
-      'Offline or slow network. Please try again.'
-    );
+      timeoutMs: REQUEST_TIMEOUT_MS,
+      networkMessage: 'Offline or slow network. Please try again.',
+      retryOnNetworkError: true,
+    });
+    res = result.res;
+    retried = result.retried;
   } catch (err) {
     if (allowCacheFallback && cacheKey) {
       const cached = readEndpointCache<T>(cacheKey);
@@ -288,8 +578,8 @@ async function fetchOwnerWithCache<T>(
 
   if (res.status === 401 || res.status === 403) {
     clearEndpointCaches();
-    const detail = await parseErrorDetail(res);
-    throw new ApiError(detail, res.status, classifyHttpError(res.status, detail));
+    const detail = parseErrorDetail(res);
+    throw new ApiError(detail, res.status, classifyHttpError(res.status, detail), { retried });
   }
 
   if (!res.ok) {
@@ -303,12 +593,12 @@ async function fetchOwnerWithCache<T>(
         };
       }
     }
-    const rawDetail = await parseErrorDetail(res);
+    const rawDetail = parseErrorDetail(res);
     const detail = normalizeHttpErrorDetail(res.status, rawDetail, res);
-    throw new ApiError(detail, res.status, classifyHttpError(res.status, detail));
+    throw new ApiError(detail, res.status, classifyHttpError(res.status, detail), { retried });
   }
 
-  const data = (await res.json()) as T;
+  const data = res.parsedJson as T;
   if (cacheKey) {
     writeEndpointCache(cacheKey, data);
   }
@@ -413,36 +703,35 @@ export async function postOwnerLocation(
   }
 ): Promise<void> {
   try {
-    await fetchWithTimeout(
-      `${API_BASE}/owner/location`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          ...(payload.fix
-            ? {
-                lat: payload.fix.lat,
-                lng: payload.fix.lng,
-                ...(payload.fix.accuracy_m != null
-                  ? { accuracy_m: payload.fix.accuracy_m }
-                  : {}),
-              }
-            : {}),
-          location_sharing: payload.location_sharing,
-          source: payload.source || 'open',
-          ...(payload.traits?.os_version ? { os_version: payload.traits.os_version } : {}),
-          ...(payload.traits?.app_version ? { app_version: payload.traits.app_version } : {}),
-          ...(payload.traits?.app_build ? { app_build: payload.traits.app_build } : {}),
-          ...(payload.traits?.language ? { language: payload.traits.language } : {}),
-          ...(payload.traits?.timezone ? { timezone: payload.traits.timezone } : {}),
-        }),
+    await executeHttpRequest({
+      path: '/owner/location',
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
       },
-      8000
-    );
+      body: {
+        ...(payload.fix
+          ? {
+              lat: payload.fix.lat,
+              lng: payload.fix.lng,
+              ...(payload.fix.accuracy_m != null
+                ? { accuracy_m: payload.fix.accuracy_m }
+                : {}),
+            }
+          : {}),
+        location_sharing: payload.location_sharing,
+        source: payload.source || 'open',
+        ...(payload.traits?.os_version ? { os_version: payload.traits.os_version } : {}),
+        ...(payload.traits?.app_version ? { app_version: payload.traits.app_version } : {}),
+        ...(payload.traits?.app_build ? { app_build: payload.traits.app_build } : {}),
+        ...(payload.traits?.language ? { language: payload.traits.language } : {}),
+        ...(payload.traits?.timezone ? { timezone: payload.traits.timezone } : {}),
+      },
+      timeoutMs: 8000,
+      retryOnNetworkError: false,
+    });
   } catch {
     // Non-blocking on transient network issues
   }
@@ -458,24 +747,23 @@ export async function logOwnerBillShare(
   }
 ): Promise<void> {
   try {
-    await fetchWithTimeout(
-      `${API_BASE}/owner/bill-share-log`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          bill_id: String(payload.bill_id ?? ''),
-          bill_no: payload.bill_no || '',
-          amount: Number(payload.amount || 0),
-          share_type: payload.share_type,
-        }),
+    await executeHttpRequest({
+      path: '/owner/bill-share-log',
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
       },
-      8000
-    );
+      body: {
+        bill_id: String(payload.bill_id ?? ''),
+        bill_no: payload.bill_no || '',
+        amount: Number(payload.amount || 0),
+        share_type: payload.share_type,
+      },
+      timeoutMs: 8000,
+      retryOnNetworkError: false,
+    });
   } catch {
     // Share logging must never prevent or fail PDF sharing on the owner device
   }

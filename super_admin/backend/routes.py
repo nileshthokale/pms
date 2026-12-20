@@ -1697,9 +1697,40 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             }
             for a in rows
         ]
+        oa_query = select(OwnerAuditLog)
+        if hide_views:
+            oa_query = oa_query.where(~OwnerAuditLog.event.ilike("%_viewed"))
+        if q.strip():
+            term = q.strip()
+            oa_query = oa_query.where(
+                or_(
+                    OwnerAuditLog.event.icontains(term, autoescape=True),
+                    OwnerAuditLog.actor.icontains(term, autoescape=True),
+                    OwnerAuditLog.license_id.icontains(term, autoescape=True),
+                    OwnerAuditLog.mobile_device_id.icontains(term, autoescape=True),
+                    OwnerAuditLog.detail.icontains(term, autoescape=True),
+                    OwnerAuditLog.ip_address.icontains(term, autoescape=True),
+                )
+            )
+        oa_rows = list(session.scalars(oa_query.order_by(OwnerAuditLog.created_at.desc(), OwnerAuditLog.id.desc()).limit(100)))
+        for oa in oa_rows:
+            detail_text = oa.detail or ""
+            if oa.ip_address and oa.ip_address not in detail_text:
+                detail_text = f"{detail_text} (IP {oa.ip_address})".strip()
+            items.append(
+                {
+                    "event": oa.event,
+                    "category": _audit_event_category(oa.event),
+                    "actor": oa.actor,
+                    "device_id": oa.mobile_device_id or oa.license_id or oa.desktop_device_id,
+                    "reason": detail_text,
+                    "created_at": utc(oa.created_at).isoformat(),
+                }
+            )
+        items.sort(key=lambda item: item["created_at"], reverse=True)
         if category != "all":
             items = [item for item in items if item["category"] == category]
-        return items
+        return items[:200]
 
     @router.get("/admin/audit")
     def audit_list(

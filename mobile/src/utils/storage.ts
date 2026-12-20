@@ -1,4 +1,4 @@
-import type { CachedEnvelope, Lang, StoredDeviceMeta } from '../types';
+import type { CachedEnvelope, ConnectAttemptDiagnostics, Lang, StoredDeviceMeta } from '../types';
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -13,6 +13,7 @@ export const STORAGE_KEYS = {
   DEVICE_META: 'pms_owner_device_meta',
   LANG: 'pms_owner_lang',
   CACHE_PREFIX: 'pms_owner_cache_',
+  CONNECT_DIAGNOSTICS: 'pms_owner_last_connect_diag',
 } as const;
 
 function getDefaultStorage(): StorageLike | null {
@@ -186,5 +187,54 @@ export function clearAuthAndCache(
     } catch {
       // Best-effort SW cache purge
     }
+  }
+}
+
+export function writeConnectDiagnostics(
+  diag: ConnectAttemptDiagnostics,
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(STORAGE_KEYS.CONNECT_DIAGNOSTICS, JSON.stringify(diag));
+  } catch {
+    // Ignore storage quota / private mode issues
+  }
+}
+
+export function readConnectDiagnostics(
+  storage: StorageLike | null = getDefaultStorage()
+): ConnectAttemptDiagnostics | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(STORAGE_KEYS.CONNECT_DIAGNOSTICS);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ConnectAttemptDiagnostics>;
+    if (!parsed || typeof parsed !== 'object' || !parsed.timestamp) {
+      return null;
+    }
+    return {
+      timestamp: String(parsed.timestamp),
+      apiBaseHost: String(parsed.apiBaseHost || ''),
+      transport: parsed.transport === 'native_http' ? 'native_http' : 'web_fetch',
+      stepReached:
+        parsed.stepReached === 'location' ||
+        parsed.stepReached === 'traits' ||
+        parsed.stepReached === 'request' ||
+        parsed.stepReached === 'response'
+          ? parsed.stepReached
+          : 'request',
+      httpStatus: typeof parsed.httpStatus === 'number' ? parsed.httpStatus : null,
+      errorType: parsed.errorType ? String(parsed.errorType) : null,
+      errorCode: parsed.errorCode ? String(parsed.errorCode) : null,
+      errorMessage: parsed.errorMessage ? String(parsed.errorMessage) : null,
+      serverReachable: typeof parsed.serverReachable === 'boolean' ? parsed.serverReachable : null,
+      pingStatus: typeof parsed.pingStatus === 'number' ? parsed.pingStatus : null,
+      pingError: parsed.pingError ? String(parsed.pingError) : null,
+      retried: Boolean(parsed.retried),
+      oemRestrictionHint: Boolean(parsed.oemRestrictionHint),
+    };
+  } catch {
+    return null;
   }
 }

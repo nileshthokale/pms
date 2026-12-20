@@ -179,6 +179,19 @@ export interface TranslationStrings {
   deviceStatusLabel: string;
   approvedStatus: string;
   accessModeLabel: string;
+  diagnosticsTitle: string;
+  diagnosticsApiHost: string;
+  diagnosticsTransport: string;
+  diagnosticsLastAttempt: string;
+  diagnosticsStepReached: string;
+  diagnosticsHttpStatus: string;
+  diagnosticsServerReachable: string;
+  diagnosticsYes: string;
+  diagnosticsNo: string;
+  diagnosticsNoAttempt: string;
+  diagnosticsRunPing: string;
+  diagnosticsPinging: string;
+  diagnosticsOemNote: string;
   logoutButton: string;
   loggingOut: string;
 }
@@ -357,6 +370,20 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     deviceStatusLabel: 'Device Status',
     approvedStatus: 'Approved',
     accessModeLabel: 'Access Mode',
+    diagnosticsTitle: 'Diagnostics',
+    diagnosticsApiHost: 'API Host',
+    diagnosticsTransport: 'HTTP Transport',
+    diagnosticsLastAttempt: 'Last Connect Attempt',
+    diagnosticsStepReached: 'Step Reached',
+    diagnosticsHttpStatus: 'HTTP Status',
+    diagnosticsServerReachable: 'Server Reachable',
+    diagnosticsYes: 'Yes',
+    diagnosticsNo: 'No',
+    diagnosticsNoAttempt: 'No connect attempt recorded yet.',
+    diagnosticsRunPing: 'Run Server Ping',
+    diagnosticsPinging: 'Checking server...',
+    diagnosticsOemNote:
+      'If this URL opens in phone browser but fails inside the app, allow unrestricted Mobile data, Wi-Fi & Background data for PMS Owner in Phone Settings > Apps (Vivo iManager / Data Saver).',
     logoutButton: 'Log out this phone',
     loggingOut: 'Logging out...',
 
@@ -539,6 +566,20 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     deviceStatusLabel: 'डिव्हाइस स्थिती',
     approvedStatus: 'मंजूर',
     accessModeLabel: 'वापर प्रकार',
+    diagnosticsTitle: 'कनेक्शन तपासणी (Diagnostics)',
+    diagnosticsApiHost: 'API सर्व्हर',
+    diagnosticsTransport: 'HTTP माध्यम',
+    diagnosticsLastAttempt: 'शेवटचा कनेक्ट प्रयत्न',
+    diagnosticsStepReached: 'पूर्ण टप्पा',
+    diagnosticsHttpStatus: 'HTTP स्थिती',
+    diagnosticsServerReachable: 'सर्व्हर उपलब्धता',
+    diagnosticsYes: 'होय',
+    diagnosticsNo: 'नाही',
+    diagnosticsNoAttempt: 'अद्याप कोणताही कनेक्ट प्रयत्न नोंदलेला नाही.',
+    diagnosticsRunPing: 'सर्व्हर तपासणी करा',
+    diagnosticsPinging: 'सर्व्हर तपासत आहे...',
+    diagnosticsOemNote:
+      'जर ही लिंक मोबाईल ब्राउझरमध्ये उघडते पण अ‍ॅपमध्ये चालत नसेल, तर Phone Settings > Apps > PMS Owner मधून Mobile data, Wi-Fi आणि Background data ला परवानगी द्या (Vivo iManager / Data Saver तपासा).',
     logoutButton: 'हा फोन लॉग आउट करा',
     loggingOut: 'लॉग आउट होत आहे...',
 

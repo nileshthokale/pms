@@ -20,7 +20,7 @@ from sqlalchemy.pool import NullPool, QueuePool
 from starlette.requests import ClientDisconnect
 
 from licensing.protocol import AUDIENCE, ISSUER, OFFLINE_SECONDS, sign_license
-from license_server.models import Alert, Audit, Device, License, RateLimit
+from license_server.models import Alert, Audit, Device, License, OwnerAuditLog, RateLimit
 from license_server.settings import Settings
 from license_server.security import digest, utc
 
@@ -248,6 +248,37 @@ def create_app(settings=None, *, engine=None, clock=utcnow):
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
         # Pydantic's default error response can echo submitted secrets in `input`.
+        if request.url.path == "/owner/connect":
+            fields: list[str] = []
+            try:
+                for err in exc.errors():
+                    loc = [str(p) for p in (err.get("loc") or ()) if str(p) != "body"]
+                    name = ".".join(loc) if loc else "request"
+                    if name not in fields:
+                        fields.append(name[:60])
+                    if len(fields) >= 10:
+                        break
+            except Exception:
+                fields = ["request"]
+            try:
+                client_ip = request_ip(request)
+                with sessions() as session:
+                    session.add(
+                        OwnerAuditLog(
+                            id=str(uuid.uuid4()),
+                            license_id=None,
+                            mobile_device_id=None,
+                            desktop_device_id=None,
+                            event="mobile_connect_validation_error",
+                            actor="mobile",
+                            detail=f"422 validation failed on fields: {', '.join(fields) or 'request'}",
+                            ip_address=client_ip,
+                            created_at=clock(),
+                        )
+                    )
+                    session.commit()
+            except Exception:
+                pass
         return JSONResponse({"detail": "Invalid request fields"}, status_code=422)
 
     @app.exception_handler(ClientDisconnect)

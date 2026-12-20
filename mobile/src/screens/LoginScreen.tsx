@@ -1,16 +1,29 @@
 import { useState } from 'react';
 import type React from 'react';
 import { Eye, EyeOff, KeyRound, ShieldCheck, Smartphone } from 'lucide-react';
-import type { ConnectResponse, Lang } from '../types';
+import type {
+  ConnectAttemptDiagnostics,
+  ConnectResponse,
+  ConnectStep,
+  Lang,
+} from '../types';
 import { t } from '../i18n/translations';
-import { ApiError, connectOwnerPhone, formatHttpErrorMessage } from '../services/api';
+import {
+  ApiError,
+  connectOwnerPhone,
+  formatHttpErrorMessage,
+  getActiveTransportKind,
+  getApiBaseHost,
+  pingOwnerServer,
+} from '../services/api';
 import { getDeviceTraits } from '../utils/deviceInfo';
-import { detectDeviceDefaults } from '../utils/format';
+import { detectDeviceDefaults, formatSyncTimestamp } from '../utils/format';
 import {
   type LocationAdapter,
   defaultLocationAdapter,
   requestAndCaptureForegroundLocation,
 } from '../utils/location';
+import { readConnectDiagnostics, writeConnectDiagnostics, type StorageLike } from '../utils/storage';
 import { LanguageToggle } from '../components/LanguageToggle';
 
 export async function connectWithNativePermission(params: {
@@ -21,11 +34,40 @@ export async function connectWithNativePermission(params: {
   locationAdapter?: LocationAdapter;
   getTraits?: typeof getDeviceTraits;
   connectFn?: typeof connectOwnerPhone;
+  pingFn?: typeof pingOwnerServer;
+  storage?: StorageLike | null;
 }): Promise<
-  | { ok: true; response: ConnectResponse }
-  | { ok: false; toastMessage: string }
+  | { ok: true; response: ConnectResponse; diagnostics: ConnectAttemptDiagnostics }
+  | { ok: false; toastMessage: string; diagnostics: ConnectAttemptDiagnostics }
 > {
   const strings = t(params.lang);
+  const apiBaseHost = getApiBaseHost();
+  const transport = getActiveTransportKind();
+  let stepReached: ConnectStep = 'location';
+
+  const saveDiag = (
+    patch: Partial<ConnectAttemptDiagnostics>
+  ): ConnectAttemptDiagnostics => {
+    const diag: ConnectAttemptDiagnostics = {
+      timestamp: new Date().toISOString(),
+      apiBaseHost,
+      transport,
+      stepReached,
+      httpStatus: null,
+      errorType: null,
+      errorCode: null,
+      errorMessage: null,
+      serverReachable: null,
+      pingStatus: null,
+      pingError: null,
+      retried: false,
+      oemRestrictionHint: false,
+      ...patch,
+    };
+    writeConnectDiagnostics(diag, params.storage);
+    return diag;
+  };
+
   const loc = await requestAndCaptureForegroundLocation(
     params.locationAdapter || defaultLocationAdapter
   );
@@ -36,31 +78,95 @@ export async function connectWithNativePermission(params: {
         : loc.permanentlyDenied
           ? strings.locationSettingsToast
           : strings.locationRequiredToast;
+    const diag = saveDiag({
+      stepReached: 'location',
+      errorType: `location_${loc.status}`,
+      errorMessage: toastMessage,
+    });
     return {
       ok: false,
       toastMessage,
+      diagnostics: diag,
     };
   }
 
-  const traits = await (params.getTraits || getDeviceTraits)();
-  const resp = await (params.connectFn || connectOwnerPhone)({
-    license_key: params.licenseKey,
-    device_name: params.deviceName,
-    device_model: traits.device_model || params.defaults.deviceModel,
-    manufacturer: traits.manufacturer,
-    platform: traits.platform || params.defaults.platform,
-    os_version: traits.os_version,
-    app_version: traits.app_version,
-    app_build: traits.app_build,
-    install_id: traits.install_id,
-    language: traits.language,
-    timezone: traits.timezone,
-    location_sharing: 'granted',
-    lat: loc.fix.lat,
-    lng: loc.fix.lng,
-    ...(loc.fix.accuracy_m != null ? { accuracy_m: loc.fix.accuracy_m } : {}),
-  });
-  return { ok: true, response: resp };
+  stepReached = 'traits';
+  let traits: Awaited<ReturnType<typeof getDeviceTraits>>;
+  try {
+    traits = await (params.getTraits || getDeviceTraits)();
+  } catch (err) {
+    const msg = err instanceof Error && err.message ? err.message : 'Unable to read device info';
+    saveDiag({
+      stepReached: 'traits',
+      errorType: err instanceof Error ? err.name : 'TraitsError',
+      errorMessage: msg,
+    });
+    throw err;
+  }
+
+  stepReached = 'request';
+  try {
+    const resp = await (params.connectFn || connectOwnerPhone)({
+      license_key: params.licenseKey,
+      device_name: params.deviceName,
+      device_model: traits.device_model || params.defaults.deviceModel,
+      manufacturer: traits.manufacturer,
+      platform: traits.platform || params.defaults.platform,
+      os_version: traits.os_version,
+      app_version: traits.app_version,
+      app_build: traits.app_build,
+      install_id: traits.install_id,
+      language: traits.language,
+      timezone: traits.timezone,
+      location_sharing: 'granted',
+      lat: loc.fix.lat,
+      lng: loc.fix.lng,
+      ...(loc.fix.accuracy_m != null ? { accuracy_m: loc.fix.accuracy_m } : {}),
+    });
+    const diag = saveDiag({
+      stepReached: 'response',
+      httpStatus: 200,
+      serverReachable: true,
+      pingStatus: 200,
+    });
+    return { ok: true, response: resp, diagnostics: diag };
+  } catch (err) {
+    if (err instanceof ApiError && err.status > 0) {
+      saveDiag({
+        stepReached: 'response',
+        httpStatus: err.status,
+        errorType: err.kind,
+        errorCode: err.errorCode,
+        errorMessage: formatHttpErrorMessage(err),
+        serverReachable: true,
+        pingStatus: err.status,
+        retried: err.retried,
+      });
+      throw err;
+    }
+
+    const ping = await (params.pingFn || pingOwnerServer)();
+    const apiErr = err instanceof ApiError ? err : null;
+    const errMsg =
+      apiErr
+        ? apiErr.message
+        : err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : strings.connectFailedGeneric;
+    saveDiag({
+      stepReached: 'request',
+      httpStatus: 0,
+      errorType: apiErr?.errorType || (err instanceof Error ? err.name : 'NetworkError'),
+      errorCode: apiErr?.errorCode || null,
+      errorMessage: errMsg,
+      serverReachable: ping.reachable,
+      pingStatus: ping.status,
+      pingError: ping.errorMessage,
+      retried: Boolean(apiErr?.retried),
+      oemRestrictionHint: !ping.reachable,
+    });
+    throw err;
+  }
 }
 
 interface LoginScreenProps {
@@ -86,6 +192,9 @@ export function LoginScreen({
   const [showKey, setShowKey] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [lastDiag, setLastDiag] = useState<ConnectAttemptDiagnostics | null>(() =>
+    readConnectDiagnostics()
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -107,6 +216,7 @@ export function LoginScreen({
         lang,
         defaults,
       });
+      setLastDiag(result.diagnostics);
       if (!result.ok) {
         setErrorMsg(result.toastMessage);
         return;
@@ -115,6 +225,7 @@ export function LoginScreen({
       setLicenseKey('');
       onConnected(result.response, finalDeviceName);
     } catch (err) {
+      setLastDiag(readConnectDiagnostics());
       // Never swallow server or unexpected errors behind generic "Could not load data".
       if (err instanceof ApiError) {
         setErrorMsg(formatHttpErrorMessage(err));
@@ -183,8 +294,43 @@ export function LoginScreen({
           autoComplete="off"
         >
           {(errorMsg || sessionNotice) && (
-            <div className="banner error" role="alert">
-              <span>{errorMsg || sessionNotice}</span>
+            <div className="banner error" role="alert" style={{ flexDirection: 'column', gap: 6 }}>
+              <div>{errorMsg || sessionNotice}</div>
+              {errorMsg && lastDiag && (lastDiag.stepReached === 'request' || lastDiag.stepReached === 'response') && (
+                <div
+                  style={{
+                    fontSize: '0.74rem',
+                    lineHeight: 1.45,
+                    opacity: 0.92,
+                    borderTop: '1px solid rgba(153, 27, 27, 0.2)',
+                    paddingTop: 6,
+                    width: '100%',
+                  }}
+                >
+                  <div>
+                    <strong>{strings.diagnosticsApiHost}:</strong> {lastDiag.apiBaseHost} ({lastDiag.transport === 'native_http' ? 'CapacitorHttp' : 'Web Fetch'})
+                  </div>
+                  <div>
+                    <strong>{strings.diagnosticsStepReached}:</strong> {lastDiag.stepReached}
+                    {' · '}
+                    <strong>Error:</strong> {[lastDiag.errorType, lastDiag.errorCode].filter(Boolean).join(' / ') || `HTTP ${lastDiag.httpStatus ?? 0}`}
+                    {lastDiag.retried ? ' (retried once)' : ''}
+                  </div>
+                  <div>
+                    <strong>{strings.diagnosticsServerReachable}:</strong>{' '}
+                    {lastDiag.serverReachable === true
+                      ? `${strings.diagnosticsYes} (HTTP ${lastDiag.pingStatus ?? 'OK'})`
+                      : lastDiag.serverReachable === false
+                        ? `${strings.diagnosticsNo}${lastDiag.pingError ? ` — ${lastDiag.pingError}` : ''}`
+                        : '—'}
+                    {' · '}
+                    {formatSyncTimestamp(lastDiag.timestamp, lang)}
+                  </div>
+                  {lastDiag.oemRestrictionHint && (
+                    <div style={{ marginTop: 4 }}>{strings.diagnosticsOemNote}</div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

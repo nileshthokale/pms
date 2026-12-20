@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { inflateSync } from 'node:zlib';
+import { Capacitor } from '@capacitor/core';
 import { API_BASE, AUTO_REFRESH_INTERVAL_MS, LIST_PAGE_SIZE, STATUS_POLL_INTERVAL_MS } from '../config';
 import {
   amountToIndianWords,
@@ -26,6 +27,7 @@ import {
   getStoredDeviceMeta,
   getStoredLang,
   getStoredToken,
+  readConnectDiagnostics,
   readEndpointCache,
   setStoredLang,
   setStoredSession,
@@ -35,6 +37,7 @@ import {
 } from '../utils/storage';
 import {
   ApiError,
+  NETWORK_RETRY_DELAY_MS,
   connectOwnerPhone,
   formatHttpErrorMessage,
   getOwnerBills,
@@ -42,6 +45,9 @@ import {
   getOwnerStock,
   getOwnerSummary,
   logOwnerBillShare,
+  pingOwnerServer,
+  setNativeHttpInvokerForTests,
+  setNetworkRetryDelayForTests,
 } from '../services/api';
 
 class MemoryStorage implements StorageLike {
@@ -678,8 +684,9 @@ describe('Connect error transparency, timeout, location safety & stale token rec
         'Both lat and lng are required (HTTP 422)'
       );
 
-      // AbortError -> clean timeout message
-      fetchMock.mockRejectedValueOnce(new DOMException('The operation was aborted', 'AbortError'));
+      // AbortError -> clean timeout message (retries once, both timeout)
+      setNetworkRetryDelayForTests(5);
+      fetchMock.mockRejectedValue(new DOMException('The operation was aborted', 'AbortError'));
       let caughtTimeout: unknown = null;
       try {
         await connectOwnerPhone({
@@ -696,6 +703,7 @@ describe('Connect error transparency, timeout, location safety & stale token rec
       expect(formatHttpErrorMessage(caughtTimeout as ApiError)).toContain('timed out');
       expect(formatHttpErrorMessage(caughtTimeout as ApiError)).not.toBe('Could not load data');
     } finally {
+      setNetworkRetryDelayForTests(null);
       vi.unstubAllGlobals();
     }
   });
@@ -810,8 +818,9 @@ describe('Connect error transparency, timeout, location safety & stale token rec
       expect(caught2).toBeInstanceOf(ApiError);
       expect(formatHttpErrorMessage(caught2 as ApiError)).toBe('Too many attempts. Wait 7 minutes.');
 
-      // 3. True network failure -> network message only
-      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      // 3. True network failure (after 1 auto retry) -> network message only
+      setNetworkRetryDelayForTests(5);
+      fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
       let caughtNet: unknown = null;
       try {
         await connectOwnerPhone({
@@ -826,9 +835,116 @@ describe('Connect error transparency, timeout, location safety & stale token rec
       expect(caughtNet).toBeInstanceOf(ApiError);
       expect((caughtNet as ApiError).status).toBe(0);
       expect((caughtNet as ApiError).kind).toBe('network');
+      expect((caughtNet as ApiError).retried).toBe(true);
       expect(formatHttpErrorMessage(caughtNet as ApiError)).toContain('Unable to reach server');
     } finally {
+      setNetworkRetryDelayForTests(null);
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('uses CapacitorHttp on native platforms, retries once after 2s config delay, and logs diagnostics', async () => {
+    expect(NETWORK_RETRY_DELAY_MS).toBe(2000);
+    setNetworkRetryDelayForTests(5);
+    const nativeSpy = vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    const capHttpSpy = vi.fn();
+    setNativeHttpInvokerForTests(capHttpSpy);
+    const storage = new MemoryStorage();
+
+    try {
+      // 1. Network glitch on attempt 1 -> auto-retries once -> succeeds (200)
+      capHttpSpy
+        .mockRejectedValueOnce(Object.assign(new Error('java.net.SocketTimeoutException: timeout'), { code: 'TIMEOUT' }))
+        .mockResolvedValueOnce({
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          url: `${API_BASE}/owner/connect`,
+          data: {
+            device_id: 'mob-native-1',
+            mobile_token: 'tok-native-1',
+            status: 'pending',
+            shop_name: 'Meera Medical',
+          },
+        });
+
+      const okRes = await connectOwnerPhone({
+        license_key: 'LIC-OK-1',
+        device_name: 'V2117',
+        device_model: 'V2117',
+        platform: 'android',
+      });
+      expect(okRes.device_id).toBe('mob-native-1');
+      expect(capHttpSpy).toHaveBeenCalledTimes(2);
+      expect(capHttpSpy.mock.calls[0][0].method).toBe('POST');
+      expect(capHttpSpy.mock.calls[0][0].connectTimeout).toBe(15000);
+
+      // 2. Native HTTP handles 429 + 401 cleanly
+      capHttpSpy.mockResolvedValueOnce({
+        status: 429,
+        headers: { 'Retry-After': '540' },
+        url: `${API_BASE}/owner/connect`,
+        data: { detail: 'Too many attempts. Wait 9 minutes.' },
+      });
+      await expect(
+        connectOwnerPhone({ license_key: 'bad', device_name: 'V2117' })
+      ).rejects.toMatchObject({ status: 429, message: 'Too many attempts. Wait 9 minutes.' });
+
+      capHttpSpy.mockResolvedValueOnce({
+        status: 401,
+        headers: {},
+        url: `${API_BASE}/owner/connect`,
+        data: { detail: 'Invalid license key' },
+      });
+      await expect(
+        connectOwnerPhone({ license_key: 'bad', device_name: 'V2117' })
+      ).rejects.toMatchObject({ status: 401, message: 'Invalid license key' });
+
+      // 3. Full connectWithNativePermission logs diagnostics (step, host, transport, ping, OEM hint; never license key)
+      capHttpSpy.mockRejectedValue(
+        Object.assign(new Error('java.net.ConnectException: Failed to connect'), { code: 'ECONNREFUSED' })
+      );
+      const adapter: LocationAdapter = {
+        isNativePlatform: () => true,
+        checkPermission: async () => 'granted',
+        requestPermission: async () => 'granted',
+        getCurrentPosition: async () => ({ lat: 19.3919, lng: 74.6487, accuracy_m: 10 }),
+      };
+      await expect(
+        connectWithNativePermission({
+          licenseKey: 'SECRET-KEY-SHOULD-NOT-LOG',
+          deviceName: 'V2117',
+          lang: 'en',
+          defaults: { deviceModel: 'V2117', platform: 'android' },
+          locationAdapter: adapter,
+          storage,
+        })
+      ).rejects.toBeInstanceOf(ApiError);
+
+      const diag = readConnectDiagnostics(storage);
+      expect(diag).not.toBeNull();
+      expect(diag?.transport).toBe('native_http');
+      expect(diag?.stepReached).toBe('request');
+      expect(diag?.httpStatus).toBe(0);
+      expect(diag?.retried).toBe(true);
+      expect(diag?.serverReachable).toBe(false);
+      expect(diag?.oemRestrictionHint).toBe(true);
+      expect(storage.dumpAllValues()).not.toContain('SECRET-KEY-SHOULD-NOT-LOG');
+
+      // 4. pingOwnerServer treats HTTP 401 as server reachable = true
+      capHttpSpy.mockResolvedValueOnce({
+        status: 401,
+        headers: {},
+        url: `${API_BASE}/owner/status`,
+        data: { detail: 'Mobile authentication required' },
+      });
+      const ping = await pingOwnerServer();
+      expect(ping.reachable).toBe(true);
+      expect(ping.status).toBe(401);
+      expect(ping.transport).toBe('native_http');
+    } finally {
+      setNativeHttpInvokerForTests(null);
+      setNetworkRetryDelayForTests(null);
+      nativeSpy.mockRestore();
     }
   });
 });
