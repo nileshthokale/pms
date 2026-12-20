@@ -1281,8 +1281,24 @@ class SearchableComboBox(ConstrainedComboBox):
         y = bottom_left.y() + 2
         min_w = getattr(self, "_min_popup_width", 320) or 320
         width = max(self.width(), min_w)
-
         count = self._completer_model.rowCount()
+        if getattr(self, "_allow_width_expansion", True) and count > 0:
+            # Fast content-width estimate from longest visible label (no O(N) Qt row layout)
+            fm = popup.fontMetrics()
+            sample = min(count, 200)
+            longest = ""
+            for r in range(sample):
+                idx = self._completer_model.index(r, 0)
+                txt = str(idx.data(Qt.DisplayRole) or "")
+                if len(txt) > len(longest):
+                    longest = txt
+            if longest:
+                content_w = fm.horizontalAdvance(longest) + 42
+                width = max(width, content_w)
+        max_w = getattr(self, "_max_popup_width", None)
+        if max_w is not None:
+            width = min(width, max_w)
+
         row_height = max(26, popup.sizeHintForRow(0) if count > 0 else 26)
         max_vis = getattr(self, "_max_visible", getattr(self, "_max_visible_items", 8)) or 8
         visible_rows = min(max(count, 1), max_vis)
@@ -1293,6 +1309,8 @@ class SearchableComboBox(ConstrainedComboBox):
         screen = QApplication.screenAt(bottom_left) or QApplication.primaryScreen()
         if screen:
             screen_geo = screen.availableGeometry()
+            # Never exceed available screen width
+            width = min(width, max(200, screen_geo.width() - 16))
             if y + height > screen_geo.bottom() and bottom_left.y() - self.height() - height >= screen_geo.top():
                 y = self.mapToGlobal(QPoint(0, 0)).y() - height - 2
             if x + width > screen_geo.right():
@@ -2914,13 +2932,52 @@ class ReportFilterSearchCombo(SearchableComboBox):
     - Restores placeholder / index 0 on blur if left blank.
     """
 
-    def __init__(self, parent: QWidget | None = None, min_width: int = 280, prefix_only: bool = True):
-        super().__init__(parent=parent, placeholder="", max_visible=14, min_width=min_width, prefix_only=prefix_only)
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        min_width: int = 280,
+        prefix_only: bool = True,
+        *,
+        max_visible: int = 14,
+        max_height: int = 270,
+        max_popup_width: int | None = None,
+    ):
+        super().__init__(
+            parent=parent,
+            placeholder="",
+            max_visible=max_visible,
+            max_height=max_height,
+            max_width=max_popup_width,
+            min_width=min_width,
+            prefix_only=prefix_only,
+        )
+        self._prev_index: int | None = None
+
+    def _restore_previous_selection(self) -> None:
+        prev = self._prev_index
+        self._prev_index = None
+        if prev is not None and 0 <= prev < self.count():
+            restore_idx = prev
+        elif self.count() > 0:
+            restore_idx = 0
+        else:
+            restore_idx = -1
+        self._block_filter = True
+        try:
+            self.setCurrentIndex(restore_idx)
+        finally:
+            self._block_filter = False
 
     def eventFilter(self, obj, event):
         line = self.lineEdit()
         if obj == line:
-            if event.type() == QEvent.MouseButtonPress:
+            etype = event.type()
+            if etype == QEvent.FocusIn:
+                if self._prev_index is None and self.currentIndex() >= 0:
+                    self._prev_index = self.currentIndex()
+            elif etype == QEvent.MouseButtonPress:
+                if self._prev_index is None and self.currentIndex() >= 0:
+                    self._prev_index = self.currentIndex()
                 line.clear()
                 self._block_filter = True
                 self.setCurrentIndex(-1)
@@ -2928,10 +2985,23 @@ class ReportFilterSearchCombo(SearchableComboBox):
                 popup = self._completer.popup()
                 if popup and popup.isVisible():
                     popup.hide()
-            elif event.type() == QEvent.FocusOut:
+            elif etype == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                popup = self._completer.popup()
+                was_visible = bool(popup and popup.isVisible())
+                if was_visible:
+                    popup.hide()
+                if was_visible or self._prev_index is not None:
+                    self._restore_previous_selection()
+                    return True
+            elif etype == QEvent.FocusOut:
+                self._prev_index = None
                 if not line.text().strip():
                     self.setCurrentIndex(0)
         return super().eventFilter(obj, event)
+
+    def _on_completer_index_activated(self, index: QModelIndex):
+        self._prev_index = None
+        super()._on_completer_index_activated(index)
 
     def _on_text_edited(self, text: str):
         if getattr(self, "_block_filter", False):

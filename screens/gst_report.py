@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from database.gst_report_dao import GSTReportDAO
 from database.financial_year import active_date_range
+from ui.components import ReportFilterSearchCombo
 from ui.theme import combo_subcontrols, date_subcontrols, palette
 
 _p = palette()
@@ -214,15 +215,35 @@ class GSTReportPage(QWidget):
 
         row1.addSpacing(12)
         row1.addWidget(self._label("Supplier"))
-        self.supplier_combo = QComboBox()
-        self.supplier_combo.setStyleSheet(_COMBO_STYLE)
-        self.supplier_combo.setMinimumWidth(150)
+        self.supplier_combo = ReportFilterSearchCombo(
+            self,
+            min_width=220,
+            prefix_only=False,
+            max_visible=12,
+            max_height=318,
+            max_popup_width=460,
+        )
+        self.supplier_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.supplier_combo.setMinimumWidth(220)
+        self.supplier_combo.setMaximumWidth(340)
         row1.addWidget(self.supplier_combo)
 
         row1.addWidget(self._label("Company"))
-        self.company_combo = QComboBox()
-        self.company_combo.setStyleSheet(_COMBO_STYLE)
-        self.company_combo.setMinimumWidth(140)
+        self.company_combo = ReportFilterSearchCombo(
+            self,
+            min_width=220,
+            prefix_only=False,
+            max_visible=12,
+            max_height=318,
+            max_popup_width=460,
+        )
+        self.company_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.company_combo.setMinimumWidth(220)
+        self.company_combo.setMaximumWidth(340)
         row1.addWidget(self.company_combo)
         row1.addStretch()
         fv.addLayout(row1)
@@ -232,9 +253,19 @@ class GSTReportPage(QWidget):
         row2.setSpacing(8)
 
         row2.addWidget(self._label("Item"))
-        self.item_combo = QComboBox()
-        self.item_combo.setStyleSheet(_COMBO_STYLE)
-        self.item_combo.setMinimumWidth(150)
+        self.item_combo = ReportFilterSearchCombo(
+            self,
+            min_width=260,
+            prefix_only=False,
+            max_visible=12,
+            max_height=318,
+            max_popup_width=480,
+        )
+        self.item_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.item_combo.setMinimumWidth(260)
+        self.item_combo.setMaximumWidth(380)
         row2.addWidget(self.item_combo)
 
         row2.addWidget(self._label("GST %"))
@@ -414,7 +445,7 @@ class GSTReportPage(QWidget):
                     disp = f"{row['item_name']} ({row['unit_name']})"
                 else:
                     disp = row[name_key]
-                combo.addItem(disp, row[id_key])
+                combo.addItem(disp, row[id_key], raw_name=row[name_key])
             combo.setCurrentIndex(0)
             combo.blockSignals(False)
 
