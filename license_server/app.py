@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import ipaddress
+import math
 import os
 import socket
 import sys
@@ -291,7 +292,7 @@ def create_app(settings=None, *, engine=None, clock=utcnow):
         session.add(Audit(id=str(uuid.uuid4()), event=event, actor=actor,
                           device_id=device_id, reason=reason, created_at=clock()))
 
-    def throttle(session, key, limit, seconds=60):
+    def throttle(session, key, limit, seconds=60, *, wait_message=False):
         # Advisory transaction lock serializes absent-row creation across PostgreSQL workers.
         if engine.dialect.name == "postgresql":
             from sqlalchemy import text
@@ -309,6 +310,18 @@ def create_app(settings=None, *, engine=None, clock=utcnow):
         if row.count > limit:
             audit(session, "rate_limit", "anonymous")
             session.commit()
+            if wait_message:
+                remaining_sec = max(
+                    1,
+                    int(math.ceil((utc(row.window_start) + timedelta(seconds=seconds) - now).total_seconds())),
+                )
+                wait_mins = max(1, math.ceil(remaining_sec / 60))
+                unit = "minute" if wait_mins == 1 else "minutes"
+                raise HTTPException(
+                    429,
+                    f"Too many attempts. Wait {wait_mins} {unit}.",
+                    headers={"Retry-After": str(remaining_sec)},
+                )
             raise HTTPException(429, "Too many requests; retry later")
 
     def request_ip(request):

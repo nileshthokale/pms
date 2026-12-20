@@ -420,9 +420,9 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
     def owner_connect(body: OwnerConnectRequest, request: Request, session: Session = Depends(db)):
         client_ip = request_ip(request)
         raw_key = body.resolved_key()
-        throttle(session, f"owner-connect-ip:{client_ip}", 10, 900)
+        # Generous IP abuse protection; valid-key reconnects are never key-throttled.
+        throttle(session, f"owner-connect-ip:{client_ip}", 60, 900, wait_message=True)
         key_for_throttle = str(uuid.UUID(raw_key)).lower() if _is_uuid(raw_key) else raw_key
-        throttle(session, f"owner-connect-key:{digest(key_for_throttle, settings.pepper)}", 10, 900)
 
         clean_key = raw_key.lower()
         lic = session.scalar(
@@ -435,6 +435,14 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
                 .with_for_update()
             )
         if not lic:
+            throttle(session, f"owner-connect-fail-ip:{client_ip}", 10, 900, wait_message=True)
+            throttle(
+                session,
+                f"owner-connect-fail-key:{digest(key_for_throttle, settings.pepper)}",
+                10,
+                900,
+                wait_message=True,
+            )
             owner_audit(
                 session,
                 event="mobile_connect_failed",
@@ -448,6 +456,14 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
         now = clock()
         valid, lic_status = _license_validity(lic, now)
         if not valid:
+            throttle(session, f"owner-connect-fail-ip:{client_ip}", 10, 900, wait_message=True)
+            throttle(
+                session,
+                f"owner-connect-fail-key:{digest(key_for_throttle, settings.pepper)}",
+                10,
+                900,
+                wait_message=True,
+            )
             owner_audit(
                 session,
                 license_id=lic.id,

@@ -1294,3 +1294,147 @@ def test_e2e_stale_token_revoked_reconnect_increments_connect_count(activated):
     assert pend2["pending"][0]["connect_count"] == 2
 
 
+def test_15_valid_connects_succeed_11_invalid_throttled_and_admin_reset_limit(activated):
+    """Valid connects never exhaust key limit (15 in a row succeed); 11 invalid attempts trigger 429; admin reset clears lock."""
+    env = activated
+    desk_hdrs = _desktop_headers(env["client"])
+    admin_hdrs = admin_login(env)
+
+    # 1. 15 valid-key connects in a row from the same IP/phone all succeed and reuse ONE pending row
+    seen_ids = set()
+    for i in range(15):
+        res = env["api"].post(
+            "/owner/connect",
+            json={
+                "license_key": env["activation"],
+                "device_name": "V2117",
+                "device_model": "V2117",
+                "manufacturer": "vivo",
+                "platform": "android",
+                "os_version": "13",
+                "app_version": "1.2.1",
+                "install_id": "v2117-repeat-15",
+            },
+        )
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["status"] == "pending"
+        assert data["connect_count"] == i + 1
+        seen_ids.add(data["device_id"])
+
+    assert len(seen_ids) == 1
+    mob_id = next(iter(seen_ids))
+    with env["app"].state.sessions() as session:
+        rows = list(
+            session.scalars(select(MobileDevice).where(MobileDevice.license_id == env["license_id"]))
+        )
+        assert len(rows) == 1 and rows[0].id == mob_id and rows[0].connect_count == 15
+
+    # Pending cap (5 distinct pending mobiles) still enforced even though valid connects aren't key-throttled
+    for j in range(4):
+        cap_res = env["api"].post(
+            "/owner/connect",
+            json={
+                "license_key": env["activation"],
+                "device_name": f"Extra {j}",
+                "install_id": f"extra-cap-{j}",
+            },
+        )
+        assert cap_res.status_code == 200
+    over_pending = env["api"].post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "Extra 5", "install_id": "extra-cap-5"},
+    )
+    assert over_pending.status_code == 429
+    assert "pending" in over_pending.json()["detail"].lower()
+
+    # 2. 11 invalid-key attempts get throttled on attempt 11 with "Too many attempts. Wait X minutes."
+    for k in range(10):
+        bad = env["api"].post("/owner/connect", json={"license_key": f"wrong-key-{k}"})
+        assert bad.status_code == 401
+    blocked = env["api"].post("/owner/connect", json={"license_key": "wrong-key-10"})
+    assert blocked.status_code == 429
+    assert blocked.json()["detail"].startswith("Too many attempts. Wait ")
+    assert "minute" in blocked.json()["detail"]
+
+    # 3. Valid license key STILL succeeds OR after admin Reset Connect Limit IP fail-block clears too!
+    # Verify valid license key wasn't blocked by owner-connect-fail-ip during normal connects
+    recheck_valid = env["api"].post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "V2117", "install_id": "v2117-repeat-15"},
+    )
+    assert recheck_valid.status_code == 200
+
+    # Verify Super Admin /admin/licenses/{id}/reset-connect-limit requires CSRF and clears throttles
+    reset_path = f"/admin/licenses/{env['license_id']}/reset-connect-limit"
+    assert (
+        env["api"]
+        .post(reset_path, json={"confirm": True, "confirmed_license_id": env["license_id"], "reason": "No CSRF"})
+        .status_code
+        == 403
+    )
+    reset_ok = env["api"].post(
+        reset_path,
+        headers=admin_hdrs,
+        json={"confirm": True, "confirmed_license_id": env["license_id"], "reason": "Shop locked after typos"},
+    )
+    assert reset_ok.status_code == 200, reset_ok.text
+    assert reset_ok.json()["cleared_entries"] >= 1
+
+    # Invalid-key quota reset cleanly: attempt succeeds up to 401 (no longer stuck on 429)
+    after_reset = env["api"].post("/owner/connect", json={"license_key": "wrong-key-after-reset"})
+    assert after_reset.status_code == 401
+
+    # Clean up extra pending devices and confirm revoked reconnect -> pending -> admin Approve -> Home works end-to-end
+    for dev in env["api"].get("/owner/desktop/pending", headers=desk_hdrs).json()["pending"]:
+        if dev["id"] != mob_id:
+            assert env["api"].post(f"/owner/desktop/devices/{dev['id']}/deny", headers=desk_hdrs).status_code == 200
+
+    assert (
+        env["api"]
+        .post(
+            f"/admin/mobile-devices/{mob_id}/approve",
+            headers=admin_hdrs,
+            json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "Approve first time"},
+        )
+        .status_code
+        == 200
+    )
+    assert (
+        env["api"]
+        .post(
+            f"/admin/mobile-devices/{mob_id}/revoke",
+            headers=admin_hdrs,
+            json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "Revoke test"},
+        )
+        .status_code
+        == 200
+    )
+
+    reconn = env["api"].post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "V2117", "install_id": "v2117-repeat-15"},
+    )
+    assert reconn.status_code == 200
+    reconn_data = reconn.json()
+    assert reconn_data["device_id"] == mob_id
+    assert reconn_data["status"] == "pending"
+    mob_tok = reconn_data["mobile_token"]
+
+    assert (
+        env["api"]
+        .post(
+            f"/admin/mobile-devices/{mob_id}/approve",
+            headers=admin_hdrs,
+            json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "Approve after reconnect"},
+        )
+        .status_code
+        == 200
+    )
+    assert env["api"].post("/owner/desktop/sync", headers=desk_hdrs, json=_sample_snapshot()).status_code == 200
+    home = env["api"].get("/owner/summary", headers={"Authorization": f"Bearer {mob_tok}"})
+    assert home.status_code == 200
+    assert home.json()["summary"]["today_sales"] == 15250.50
+
+
+

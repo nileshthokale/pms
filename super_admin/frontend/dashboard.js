@@ -1167,6 +1167,7 @@ function renderInspectDrawer() {
   const menuItems = [
     { label: 'Edit Configuration', onClick: () => openEditLicenseDialog(lic) },
     { label: 'Regenerate Activation Key', onClick: () => openRegenerateKeyDialog(lic) },
+    { label: 'Reset Connect Limit', onClick: () => confirmAction('licenses', lic.license_id, false, { label: lic.customer, action: 'reset-connect-limit' }) },
     { separator: true },
     { label: isInactive ? 'Reactivate License' : 'Revoke License', danger: !isInactive, onClick: () => confirmAction('licenses', lic.license_id, isInactive, { label: lic.customer }) },
   ];
@@ -1859,7 +1860,7 @@ async function refresh() {
 function confirmAction(kind, id, reactivate, meta = null) {
   const action = kind === 'mobile-devices'
     ? (meta?.action === 'approve' || reactivate ? 'approve' : 'revoke')
-    : (reactivate ? 'reactivate' : 'revoke');
+    : (meta?.action === 'reset-connect-limit' ? 'reset-connect-limit' : (reactivate ? 'reactivate' : 'revoke'));
   pending = { kind, id, action, meta };
   if (kind === 'mobile-devices' && action === 'approve') {
     el('action-title').textContent = 'Approve Mobile Device';
@@ -1869,6 +1870,10 @@ function confirmAction(kind, id, reactivate, meta = null) {
     el('action-title').textContent = 'Revoke Mobile Device';
     el('action-device').textContent = meta?.label ? `${meta.label} · ${id}` : id;
     el('action-description').textContent = 'Immediately terminates this mobile session on its next API request. Re-connecting requires fresh desktop approval.';
+  } else if (kind === 'licenses' && action === 'reset-connect-limit') {
+    el('action-title').textContent = 'Reset Connect Rate Limit';
+    el('action-device').textContent = meta?.label ? `${meta.label} · ${id}` : id;
+    el('action-description').textContent = 'Clears mobile connect rate-limit blocks for this license and its known shop IPs so the owner can reconnect immediately.';
   } else {
     el('action-title').textContent = `${reactivate ? 'Reactivate' : 'Revoke'} ${kind === 'licenses' ? 'License' : 'Workstation'}`;
     el('action-device').textContent = meta?.label ? `${meta.label} · ${id}` : id;
@@ -1879,7 +1884,7 @@ function confirmAction(kind, id, reactivate, meta = null) {
   el('reason').value = '';
   el('confirm').checked = false;
   el('action-error').textContent = '';
-  el('apply').className = (action === 'reactivate' || action === 'approve') ? 'primary' : 'danger';
+  el('apply').className = (action === 'reactivate' || action === 'approve' || action === 'reset-connect-limit') ? 'primary' : 'danger';
   el('confirmation').showModal();
   el('reason').focus();
 }

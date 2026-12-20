@@ -760,4 +760,75 @@ describe('Connect error transparency, timeout, location safety & stale token rec
       (globalThis as { window?: unknown }).window = originalWindow;
     }
   });
+
+  it('maps HTTP 429 cleanly to "Too many attempts. Wait X minutes." and never "Unable to reach server"', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      // 1. Server detail "Too many attempts. Wait 12 minutes." preserved cleanly
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'Too many attempts. Wait 12 minutes.' }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '720' },
+        })
+      );
+      let caught1: unknown = null;
+      try {
+        await connectOwnerPhone({
+          license_key: 'bad-key',
+          device_name: 'V2117',
+          device_model: 'V2117',
+          platform: 'android',
+        });
+      } catch (e) {
+        caught1 = e;
+      }
+      expect(caught1).toBeInstanceOf(ApiError);
+      expect((caught1 as ApiError).status).toBe(429);
+      expect((caught1 as ApiError).kind).toBe('rate_limit');
+      expect(formatHttpErrorMessage(caught1 as ApiError)).toBe('Too many attempts. Wait 12 minutes.');
+      expect(formatHttpErrorMessage(caught1 as ApiError)).not.toContain('Unable to reach server');
+
+      // 2. Non-JSON 429 with Retry-After header formats wait minutes cleanly
+      fetchMock.mockResolvedValueOnce(
+        new Response('Rate limited', {
+          status: 429,
+          headers: { 'Retry-After': '420' },
+        })
+      );
+      let caught2: unknown = null;
+      try {
+        await connectOwnerPhone({
+          license_key: 'bad-key',
+          device_name: 'V2117',
+          device_model: 'V2117',
+          platform: 'android',
+        });
+      } catch (e) {
+        caught2 = e;
+      }
+      expect(caught2).toBeInstanceOf(ApiError);
+      expect(formatHttpErrorMessage(caught2 as ApiError)).toBe('Too many attempts. Wait 7 minutes.');
+
+      // 3. True network failure -> network message only
+      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      let caughtNet: unknown = null;
+      try {
+        await connectOwnerPhone({
+          license_key: 'valid-key',
+          device_name: 'V2117',
+          device_model: 'V2117',
+          platform: 'android',
+        });
+      } catch (e) {
+        caughtNet = e;
+      }
+      expect(caughtNet).toBeInstanceOf(ApiError);
+      expect((caughtNet as ApiError).status).toBe(0);
+      expect((caughtNet as ApiError).kind).toBe('network');
+      expect(formatHttpErrorMessage(caughtNet as ApiError)).toContain('Unable to reach server');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

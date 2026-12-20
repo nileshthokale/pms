@@ -52,6 +52,9 @@ export interface FetchResult<T> {
 export const REQUEST_TIMEOUT_MS = 15000;
 
 export function formatHttpErrorMessage(err: ApiError): string {
+  if (err.status === 429) {
+    return err.message;
+  }
   if (err.status > 0 && !err.message.includes(String(err.status))) {
     return `${err.message} (HTTP ${err.status})`;
   }
@@ -104,6 +107,16 @@ async function fetchWithTimeout(
   }
 }
 
+function retryWaitMessageFromHeaders(res: Response): string {
+  const retryHeader = res.headers?.get?.('Retry-After');
+  const retrySeconds = retryHeader ? Number.parseInt(retryHeader, 10) : Number.NaN;
+  const waitMins =
+    Number.isFinite(retrySeconds) && retrySeconds > 0
+      ? Math.max(1, Math.ceil(retrySeconds / 60))
+      : 15;
+  return `Too many attempts. Wait ${waitMins} ${waitMins === 1 ? 'minute' : 'minutes'}.`;
+}
+
 async function parseErrorDetail(res: Response): Promise<string> {
   try {
     const body = (await res.json()) as {
@@ -138,7 +151,20 @@ async function parseErrorDetail(res: Response): Promise<string> {
   } catch {
     // Non-JSON error body
   }
+  if (res.status === 429) {
+    return retryWaitMessageFromHeaders(res);
+  }
   return res.statusText || `HTTP ${res.status}`;
+}
+
+function normalizeHttpErrorDetail(status: number, detail: string, res: Response): string {
+  if (status === 429) {
+    const lower = detail.toLowerCase();
+    if (!detail.trim() || lower === 'too many requests; retry later' || lower.startsWith('http 429')) {
+      return retryWaitMessageFromHeaders(res);
+    }
+  }
+  return detail;
 }
 
 function classifyHttpError(status: number, detail: string): ApiErrorKind {
@@ -172,7 +198,8 @@ export async function connectOwnerPhone(
   );
 
   if (!res.ok) {
-    const detail = await parseErrorDetail(res);
+    const rawDetail = await parseErrorDetail(res);
+    const detail = normalizeHttpErrorDetail(res.status, rawDetail, res);
     throw new ApiError(detail, res.status, classifyHttpError(res.status, detail));
   }
 
@@ -194,7 +221,8 @@ export async function getOwnerStatus(token: string): Promise<OwnerStatusResponse
   );
 
   if (!res.ok) {
-    const detail = await parseErrorDetail(res);
+    const rawDetail = await parseErrorDetail(res);
+    const detail = normalizeHttpErrorDetail(res.status, rawDetail, res);
     throw new ApiError(detail, res.status, classifyHttpError(res.status, detail));
   }
 
@@ -275,7 +303,8 @@ async function fetchOwnerWithCache<T>(
         };
       }
     }
-    const detail = await parseErrorDetail(res);
+    const rawDetail = await parseErrorDetail(res);
+    const detail = normalizeHttpErrorDetail(res.status, rawDetail, res);
     throw new ApiError(detail, res.status, classifyHttpError(res.status, detail));
   }
 

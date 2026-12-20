@@ -26,6 +26,7 @@ from license_server.models import (
     License,
     MobileDevice,
     OwnerAuditLog,
+    RateLimit,
     ShopSyncSnapshot,
 )
 from license_server.security import digest, utc
@@ -207,6 +208,18 @@ class MobileDeviceAction(BaseModel):
     confirm: Literal[True]
     confirmed_mobile_id: uuid.UUID
     reason: str = Field(min_length=3, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def nonblank(cls, value):
+        return DeviceAction.nonblank(value)
+
+
+class LicenseResetConnectLimit(BaseModel):
+    confirm: Literal[True]
+    confirmed_license_id: uuid.UUID
+    reason: str = Field(min_length=3, max_length=1000)
+    ip_address: str = Field(default="", max_length=64)
 
     @field_validator("reason")
     @classmethod
@@ -1367,6 +1380,82 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
     @router.post("/admin/licenses/{license_id}/reactivate")
     def reactivate_license(license_id: uuid.UUID, body: LicenseAction, auth=Depends(admin), session: Session = Depends(db)):
         return license_action(license_id, body, auth, session, True)
+
+    @router.post("/admin/licenses/{license_id}/reset-connect-limit")
+    def reset_license_connect_limit(
+        license_id: uuid.UUID,
+        body: LicenseResetConnectLimit,
+        request: Request,
+        auth=Depends(admin),
+        session: Session = Depends(db),
+    ):
+        if str(body.confirmed_license_id) != str(license_id):
+            raise HTTPException(400, "License confirmation does not match")
+        lic = session.scalar(select(License).where(License.id == str(license_id)).with_for_update())
+        if not lic:
+            raise HTTPException(404, "License not found")
+
+        ips: set[str] = set()
+        for ip_val in session.scalars(select(Device.ip_address).where(Device.license_id == lic.id)).all():
+            if ip_val and str(ip_val).strip():
+                ips.add(str(ip_val).strip())
+        for ip1, ip2 in session.execute(
+            select(MobileDevice.ip_address, MobileDevice.last_ip).where(MobileDevice.license_id == lic.id)
+        ).all():
+            for ip_val in (ip1, ip2):
+                if ip_val and str(ip_val).strip():
+                    ips.add(str(ip_val).strip())
+        for ip_val in session.scalars(
+            select(DeviceLocationLog.ip_address).where(DeviceLocationLog.license_id == lic.id)
+        ).all():
+            if ip_val and str(ip_val).strip():
+                ips.add(str(ip_val).strip())
+        for ip_val in session.scalars(
+            select(OwnerAuditLog.ip_address).where(OwnerAuditLog.license_id == lic.id)
+        ).all():
+            if ip_val and str(ip_val).strip():
+                ips.add(str(ip_val).strip())
+        if body.ip_address and body.ip_address.strip():
+            ips.add(body.ip_address.strip())
+
+        lic_key_digest = digest(lic.id.lower(), settings.pepper)
+        raw_throttle_keys: list[str] = [
+            f"owner-connect-fail-key:{lic_key_digest}",
+            f"owner-connect-key:{lic_key_digest}",
+        ]
+        for ip_val in ips:
+            raw_throttle_keys.append(f"owner-connect-ip:{ip_val}")
+            raw_throttle_keys.append(f"owner-connect-fail-ip:{ip_val}")
+
+        hashed_keys = [digest(k, settings.pepper) for k in raw_throttle_keys]
+        result = session.execute(delete(RateLimit).where(RateLimit.key.in_(hashed_keys)))
+        cleared_count = int(result.rowcount or 0)
+        now = clock()
+        audit(
+            session,
+            "license_connect_limit_reset",
+            auth[0].username,
+            lic.id,
+            f"{lic.id}: {body.reason} (cleared {cleared_count} entries, {len(ips)} IP(s))",
+        )
+        session.add(
+            OwnerAuditLog(
+                id=str(uuid.uuid4()),
+                license_id=lic.id,
+                event="connect_limit_reset_by_admin",
+                actor=auth[0].username,
+                detail=f"{body.reason} (cleared {cleared_count} entries)",
+                ip_address=request_ip(request),
+                created_at=now,
+            )
+        )
+        session.commit()
+        return {
+            "license_id": lic.id,
+            "cleared_entries": cleared_count,
+            "cleared_ips": sorted(ips),
+            "message": f"Connect rate limit reset ({cleared_count} throttle record(s) cleared).",
+        }
 
     @router.post("/admin/licenses/{license_id}/renew")
     def renew_license(license_id: uuid.UUID, body: LicenseRenew, auth=Depends(admin), session: Session = Depends(db)):
