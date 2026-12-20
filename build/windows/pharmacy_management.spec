@@ -21,9 +21,21 @@ Packaging contract (see docs/windows_build_1.0.0.md):
 
 import os
 from pathlib import Path
+import sys
 from PyInstaller.utils.hooks import collect_submodules
 
 PROJECT_ROOT = Path(SPECPATH).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+_COLLECTED_APP_MODULES = (
+    collect_submodules("screens")
+    + collect_submodules("database")
+    + collect_submodules("ui")
+    + collect_submodules("reports")
+    + collect_submodules("core")
+    + collect_submodules("licensing")
+)
 APP_VERSION = "1.0.0"
 
 block_cipher = None
@@ -57,7 +69,7 @@ a = Analysis(
         "psutil",
         "httpx",
         "cryptography",
-    ] + collect_submodules("screens") + collect_submodules("database") + collect_submodules("ui") + collect_submodules("reports") + collect_submodules("core"),
+    ] + _COLLECTED_APP_MODULES,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -10,9 +10,25 @@ Generates a single standalone executable (--onefile) containing:
 """
 
 from pathlib import Path
+import sys
 from PyInstaller.utils.hooks import collect_submodules
 
 PROJECT_ROOT = Path(SPECPATH).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+_COLLECTED_APP_MODULES = (
+    collect_submodules("screens")
+    + collect_submodules("database")
+    + collect_submodules("ui")
+    + collect_submodules("reports")
+    + collect_submodules("core")
+    + collect_submodules("licensing")
+)
+for _required_mod in ("ui.main_window", "screens.counter_sale", "screens.user_management", "database.owner_sync_dao"):
+    if _required_mod not in _COLLECTED_APP_MODULES:
+        raise SystemExit(f"[BUILD] Missing required submodule in collect_submodules: {_required_mod}")
+
 SEED_DB = PROJECT_ROOT / "build" / "seed" / "pharmacy.db"
 if not SEED_DB.is_file() or SEED_DB.stat().st_size == 0:
     raise SystemExit(
@@ -50,7 +66,7 @@ a = Analysis(
         "psutil",
         "httpx",
         "cryptography",
-    ] + collect_submodules("screens") + collect_submodules("database") + collect_submodules("ui") + collect_submodules("reports") + collect_submodules("core"),
+    ] + _COLLECTED_APP_MODULES,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
