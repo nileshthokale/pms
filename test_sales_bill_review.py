@@ -35,7 +35,6 @@ from database.drug_dao import DrugDAO
 from database.supplier_dao import SupplierDAO
 from database.purchase_dao import PurchaseDAO
 from database.stock_dao import StockDAO
-from database.hold_bill_dao import ensure_hold_tables
 from database.account_roles import ensure_system_ledgers
 from database import auth, financial_year
 
@@ -47,7 +46,6 @@ _TABLES = [
     "credit_note_items", "credit_notes",
     "sales_invoice_items", "sales_invoices",
     "purchase_invoice_items", "purchase_invoices",
-    "hold_bill_items", "hold_bills",
     "stock_batches", "item_ingredients", "items",
     "doctors", "customers", "suppliers", "drugs", "units", "companies",
 ]
@@ -60,7 +58,6 @@ class _DBBase(unittest.TestCase):
             os.remove(_DB_PATH)
         os.environ["PHARMACY_DB"] = _DB_PATH
         init_database()
-        ensure_hold_tables()
         auth.ensure_auth_schema()
         financial_year.ensure_default_financial_year()
         if auth.user_count() == 0:

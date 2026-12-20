@@ -36,11 +36,9 @@ class TestDuplicateMedicineIdentification(unittest.TestCase):
 
         from database.connection import init_database
         from database.account_roles import ensure_system_ledgers
-        from database.hold_bill_dao import ensure_hold_tables
         from database import auth, financial_year
 
         init_database()
-        ensure_hold_tables()
         ensure_system_ledgers()
         auth.ensure_auth_schema()
         financial_year.ensure_default_financial_year()

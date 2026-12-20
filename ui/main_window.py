@@ -470,8 +470,6 @@ class PharmacyMainWindow(QMainWindow):
             page.credit_note_requested.connect(
                 lambda: self._on_menu_action("Purchase", "Credit Note (Return from Customer)")
             )
-        elif menu_name == "Sales" and item_name == "Hold Bill":
-            page = screens.HoldBillPage()
         elif menu_name == "Sales" and item_name == "Day End":
             page = screens.DayEndPage()
         elif menu_name == "Sales" and item_name == "Patient Bill History":

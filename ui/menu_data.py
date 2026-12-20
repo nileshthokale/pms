@@ -80,7 +80,6 @@ SCHEDULE_MENU = [
 MENUS = {
     "Sales": [
         "New Bill",
-        "Hold Bill",
         "Patient Bill History",
         "Patient History – Bill Number Wise",
         "Day End",

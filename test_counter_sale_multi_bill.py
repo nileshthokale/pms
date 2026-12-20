@@ -514,29 +514,7 @@ class TestBillNumberSafety(MultiBillBase):
 
 
 @unittest.skipUnless(HAS_PYSIDE6, _PYSIDE_SKIP_REASON)
-class TestHoldCancelClose(MultiBillBase):
-    def test_10_hold_keeps_other_drafts(self):
-        from database.hold_bill_dao import get_all as hold_all
-        page = self._make_page()
-        panel = page._sale_panel
-        self._fill_panel(panel, self.customer_a, "Patient A", self.doctor_a,
-                         qty=1.0)
-        page._store_active_open_bill()
-        page._on_add_bill()
-        self._fill_panel(panel, self.customer_b, "Patient B", self.doctor_b,
-                         qty=1.0)
-        page._store_active_open_bill()
-        stock_before = self._stock_qty()
-        # Hold the active (Patient B) draft.
-        panel._on_hold()
-        self._pump()
-        self.assertEqual(len(hold_all()), 1)
-        self.assertEqual(len(page._open_bills), 1)
-        # Remaining draft is Patient A, untouched.
-        remaining = next(iter(page._open_bills.values()))
-        self.assertEqual(remaining.get("patient_name"), "Patient A")
-        self.assertEqual(self._stock_qty(), stock_before,
-                         "hold must not deduct stock")
+class TestCancelClose(MultiBillBase):
 
     def test_11_cancel_close_with_confirmation(self):
         page = self._make_page()

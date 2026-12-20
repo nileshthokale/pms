@@ -383,7 +383,7 @@ class CounterSaleUITests(unittest.TestCase):
 
     # -- 8. Buttons font ----------------------------------------------
     def test_17_action_buttons_readable(self):
-        """Save Sale, Hold Bill, Cancel buttons must be 12 px and bold."""
+        """Save Sale and Cancel buttons must be 12 px and bold."""
         for btn in self.totals.findChildren(QPushButton):
             ss = btn.styleSheet()
             size = _font_size(ss)

@@ -11,7 +11,6 @@ from database.backup_restore import create_backup, validate_backup, _copy_db
 from database.connection import init_database
 from database import auth
 from database.financial_year import ensure_default_financial_year
-from database.hold_bill_dao import ensure_hold_tables
 
 PROD_DB = os.path.abspath(os.path.join(os.path.dirname(__file__), "data", "pharmacy.db"))
 BACKUP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "backups"))
@@ -67,7 +66,6 @@ class TestProductionMigration(TestCase):
         init_database()
         auth.ensure_auth_schema()
         ensure_default_financial_year()
-        ensure_hold_tables()
 
     # --- 1. Production DB Inspection Tests ---
     
@@ -149,22 +147,6 @@ class TestProductionMigration(TestCase):
         conn = sqlite3.connect(self.temp_db)
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='categories'")
-        self.assertIsNotNone(cursor.fetchone())
-        conn.close()
-
-    def test_13_migration_adds_hold_bills_table(self):
-        self._run_migration()
-        conn = sqlite3.connect(self.temp_db)
-        cursor = conn.cursor()
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='hold_bills'")
-        self.assertIsNotNone(cursor.fetchone())
-        conn.close()
-
-    def test_14_migration_adds_hold_bill_items_table(self):
-        self._run_migration()
-        conn = sqlite3.connect(self.temp_db)
-        cursor = conn.cursor()
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='hold_bill_items'")
         self.assertIsNotNone(cursor.fetchone())
         conn.close()
 

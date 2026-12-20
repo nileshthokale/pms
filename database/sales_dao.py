@@ -752,7 +752,7 @@ class SalesDAO:
 
     @staticmethod
     def get_batch_by_item_and_batch_no(item_id: int, batch_no: str) -> dict | None:
-        """Find a stock batch by item_id and batch_no (for hold bill resume)."""
+        """Find a stock batch by item_id and batch_no."""
         conn = get_connection()
         try:
             cur = conn.execute(

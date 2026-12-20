@@ -253,7 +253,7 @@ class CounterSaleKeyboardTests(_DBBase):
         from database.stock_dao import StockDAO
 
         tables = ("sales_invoices", "sales_invoice_items", "stock_batches",
-                  "hold_bills", "hold_bill_items", "ledger_transactions")
+                  "ledger_transactions")
 
         def snapshot():
             conn = get_connection()
@@ -710,7 +710,6 @@ class CounterSaleKeyboardTests(_DBBase):
         self._keyboard_item()
         QTest.keyClick(self.item.lineEdit(), Qt.Key_Escape)
         self.assertFalse(self.page._sale_panel.was_saved)
-        self.assertFalse(self.page._sale_panel.was_held)
 
     def test_40_existing_payload_shape_is_preserved(self):
         self._select_item_mouse()

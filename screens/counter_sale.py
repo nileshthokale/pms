@@ -56,9 +56,6 @@ from database.counter_sale_a6_bill import (
     CounterSaleBillA6PreviewDialog,
     generate_counter_sale_pdf,
 )
-from database.hold_bill_dao import (
-    create_hold,
-)
 
 from screens.counter_sale_actions import (
     DrugSubstituteDialog,
@@ -288,8 +285,6 @@ _BTN_SECONDARY = _btn_style(_BTN_EDGE)
 _BTN_DANGER = _btn_style(_BTN_DANGER_EDGE, padding="3px 8px", radius="4px")
 # Compact primary (the "+ Add" button in the entry row).
 _BTN_GREEN_SM = _btn_style(_p["accent"], padding="4px 10px", radius="4px")
-# Hold / pending action â€” amber edge (Hold Bill).
-_BTN_ORANGE = _btn_style(_BTN_WARNING_EDGE)
 # Table row action (per-row Delete inside the Bill Items "Del" column).
 # A quiet red edge on the light surface: it reads as a control inside a
 # table cell rather than as a standalone button competing with the row.
@@ -432,9 +427,9 @@ _ENTRY_BATCH_MAX_WIDTH = 110   # matches _ENTRY_PREFERRED_WIDTHS["batch_combo"]
 # one shared box height so nothing is squeezed or clipped.
 _METADATA_STRIP_HEIGHT = 62    # Bill No / Date / Time / Type + Customer row
 _METADATA_CONTROL_HEIGHT = 30  # shared box height for every metadata control
-_TOTALS_FOOTER_HEIGHT = 70     # totals + Hold / Save / Cancel (taller footer)
+_TOTALS_FOOTER_HEIGHT = 70     # totals + Save / Cancel (taller footer)
 _TOTALS_CONTROL_HEIGHT = 30    # shared box height for footer totals
-_ACTION_BUTTON_HEIGHT = 38     # Hold Bill / Save Sale / Cancel
+_ACTION_BUTTON_HEIGHT = 38     # Save Sale / Cancel
 _BILL_ROW_HEIGHT = 34          # Bill Items body row height (14 px text)
 _BILL_HEADER_HEIGHT = 38       # header band is slightly taller than a row
 _BILL_DELETE_WIDTH = 30        # compact x action (30x26) inside the Del column
@@ -782,8 +777,6 @@ def _fresh_button_for_text(text: str, p: dict) -> str | None:
         return _fresh_btn_style(p["accent"], p)
     if t == "+ Add":
         return _fresh_btn_style(p["accent"], p, padding="4px 10px", radius="4px")
-    if t == "Hold Bill":
-        return _fresh_btn_style(p.get("warning", "#b26a00"), p)
     if t == "Delete":
         # Panel Delete (full-width) vs row Delete (56x22, 11 px) share the
         # caption; the caller distinguishes by size via cs_btn_kind.
@@ -3599,28 +3592,21 @@ class _SalePanel(QWidget):
     """
 
     saved = Signal()
-    held = Signal()
     cancelled = Signal()
     totals_changed = Signal(str, str, str)  # bill_no, amount, bill_total
 
     def __init__(self, parent: QWidget | None = None, *,
                  invoice: dict | None = None,
-                 hold_bill_data: dict | None = None,
                  popup_mode: bool = False):
         super().__init__(parent)
         _keep_alive(self)
         self._invoice = invoice
-        self._hold_bill = hold_bill_data
         # Sales Bill popup layout only.  When true the sale header /
         # customer group are folded into one compact top strip so the popup
         # matches the reference arrangement; the inline Counter Sale panel
         # keeps its original footer layout untouched.
         self._popup_mode = popup_mode
-        self._hold_bill_id: int | None = (
-            hold_bill_data["hold"]["id"] if hold_bill_data else None
-        )
         self._saved = False
-        self._held = False
         # The Sales Bill review popup embeds its own panel; inside it
         # "Save Sale" is already the final step, so it commits instead of
         # opening another popup.
@@ -3718,8 +3704,6 @@ class _SalePanel(QWidget):
 
         if invoice:
             self._populate_invoice(invoice)
-        elif hold_bill_data:
-            self._populate_hold_bill(hold_bill_data)
 
     # ------------------------------------------------------------------
     # Inline lifecycle helpers (reset / load)
@@ -3744,10 +3728,7 @@ class _SalePanel(QWidget):
     def reset_for_new(self):
         """Reset the form for a brand-new sale (New Sale / after a save)."""
         self._invoice = None
-        self._hold_bill = None
-        self._hold_bill_id = None
         self._saved = False
-        self._held = False
         self._commit_locked = False
         self._cn_amount = 0.0
         self._dr_amount = 0.0
@@ -3783,15 +3764,6 @@ class _SalePanel(QWidget):
         self.reset_for_new()
         self._invoice = invoice
         self._populate_invoice(invoice)
-
-    def load_hold(self, hold_bill_data: dict):
-        """Load a held bill into the inline area for resume."""
-        self.reset_for_new()
-        self._hold_bill = hold_bill_data
-        self._hold_bill_id = (
-            hold_bill_data["hold"]["id"] if hold_bill_data else None
-        )
-        self._populate_hold_bill(hold_bill_data)
 
     def focus_item_name(self):
         """Put the keyboard focus on the Item Name entry."""
@@ -5398,8 +5370,8 @@ class _SalePanel(QWidget):
 
         LEFT  : Total Items, Total Amt, Customer Saving, Round Off, NET AMT
                 and Paid, each with a content-sized box (Net Amt emphasised).
-        RIGHT : Hold Bill (secondary), Save Sale (primary), Cancel
-                (secondary), all with the same box height as the entry bar.
+        RIGHT : Save Sale (primary), Cancel (secondary), all with the same
+                box height as the entry bar.
         """
         self._totals_widget = QWidget()
         self._totals_widget.setFixedHeight(_TOTALS_FOOTER_HEIGHT)
@@ -5450,7 +5422,7 @@ class _SalePanel(QWidget):
         self.bill_disc_edit.textChanged.connect(self._recalc_totals)
         self.paid_edit.textChanged.connect(self._recalc_totals)
 
-        # -- Actions (one set only: the sale area owns Save/Hold/Cancel) --
+        # -- Actions (one set only: the sale area owns Save/Cancel) --
         layout.addStretch()
 
         # -- All Open Bills summary (UI-only combined totals) --
@@ -5483,12 +5455,6 @@ class _SalePanel(QWidget):
         combined_layout.addWidget(self._combined_line1)
         combined_layout.addWidget(self._combined_line2)
         layout.addWidget(self._combined_box)
-
-        hold_btn = QPushButton("Hold Bill")
-        hold_btn.setStyleSheet(_BTN_ORANGE)
-        hold_btn.setFixedSize(102, _ACTION_BUTTON_HEIGHT)
-        hold_btn.clicked.connect(self._on_hold)
-        layout.addWidget(hold_btn)
 
         save_btn = QPushButton("Save Sale")
         save_btn.setStyleSheet(_BTN_SAVE)
@@ -6242,7 +6208,6 @@ class _SalePanel(QWidget):
             "dr_amount": getattr(self, "_dr_amount", 0.0),
             "applied_cn_settlements": list(getattr(self, "_applied_cn_settlements", []) or []),
             "invoice": self._invoice,
-            "hold_bill_id": self._hold_bill_id,
             "original_batch_qty": dict(self._original_batch_qty),
             "rows": [
                 {
@@ -6267,13 +6232,11 @@ class _SalePanel(QWidget):
     def load_draft_state(self, state: dict):
         """Adopt a draft snapshot (used by the review popup to load the bill)."""
         self._invoice = state.get("invoice")
-        self._hold_bill_id = state.get("hold_bill_id")
         # A newly loaded workspace is committable: clear the previous
-        # double-submit lock and saved/held flags so sequential multi-bill
+        # double-submit lock and saved flag so sequential multi-bill
         # saves cannot be swallowed by the prior bill's lock.
         self._commit_locked = False
         self._saved = False
-        self._held = False
         self._cn_amount = float(state.get("cn_amount") or 0.0)
         self._dr_amount = float(state.get("dr_amount") or 0.0)
         self._applied_cn_settlements = list(state.get("applied_cn_settlements") or [])
@@ -6374,153 +6337,6 @@ class _SalePanel(QWidget):
     def was_saved(self) -> bool:
         return self._saved
 
-    # ------------------------------------------------------------------
-    # Hold Bill
-    # ------------------------------------------------------------------
-
-    def _on_hold(self):
-        self._commit_table_edits()
-        if not self._item_rows:
-            QMessageBox.warning(self, "Hold Bill", "No items to hold. Add items first.")
-            return
-
-        cid = self.customer_combo.currentData()
-        patient_name = self.patient_name_edit.text().strip()
-        did = self.doctor_combo.currentData()
-
-        self._recalc_totals()
-        total_amount = _round2(float(_d(sum(r.amount for r in self._item_rows))))
-
-        items_data = []
-        for r in self._item_rows:
-            items_data.append({
-                "item_id": r.item_id,
-                "item_name_snapshot": r.item_name,
-                "batch_no": r.batch_no,
-                "pack_size": r.pack_size,
-                "location": r.location,
-                "expiry": r.expiry,
-                "mrp": r.mrp,
-                "sale_qty": r.sale_qty,
-                "discount_amount": r.discount_amount,
-                "amount": r.amount,
-            })
-
-        user = auth.session.user
-        created_by = user["username"] if user else ""
-
-        try:
-            hold_id = create_hold(
-                customer_id=cid,
-                patient_name=patient_name,
-                doctor_id=did,
-                counter_no="",
-                remarks="",
-                total_amount_preview=total_amount,
-                created_by=created_by,
-                items=items_data,
-            )
-            hold = __import__(
-                "database.hold_bill_dao", fromlist=["get_by_id"]
-            ).get_by_id(hold_id)
-            hold_num = hold["hold_number"] if hold else str(hold_id)
-            QMessageBox.information(
-                self, "Bill Held",
-                f"Bill has been held as {hold_num}.\n"
-                f"Items: {len(self._item_rows)}  |  Amount: {total_amount:.2f}"
-            )
-            self._held = True
-            self.held.emit()
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to hold bill:\n{e}")
-
-    @property
-    def was_held(self) -> bool:
-        return getattr(self, "_held", False)
-
-    def _populate_hold_bill(self, data: dict):
-        """Load items from a held bill into the dialog for resume."""
-        hold = data["hold"]
-        items = data["items"]
-
-        cid = hold.get("customer_id")
-        if cid:
-            idx = self.customer_combo.findData(cid)
-            if idx >= 0:
-                self.customer_combo.setCurrentIndex(idx)
-
-        self.patient_name_edit.setText(hold.get("patient_name", ""))
-
-        did = hold.get("doctor_id")
-        if did:
-            idx = self.doctor_combo.findData(did)
-            if idx >= 0:
-                self.doctor_combo.setCurrentIndex(idx)
-
-        warnings = []
-        for it in items:
-            batch = SalesDAO.get_batch_by_item_and_batch_no(
-                it["item_id"], it["batch_no"]
-            )
-
-            batch_stock = 0.0
-            stock_batch_id = None
-            if batch:
-                stock_batch_id = batch["id"]
-                batch_stock = batch.get("stock_qty", 0.0)
-
-            if stock_batch_id is None:
-                warnings.append(
-                    f"Item '{it.get('item_name_snapshot', '')}' "
-                    f"batch '{it['batch_no']}' â€” batch no longer available."
-                )
-                continue
-
-            if SalesDAO.is_expired(it.get("expiry", "")):
-                warnings.append(
-                    f"Item '{it.get('item_name_snapshot', '')}' "
-                    f"batch '{it['batch_no']}' â€” batch is expired."
-                )
-                continue
-
-            if stock_batch_id and batch_stock < it.get("sale_qty", 0):
-                warnings.append(
-                    f"Item '{it.get('item_name_snapshot', '')}' "
-                    f"batch '{it['batch_no']}' â€” insufficient stock "
-                    f"({batch_stock:.0f} available, {it.get('sale_qty', 0):.0f} needed)."
-                )
-
-            net_rate = float(batch.get("net_rate") or 0.0) if batch else 0.0
-            purchase_rate = float(batch.get("purchase_rate") or 0.0) if batch else 0.0
-            row = _BillItemRow(
-                item_id=it["item_id"],
-                item_name=it.get("item_name_snapshot", ""),
-                stock_batch_id=stock_batch_id,
-                pack_size=it.get("pack_size", ""),
-                location=it.get("location", ""),
-                batch_no=it["batch_no"],
-                expiry=it.get("expiry", ""),
-                mrp=it.get("mrp", 0.0),
-                sale_qty=it.get("sale_qty", 0.0),
-                discount_amount=it.get("discount_amount", 0.0),
-                amount=it.get("amount", 0.0),
-                net_rate=net_rate,
-                purchase_rate=purchase_rate,
-            )
-            self._item_rows.append(row)
-
-        self._refresh_table()
-        self._recalc_totals()
-        self._refresh_draft_availability()
-
-        if warnings:
-            QMessageBox.warning(
-                self, "Resume Warnings",
-                "Some items from the held bill could not be loaded:\n\n"
-                + "\n".join(warnings)
-                + "\n\nPlease review before completing the sale."
-            )
-
 
 class _SaleDialog(QDialog):
     """Modal wrapper around :class:`_SalePanel` (compatibility only).
@@ -6531,8 +6347,7 @@ class _SaleDialog(QDialog):
     """
 
     def __init__(self, parent: QWidget | None = None, *,
-                 invoice: dict | None = None,
-                 hold_bill_data: dict | None = None):
+                 invoice: dict | None = None):
         super().__init__(parent)
         _keep_alive(self)
         self.setWindowTitle("Counter Sale")
@@ -6544,21 +6359,15 @@ class _SaleDialog(QDialog):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        self._panel = _SalePanel(self, invoice=invoice,
-                                 hold_bill_data=hold_bill_data)
+        self._panel = _SalePanel(self, invoice=invoice)
         layout.addWidget(self._panel)
 
         self._panel.saved.connect(self.accept)
-        self._panel.held.connect(self.accept)
         self._panel.cancelled.connect(self.reject)
 
     @property
     def was_saved(self) -> bool:
         return self._panel.was_saved
-
-    @property
-    def was_held(self) -> bool:
-        return self._panel.was_held
 
 
 # ======================================================================
@@ -6693,7 +6502,6 @@ class SalesBillReviewDialog(QDialog):
         # Instead, emit the dialog's own saved signal.
         if not self._is_editing:
             self._panel.saved.connect(self._source_panel.saved.emit)
-            self._panel.held.connect(self._on_popup_held)
         else:
             self._panel.saved.connect(self.saved.emit)
         # Cancel inside the popup means "discard", exactly like Close.
@@ -7219,11 +7027,6 @@ class SalesBillReviewDialog(QDialog):
     # Actions
     # ------------------------------------------------------------------
 
-    def _on_popup_held(self):
-        """Forward a Hold made inside the popup and close it unchanged."""
-        self._source_panel.held.emit()
-        self.reject()
-
     def _on_final_save(self):
         """The only place the sale is actually written.
 
@@ -7506,7 +7309,6 @@ class CounterSalePage(QWidget):
             self._reserved_by_other_open_bills
         )
         self._sale_panel.saved.connect(self._on_sale_saved)
-        self._sale_panel.held.connect(self._on_sale_held)
         self._sale_panel.cancelled.connect(self._on_sale_cancelled)
         self._history_splitter = QSplitter(Qt.Vertical)
         self._history_splitter.setHandleWidth(6)
@@ -9161,21 +8963,20 @@ class CounterSalePage(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "Print Sale", f"Failed to preview/print A6 bill:\n{exc}")
 
-    def _open_sale_dialog(self, invoice: dict | None = None,
-                          hold_bill_data: dict | None = None):
+    def _open_sale_dialog(self, invoice: dict | None = None):
         """Backwards-compatible entry point â€” the sale area is inline now.
 
         Kept so existing callers keep working; no dialog is opened and no
         transaction logic is duplicated.
         """
-        # Resuming a held bill must never silently discard the active
+        # Editing an invoice must never silently discard the active
         # multi-bill draft.  If the active workspace holds unsaved items,
-        # keep it and open the held bill in a fresh draft slot instead.
+        # keep it and open the invoice in a fresh draft slot instead.
         try:
             active_has_rows = bool(self._sale_panel.draft_state().get("rows"))
         except Exception:
             active_has_rows = False
-        if (invoice is not None or hold_bill_data is not None) and active_has_rows:
+        if invoice is not None and active_has_rows:
             try:
                 self._store_active_open_bill()
             except Exception:
@@ -9188,8 +8989,6 @@ class CounterSalePage(QWidget):
                 pass
         if invoice is not None:
             self._sale_panel.load_invoice(invoice)
-        elif hold_bill_data is not None:
-            self._sale_panel.load_hold(hold_bill_data)
         else:
             self._sale_panel.reset_for_new()
             self._assign_new_provisional_bill_no()
@@ -9198,16 +8997,6 @@ class CounterSalePage(QWidget):
         self._refresh_open_bill_cards()
         self._refresh_combined_summary()
         self.focus_entry()
-
-    def open_sale_dialog_with_hold(self, hold_bill_data: dict):
-        """Load a held bill into the inline sale area (called from HoldBillPage).
-
-        The resumed bill appears in the same Region B position as any new
-        sale; Hold/Resume behaviour itself is unchanged.
-        """
-        self._open_sale_dialog(hold_bill_data=hold_bill_data)
-        self.raise_()
-        self.activateWindow()
 
     # ------------------------------------------------------------------
     # Inline sale-area lifecycle
@@ -9238,13 +9027,6 @@ class CounterSalePage(QWidget):
         self._refresh_open_bill_cards()
         self._refresh_combined_summary()
         self.focus_entry()
-
-    def _on_sale_held(self):
-        # Holding persists only the selected draft through the established
-        # hold DAO; other open workspaces remain in memory unchanged.
-        self._editing_invoice_id = None
-        self._refresh_history()
-        self._remove_active_open_bill()
 
     def _on_sale_cancelled(self):
         self._cancel_active_open_bill()

@@ -10,7 +10,7 @@ Covers the layout fix only:
   * adding items / history rows does not move the entry region
   * resizing preserves the region order
   * New Sale resets the inline form and focuses Item Name
-  * existing buttons and the Hold/Resume path still work
+  * existing buttons remain intact (Hold Bill removed)
   * the existing save wiring (SalesDAO.insert_invoice) is unchanged
 
 GUI tests are skipped only when PySide6 is unavailable.
@@ -305,30 +305,9 @@ class CounterSaleLayoutTests(unittest.TestCase):
     def test_11_existing_buttons_remain(self):
         texts = [b.text() for b in self.page.findChildren(QPushButton)]
         for required in ("New Sale", "Edit", "Delete", "Print / PDF",
-                         "Save Sale", "Hold Bill", "Cancel", "+ Add"):
+                         "Save Sale", "Cancel", "+ Add"):
             self.assertIn(required, texts)
-
-    # -- Hold / Resume ------------------------------------------------
-    def test_12_hold_resume_loads_into_inline_sale_area(self):
-        from database.hold_bill_dao import create_hold, get_by_id
-
-        hold_id = create_hold(
-            patient_name="Resume Patient",
-            total_amount_preview=100.0,
-            created_by="admin",
-            items=[],
-        )
-        hold = get_by_id(hold_id)
-        before = self._y(self.entry)
-
-        self.page.open_sale_dialog_with_hold({"hold": hold, "items": []})
-        QApplication.processEvents()
-
-        self.assertEqual(self.panel._hold_bill_id, hold_id)
-        self.assertEqual(self.panel.patient_name_edit.text(), "Resume Patient")
-        self.assertEqual(self._y(self.entry), before,
-                         "resumed hold must appear in the same Region B position")
-        self._assert_region_order()
+        self.assertNotIn("Hold Bill", texts)
 
     # -- transaction wiring unchanged --------------------------------
     def test_13_save_wiring_still_calls_sales_dao(self):
@@ -409,7 +388,7 @@ class CounterSaleLayoutTests(unittest.TestCase):
         footer_bottom = self._y(self.totals) + self.totals.height()
         self.assertLessEqual(footer_bottom, self.page.height())
         texts = [b.text() for b in self.totals.findChildren(QPushButton)]
-        self.assertEqual(texts, ["Hold Bill", "Save Sale", "Cancel"])
+        self.assertEqual(texts, ["Save Sale", "Cancel"])
 
     def test_16_bill_row_and_delete_action_are_table_aligned(self):
         self.panel._item_rows.append(_make_row(1))
@@ -889,7 +868,7 @@ class CounterSaleFooterSizingTests(unittest.TestCase):
     def test_06_action_buttons_share_one_height_and_stay_right(self):
         buttons = self.footer.findChildren(QPushButton)
         self.assertEqual([b.text() for b in buttons],
-                         ["Hold Bill", "Save Sale", "Cancel"])
+                         ["Save Sale", "Cancel"])
         for button in buttons:
             with self.subTest(button=button.text()):
                 self.assertEqual(button.height(), _ACTION_BUTTON_HEIGHT)

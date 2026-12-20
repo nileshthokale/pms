@@ -65,7 +65,6 @@ from database.drug_dao import DrugDAO
 from database.supplier_dao import SupplierDAO
 from database.purchase_dao import PurchaseDAO
 from database.stock_dao import StockDAO
-from database.hold_bill_dao import ensure_hold_tables
 from database.account_roles import ensure_system_ledgers
 from database import auth, financial_year
 
@@ -78,7 +77,6 @@ _TABLES = [
     "credit_note_items", "credit_notes",
     "sales_invoice_items", "sales_invoices",
     "purchase_invoice_items", "purchase_invoices",
-    "hold_bill_items", "hold_bills",
     "stock_batches", "item_ingredients", "items",
     "doctors", "customers", "suppliers", "drugs", "units", "companies",
 ]
@@ -97,7 +95,6 @@ class _DBBase(unittest.TestCase):
             os.remove(_DB_PATH)
         os.environ["PHARMACY_DB"] = _DB_PATH
         init_database()
-        ensure_hold_tables()
         auth.ensure_auth_schema()
         financial_year.ensure_default_financial_year()
         if auth.user_count() == 0:
@@ -678,11 +675,6 @@ class TestHoldValidation(_DBBase):
         self.panel.deleteLater()
         QApplication.processEvents()
 
-    def test_40_hold_needs_items(self):
-        self.panel._on_hold()
-        QApplication.processEvents()
-        QMessageBox.warning.assert_called()
-
 
 @GUI
 class TestArchitecture(_DBBase):
@@ -958,27 +950,6 @@ class TestHoldResume(_DBBase):
         self.page.hide()
         self.page.deleteLater()
         QApplication.processEvents()
-
-    def test_54_hold_works(self):
-        p = self.page._sale_panel
-        p._item_rows.append(_make_bill_row(1))
-        p._refresh_table()
-        p._on_hold()
-        QApplication.processEvents()
-        QMessageBox.information.assert_called()
-
-    def test_55_resume_loads(self):
-        from database.hold_bill_dao import create_hold, get_by_id
-        hid = create_hold(
-            patient_name="ResumedP", total_amount_preview=100.0,
-            created_by="admin", items=[],
-        )
-        hold = get_by_id(hid)
-        self.page.open_sale_dialog_with_hold({"hold": hold, "items": []})
-        QApplication.processEvents()
-        self.assertEqual(self.page._sale_panel._hold_bill_id, hid)
-        self.assertEqual(
-            self.page._sale_panel.patient_name_edit.text(), "ResumedP")
 
 
 if __name__ == "__main__":
