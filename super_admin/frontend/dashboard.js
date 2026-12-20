@@ -882,6 +882,10 @@ function renderUnifiedDevicesTable(data) {
       }, 'secondary small-btn'));
 
       const menuItems = [
+        ...(m.status === 'pending' ? [{
+          label: 'Approve Mobile',
+          onClick: () => confirmAction('mobile-devices', m.mobile_id, true, { label: m.device_name || m.mobile_id, action: 'approve' }),
+        }] : []),
         { label: 'Location History', onClick: () => openInspectLicense(m.license_id, 'location', { mobileId: m.mobile_id }) },
         { label: 'Bill Share Log', onClick: () => openInspectLicense(m.license_id, 'shares', { mobileId: m.mobile_id }) },
       ];
@@ -1662,6 +1666,11 @@ function renderMobileCard(m, lic, refTime) {
   leftActs.style.display = 'flex';
   leftActs.style.gap = '8px';
   leftActs.style.flexWrap = 'wrap';
+  if (m.status === 'pending') {
+    leftActs.append(
+      button('Approve Mobile', () => confirmAction('mobile-devices', m.mobile_id, true, { label: m.device_name || m.mobile_id, action: 'approve' }), 'primary small-btn')
+    );
+  }
   if (m.last_lat != null && m.last_lng != null) {
     leftActs.append(mapsAnchor(m.last_lat, m.last_lng, 'Open in Maps'));
   }
@@ -1848,8 +1857,15 @@ async function refresh() {
 // EXISTING MODALS & SECURE MUTATION HANDLERS (AUTH + CSRF + CONFIRM)
 // =========================================================================
 function confirmAction(kind, id, reactivate, meta = null) {
-  pending = { kind, id, action: reactivate ? 'reactivate' : 'revoke', meta };
-  if (kind === 'mobile-devices') {
+  const action = kind === 'mobile-devices'
+    ? (meta?.action === 'approve' || reactivate ? 'approve' : 'revoke')
+    : (reactivate ? 'reactivate' : 'revoke');
+  pending = { kind, id, action, meta };
+  if (kind === 'mobile-devices' && action === 'approve') {
+    el('action-title').textContent = 'Approve Mobile Device';
+    el('action-device').textContent = meta?.label ? `${meta.label} · ${id}` : id;
+    el('action-description').textContent = 'Approves this pending owner phone immediately without waiting for desktop popup. Respects the 2-mobile limit per license.';
+  } else if (kind === 'mobile-devices') {
     el('action-title').textContent = 'Revoke Mobile Device';
     el('action-device').textContent = meta?.label ? `${meta.label} · ${id}` : id;
     el('action-description').textContent = 'Immediately terminates this mobile session on its next API request. Re-connecting requires fresh desktop approval.';
@@ -1863,7 +1879,7 @@ function confirmAction(kind, id, reactivate, meta = null) {
   el('reason').value = '';
   el('confirm').checked = false;
   el('action-error').textContent = '';
-  el('apply').className = reactivate ? 'primary' : 'danger';
+  el('apply').className = (action === 'reactivate' || action === 'approve') ? 'primary' : 'danger';
   el('confirmation').showModal();
   el('reason').focus();
 }

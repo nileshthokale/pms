@@ -1233,6 +1233,76 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             ],
         }
 
+    @router.post("/admin/mobile-devices/{mobile_id}/approve")
+    def approve_mobile_device(
+        mobile_id: uuid.UUID,
+        body: MobileDeviceAction,
+        request: Request,
+        auth=Depends(admin),
+        session: Session = Depends(db),
+    ):
+        if str(body.confirmed_mobile_id) != str(mobile_id):
+            raise HTTPException(400, "Mobile device confirmation does not match")
+        mobile = session.scalar(select(MobileDevice).where(MobileDevice.id == str(mobile_id)).with_for_update())
+        if not mobile:
+            raise HTTPException(404, "Mobile device not found")
+        lic = session.scalar(select(License).where(License.id == mobile.license_id).with_for_update())
+        now = clock()
+        if not lic or lic.status != "ACTIVE":
+            raise HTTPException(409, "Cannot approve mobile for an inactive or disabled license")
+        if utc(lic.expires_at) <= now:
+            raise HTTPException(409, "Renew the expired license before approving a mobile device")
+        if mobile.status == "revoked":
+            raise HTTPException(409, "Revoked mobile device cannot be approved; ask owner to reconnect")
+        if mobile.status == "approved":
+            return {
+                "mobile_id": mobile.id,
+                "license_id": mobile.license_id,
+                "status": mobile.status,
+                "approved_at": utc(mobile.approved_at).isoformat() if mobile.approved_at else None,
+                "message": "Mobile device is already approved.",
+            }
+        approved_count = (
+            session.scalar(
+                select(func.count())
+                .select_from(MobileDevice)
+                .where(MobileDevice.license_id == lic.id, MobileDevice.status == "approved")
+            )
+            or 0
+        )
+        if approved_count >= settings.owner_mobile_limit:
+            raise HTTPException(
+                409,
+                f"Mobile device limit reached ({approved_count}/{settings.owner_mobile_limit})",
+            )
+
+        mobile.status = "approved"
+        mobile.status_reason = f"Approved by Super Admin: {body.reason}"
+        mobile.approved_at = now
+        mobile.approved_by_device_id = None
+        mobile.revoked_at = None
+        audit(session, "mobile_device_approved", auth[0].username, mobile.id, body.reason)
+        session.add(
+            OwnerAuditLog(
+                id=str(uuid.uuid4()),
+                license_id=mobile.license_id,
+                mobile_device_id=mobile.id,
+                event="mobile_approved_by_admin",
+                actor=auth[0].username,
+                detail=body.reason,
+                ip_address=request_ip(request),
+                created_at=now,
+            )
+        )
+        session.commit()
+        return {
+            "mobile_id": mobile.id,
+            "license_id": mobile.license_id,
+            "status": mobile.status,
+            "approved_at": utc(now).isoformat(),
+            "message": "Mobile device approved. Owner mobile access granted.",
+        }
+
     @router.post("/admin/mobile-devices/{mobile_id}/revoke")
     def revoke_mobile_device(
         mobile_id: uuid.UUID,

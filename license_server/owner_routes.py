@@ -278,6 +278,7 @@ def _serialize_mobile_for_desktop(mobile: MobileDevice, *, revoked_fingerprint: 
         "app_version": getattr(mobile, "app_version", "") or "",
         "status": mobile.status,
         "status_reason": mobile.status_reason,
+        "connect_count": int(getattr(mobile, "connect_count", 1) or 1),
         "revoked_fingerprint": bool(revoked_fingerprint),
         "created_at": utc(mobile.created_at).isoformat(),
         "approved_at": utc(mobile.approved_at).isoformat() if mobile.approved_at else None,

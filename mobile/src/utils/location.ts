@@ -195,9 +195,34 @@ export type NativeLocationRequestOutcome =
 export async function requestAndCaptureForegroundLocation(
   adapter: LocationAdapter = defaultLocationAdapter
 ): Promise<NativeLocationRequestOutcome> {
-  const initialPerm = await adapter.checkPermission();
+  let initialPerm: LocationPermissionState = 'prompt';
+  try {
+    initialPerm = await adapter.checkPermission();
+  } catch (err) {
+    if (err instanceof LocationAccessError && err.reason === 'denied') {
+      return { status: 'denied', permanentlyDenied: false };
+    }
+    return { status: 'gps_off', permanentlyDenied: false };
+  }
+
   if (initialPerm !== 'granted') {
-    const reqPerm = await adapter.requestPermission();
+    let reqPerm: LocationPermissionState;
+    try {
+      reqPerm = await adapter.requestPermission();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (
+        (err instanceof LocationAccessError && err.reason === 'denied') ||
+        msg.includes('denied') ||
+        msg.includes('permission')
+      ) {
+        return {
+          status: 'denied',
+          permanentlyDenied: initialPerm === 'denied',
+        };
+      }
+      return { status: 'gps_off', permanentlyDenied: false };
+    }
     if (reqPerm === 'denied' || (adapter.isNativePlatform() && reqPerm !== 'granted')) {
       return {
         status: 'denied',

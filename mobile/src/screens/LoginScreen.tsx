@@ -3,7 +3,7 @@ import type React from 'react';
 import { Eye, EyeOff, KeyRound, ShieldCheck, Smartphone } from 'lucide-react';
 import type { ConnectResponse, Lang } from '../types';
 import { t } from '../i18n/translations';
-import { ApiError, connectOwnerPhone } from '../services/api';
+import { ApiError, connectOwnerPhone, formatHttpErrorMessage } from '../services/api';
 import { getDeviceTraits } from '../utils/deviceInfo';
 import { detectDeviceDefaults } from '../utils/format';
 import {
@@ -30,11 +30,15 @@ export async function connectWithNativePermission(params: {
     params.locationAdapter || defaultLocationAdapter
   );
   if (loc.status !== 'granted') {
+    const toastMessage =
+      loc.status === 'gps_off'
+        ? strings.locationGpsOffToast
+        : loc.permanentlyDenied
+          ? strings.locationSettingsToast
+          : strings.locationRequiredToast;
     return {
       ok: false,
-      toastMessage: loc.permanentlyDenied
-        ? strings.locationSettingsToast
-        : strings.locationRequiredToast,
+      toastMessage,
     };
   }
 
@@ -63,12 +67,16 @@ interface LoginScreenProps {
   lang: Lang;
   onChangeLang: (lang: Lang) => void;
   onConnected: (resp: ConnectResponse, deviceName: string) => void;
+  sessionNotice?: string | null;
+  onDismissNotice?: () => void;
 }
 
 export function LoginScreen({
   lang,
   onChangeLang,
   onConnected,
+  sessionNotice,
+  onDismissNotice,
 }: LoginScreenProps) {
   const strings = t(lang);
   const defaults = detectDeviceDefaults();
@@ -90,6 +98,7 @@ export function LoginScreen({
     const finalDeviceName = deviceName.trim() || defaults.deviceName;
     setSubmitting(true);
     setErrorMsg(null);
+    onDismissNotice?.();
 
     try {
       const result = await connectWithNativePermission({
@@ -106,12 +115,13 @@ export function LoginScreen({
       setLicenseKey('');
       onConnected(result.response, finalDeviceName);
     } catch (err) {
-      // Clear even if auth failed on invalid/revoked key? Better keep typed value on network error only,
-      // or clear on 401/403. Keep only on transient network error so owner can retry without re-pasting.
+      // Never swallow server or unexpected errors behind generic "Could not load data".
       if (err instanceof ApiError) {
-        setErrorMsg(err.message);
+        setErrorMsg(formatHttpErrorMessage(err));
+      } else if (err instanceof Error && err.message.trim()) {
+        setErrorMsg(err.message.trim());
       } else {
-        setErrorMsg(strings.loadErrorTitle);
+        setErrorMsg(strings.connectFailedGeneric);
       }
     } finally {
       setSubmitting(false);
@@ -172,9 +182,9 @@ export function LoginScreen({
           style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
           autoComplete="off"
         >
-          {errorMsg && (
+          {(errorMsg || sessionNotice) && (
             <div className="banner error" role="alert">
-              <span>{errorMsg}</span>
+              <span>{errorMsg || sessionNotice}</span>
             </div>
           )}
 
@@ -193,7 +203,11 @@ export function LoginScreen({
                 style={{ width: '100%', paddingRight: 46 }}
                 placeholder={strings.licenseKeyPlaceholder}
                 value={licenseKey}
-                onChange={(e) => setLicenseKey(e.target.value)}
+                onChange={(e) => {
+                  setLicenseKey(e.target.value);
+                  if (errorMsg) setErrorMsg(null);
+                  if (sessionNotice) onDismissNotice?.();
+                }}
                 autoComplete="off"
                 autoCorrect="off"
                 autoCapitalize="off"

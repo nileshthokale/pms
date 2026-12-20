@@ -337,6 +337,7 @@ class LicenseController(QObject):
         self._mobile_poll_worker = None
         self._mobile_action_workers = []
         self._seen_pending_mobile_ids = set()
+        self._last_mobile_poll_result = None
         self._pending_mobile_dialog = None
         self.decision = None
         self._shutting_down = False
@@ -435,6 +436,14 @@ class LicenseController(QObject):
             self.validation_updated.emit(decision)
         except Exception:
             pass
+        if (
+            decision is not None
+            and decision.allowed
+            and self.window is not None
+            and self._last_mobile_poll_result is None
+            and self._can_run_mobile_network()
+        ):
+            self.poll_pending_mobiles()
 
     def _present(self):
         if not self.decision:
@@ -554,6 +563,8 @@ class LicenseController(QObject):
             worker.deleteLater()
 
     def _on_mobile_polled(self, result):
+        if isinstance(result, dict):
+            self._last_mobile_poll_result = result
         try:
             self.mobile_devices_updated.emit(result)
         except Exception:
@@ -566,13 +577,26 @@ class LicenseController(QObject):
             or not result.get("ok")
         ):
             return
+        pending_items = list(result.get("pending") or [])
+        active_keys = {
+            (str(it.get("id") or it.get("device_id") or "").strip(), int(it.get("connect_count") or 1))
+            for it in pending_items
+            if str(it.get("id") or it.get("device_id") or "").strip()
+        }
+        # Prune pending keys no longer pending so subsequent reconnects pop up reliably.
+        self._seen_pending_mobile_ids = {
+            entry
+            for entry in self._seen_pending_mobile_ids
+            if isinstance(entry, tuple) and entry in active_keys
+        }
         if self._pending_mobile_dialog is not None and self._pending_mobile_dialog.isVisible():
             return
-        for item in result.get("pending") or []:
+        for item in pending_items:
             mobile_id = str(item.get("id") or item.get("device_id") or "").strip()
-            if not mobile_id or mobile_id in self._seen_pending_mobile_ids:
+            seen_key = (mobile_id, int(item.get("connect_count") or 1))
+            if not mobile_id or seen_key in self._seen_pending_mobile_ids:
                 continue
-            self._seen_pending_mobile_ids.add(mobile_id)
+            self._seen_pending_mobile_ids.add(seen_key)
             dlg = MobileApprovalDialog(item, parent=self.window)
             dlg.decision_made.connect(self._on_popup_mobile_decision)
             dlg.finished.connect(self._on_popup_dialog_closed)

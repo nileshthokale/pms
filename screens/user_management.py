@@ -475,6 +475,12 @@ class LicenseValidityPanel(QWidget):
         mob_status_row.addWidget(self._mobile_limit_label)
         mob_layout.addLayout(mob_status_row)
 
+        self._mobile_poll_status_label = QLabel("")
+        self._mobile_poll_status_label.setWordWrap(True)
+        self._mobile_poll_status_label.setStyleSheet(f"font-size: 11px; color: {p['text_dim']};")
+        self._mobile_poll_status_label.setVisible(False)
+        mob_layout.addWidget(self._mobile_poll_status_label)
+
         self._mobile_devices_table = QTableWidget(0, 5)
         self._mobile_devices_table.setHorizontalHeaderLabels(
             ["Device", "Model / Platform", "Status", "Last Seen", "Actions"]
@@ -650,6 +656,9 @@ class LicenseValidityPanel(QWidget):
             else "Enable Mobile app sync first to upload a read-only summary."
         )
         self._update_mobile_status_label(settings)
+        ctrl = get_active_controller()
+        if ctrl is not None and getattr(ctrl, "_last_mobile_poll_result", None):
+            self._on_mobile_devices_updated(ctrl._last_mobile_poll_result)
 
     def _update_mobile_status_label(self, settings: dict):
         p = palette()
@@ -690,6 +699,9 @@ class LicenseValidityPanel(QWidget):
             else "Enable Mobile app sync first to upload a read-only summary."
         )
         self._update_mobile_status_label(settings)
+        ctrl = get_active_controller()
+        if ctrl is not None and getattr(ctrl, "_last_mobile_poll_result", None):
+            self._on_mobile_devices_updated(ctrl._last_mobile_poll_result)
         if checked:
             ctrl = get_active_controller()
             if (
@@ -698,6 +710,7 @@ class LicenseValidityPanel(QWidget):
                 and hasattr(ctrl, "_can_run_mobile_network")
                 and ctrl._can_run_mobile_network()
             ):
+                ctrl.poll_pending_mobiles()
                 ctrl.trigger_mobile_sync()
 
     def _start_local_thread(self, thread):
@@ -758,6 +771,14 @@ class LicenseValidityPanel(QWidget):
             started = ctrl.poll_pending_mobiles()
             if not started:
                 self._mobile_refresh_btn.setEnabled(True)
+                p = palette()
+                self._mobile_poll_status_label.setText(
+                    "Mobile poll paused: active desktop license authorization is required."
+                )
+                self._mobile_poll_status_label.setStyleSheet(
+                    f"font-size: 11px; color: {p['text_dim']};"
+                )
+                self._mobile_poll_status_label.setVisible(True)
         else:
             sync = self._get_mobile_sync(create_client=True)
             if sync is None:
@@ -771,16 +792,40 @@ class LicenseValidityPanel(QWidget):
         self._mobile_refresh_btn.setEnabled(True)
         if not isinstance(result, dict):
             return
+        p = palette()
         if not result.get("ok"):
             err = str(result.get("error") or "Could not fetch mobile devices.")
-            self._mobile_empty_label.setText(f"Mobile device check: {err}")
-            self._mobile_empty_label.setVisible(True)
+            self._mobile_poll_status_label.setText(f"Mobile poll error: {err}")
+            self._mobile_poll_status_label.setStyleSheet(
+                f"font-size: 11px; color: {p['danger']};"
+            )
+            self._mobile_poll_status_label.setVisible(True)
+            if self._mobile_devices_table.rowCount() == 0:
+                self._mobile_empty_label.setText(f"Mobile device check: {err}")
+                self._mobile_empty_label.setVisible(True)
             return
 
         pending = list(result.get("pending") or [])
         approved = list(result.get("approved") or [])
         limit = int(result.get("mobile_limit") or 0)
         approved_count = int(result.get("approved_count") or len(approved))
+        import datetime
+        checked_at = datetime.datetime.now().strftime("%I:%M %p")
+        if pending:
+            self._mobile_poll_status_label.setText(
+                f"{len(pending)} pending mobile approval request(s) · Checked {checked_at}"
+            )
+            self._mobile_poll_status_label.setStyleSheet(
+                f"font-size: 11px; font-weight: 600; color: {p['accent']};"
+            )
+        else:
+            self._mobile_poll_status_label.setText(
+                f"No pending mobile requests · Checked {checked_at}"
+            )
+            self._mobile_poll_status_label.setStyleSheet(
+                f"font-size: 11px; color: {p['text_dim']};"
+            )
+        self._mobile_poll_status_label.setVisible(True)
         if limit > 0:
             self._mobile_limit_label.setText(
                 f"Connected mobiles: {approved_count} / {limit}"

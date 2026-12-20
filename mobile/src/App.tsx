@@ -4,6 +4,7 @@ import { ArrowDown, Clock, RefreshCw } from 'lucide-react';
 import { AUTO_REFRESH_INTERVAL_MS, LIST_PAGE_SIZE } from './config';
 import {
   ApiError,
+  formatHttpErrorMessage,
   getOwnerBills,
   getOwnerOutstanding,
   getOwnerStatus,
@@ -35,7 +36,6 @@ import { t } from './i18n/translations';
 import { formatRelativeAge } from './utils/format';
 import {
   clearAuthAndCache,
-  clearEndpointCaches,
   getStoredDeviceMeta,
   getStoredLang,
   getStoredToken,
@@ -48,14 +48,13 @@ import { usePullToRefresh } from './hooks/usePullToRefresh';
 import { BottomNav } from './components/BottomNav';
 import { LoginScreen } from './screens/LoginScreen';
 import { PendingScreen } from './screens/PendingScreen';
-import { RevokedScreen } from './screens/RevokedScreen';
 import { HomeScreen } from './screens/HomeScreen';
 import { StockScreen } from './screens/StockScreen';
 import { UdhariScreen } from './screens/UdhariScreen';
 import { BillsScreen } from './screens/BillsScreen';
 import { MoreScreen } from './screens/MoreScreen';
 
-type AuthView = 'login' | 'checking' | 'pending' | 'approved' | 'revoked';
+type AuthView = 'login' | 'checking' | 'pending' | 'approved';
 
 interface ResourceState<T> {
   data: T | null;
@@ -108,10 +107,7 @@ export function App() {
     return 'checking';
   });
 
-  const [revokedInfo, setRevokedInfo] = useState<{
-    reason: string | null;
-    isExpired: boolean;
-  }>({ reason: null, isExpired: false });
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<TabKey>('home');
 
@@ -173,12 +169,14 @@ export function App() {
     setActiveTab('home');
   }, []);
 
-  const triggerRevoked = useCallback(
-    (reason: string | null, isExpired = false) => {
-      clearEndpointCaches();
+  const clearSessionToLogin = useCallback(
+    (notice?: string | null) => {
+      clearAuthAndCache();
+      setToken(null);
+      setDeviceMeta(null);
       resetAllDataState();
-      setRevokedInfo({ reason, isExpired });
-      setAuthView('revoked');
+      setSessionNotice(notice && notice.trim() ? notice.trim() : null);
+      setAuthView('login');
     },
     [resetAllDataState]
   );
@@ -186,12 +184,12 @@ export function App() {
   const handleApiError = useCallback(
     (err: unknown): boolean => {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        triggerRevoked(err.message, err.kind === 'expired');
+        clearSessionToLogin(formatHttpErrorMessage(err));
         return true;
       }
       return false;
     },
-    [triggerRevoked]
+    [clearSessionToLogin]
   );
 
   // Verify stored token on boot
@@ -207,6 +205,10 @@ export function App() {
         if (cancelled) return;
         const resolvedStatus =
           st.status === 'approved' || st.status === 'revoked' ? st.status : 'pending';
+        if (!st.license_valid || resolvedStatus === 'revoked') {
+          clearSessionToLogin(st.reason || strings.sessionResetNotice);
+          return;
+        }
         updateStoredDeviceMeta({
           device_id: st.device_id,
           device_name: st.device_name,
@@ -220,15 +222,9 @@ export function App() {
           status: resolvedStatus,
         }));
 
-        if (!st.license_valid) {
-          triggerRevoked(
-            st.reason || null,
-            (st.license_status || '').toUpperCase() === 'EXPIRED'
-          );
-        } else if (st.status === 'approved') {
+        if (resolvedStatus === 'approved') {
+          setSessionNotice(null);
           setAuthView('approved');
-        } else if (st.status === 'revoked') {
-          triggerRevoked(st.reason || null, false);
         } else {
           setAuthView('pending');
         }
@@ -236,17 +232,17 @@ export function App() {
       .catch((err) => {
         if (cancelled) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          triggerRevoked(err.message, err.kind === 'expired');
+          clearSessionToLogin(formatHttpErrorMessage(err));
           return;
         }
-        // If no summary cache was loaded yet, fall back to pending screen so user sees Retry/Cancel controls
+        // Keep cached Home if already approved; otherwise let PendingScreen display Retry / Cancel
         setAuthView((curr) => (curr === 'checking' ? 'pending' : curr));
       });
 
     return () => {
       cancelled = true;
     };
-  }, [token, triggerRevoked]);
+  }, [token, clearSessionToLogin, strings.sessionResetNotice]);
 
   // Debounce searches
   useEffect(() => {
@@ -295,11 +291,16 @@ export function App() {
         return {
           ...prev,
           loading: false,
-          error: err instanceof Error ? err.message : strings.loadErrorTitle,
+          error:
+            err instanceof ApiError
+              ? formatHttpErrorMessage(err)
+              : err instanceof Error
+                ? err.message
+                : strings.connectFailedGeneric,
         };
       });
     }
-  }, [token, handleApiError, strings.loadErrorTitle]);
+  }, [token, handleApiError, strings.connectFailedGeneric]);
 
   const loadStock = useCallback(async (offset = 0, append = false) => {
     if (!token) return;
@@ -358,7 +359,12 @@ export function App() {
           return {
             ...prev,
             loading: false,
-            error: err instanceof Error ? err.message : strings.loadErrorTitle,
+            error:
+              err instanceof ApiError
+                ? formatHttpErrorMessage(err)
+                : err instanceof Error
+                  ? err.message
+                  : strings.connectFailedGeneric,
           };
         });
       }
@@ -367,7 +373,7 @@ export function App() {
         setStockLoadingMore(false);
       }
     }
-  }, [token, debouncedStockSearch, stockFilter, handleApiError, strings.loadErrorTitle]);
+  }, [token, debouncedStockSearch, stockFilter, handleApiError, strings.connectFailedGeneric]);
 
   const loadMoreStock = useCallback(() => {
     if (stockLoadingMore || stockState.loading) return;
@@ -407,11 +413,16 @@ export function App() {
         return {
           ...prev,
           loading: false,
-          error: err instanceof Error ? err.message : strings.loadErrorTitle,
+          error:
+            err instanceof ApiError
+              ? formatHttpErrorMessage(err)
+              : err instanceof Error
+                ? err.message
+                : strings.connectFailedGeneric,
         };
       });
     }
-  }, [token, debouncedUdhariSearch, handleApiError, strings.loadErrorTitle]);
+  }, [token, debouncedUdhariSearch, handleApiError, strings.connectFailedGeneric]);
 
   const loadBills = useCallback(async (offset = 0, append = false) => {
     if (!token) return;
@@ -470,7 +481,12 @@ export function App() {
           return {
             ...prev,
             loading: false,
-            error: err instanceof Error ? err.message : strings.loadErrorTitle,
+            error:
+              err instanceof ApiError
+                ? formatHttpErrorMessage(err)
+                : err instanceof Error
+                  ? err.message
+                  : strings.connectFailedGeneric,
           };
         });
       }
@@ -479,7 +495,7 @@ export function App() {
         setBillsLoadingMore(false);
       }
     }
-  }, [token, debouncedBillsSearch, billsSaleType, handleApiError, strings.loadErrorTitle]);
+  }, [token, debouncedBillsSearch, billsSaleType, handleApiError, strings.connectFailedGeneric]);
 
   const loadMoreBills = useCallback(() => {
     if (billsLoadingMore || billsState.loading) return;
@@ -579,10 +595,7 @@ export function App() {
         try {
           const st = await getOwnerStatus(token);
           if (!st.license_valid || st.status === 'revoked') {
-            triggerRevoked(
-              st.reason || null,
-              (st.license_status || '').toUpperCase() === 'EXPIRED'
-            );
+            clearSessionToLogin(st.reason || strings.sessionResetNotice);
             return;
           }
         } catch (err) {
@@ -604,8 +617,9 @@ export function App() {
       loadStock,
       loadUdhari,
       loadBills,
-      triggerRevoked,
+      clearSessionToLogin,
       handleApiError,
+      strings.sessionResetNotice,
     ]
   );
 
@@ -700,8 +714,13 @@ export function App() {
 
   // Auth transitions
   const handleConnected = (resp: ConnectResponse, usedDeviceName: string) => {
+    setSessionNotice(null);
     const resolvedStatus =
       resp.status === 'approved' || resp.status === 'revoked' ? resp.status : 'pending';
+    if (resolvedStatus === 'revoked') {
+      clearSessionToLogin(resp.message || strings.sessionResetNotice);
+      return;
+    }
     const meta: StoredDeviceMeta = {
       device_id: resp.device_id,
       device_name: usedDeviceName,
@@ -713,8 +732,6 @@ export function App() {
     setDeviceMeta(meta);
     if (resp.status === 'approved') {
       setAuthView('approved');
-    } else if (resp.status === 'revoked') {
-      triggerRevoked(resp.message || null, false);
     } else {
       setAuthView('pending');
     }
@@ -737,14 +754,9 @@ export function App() {
     if (currentToken) {
       await logoutOwnerPhone(currentToken);
     }
-    clearAuthAndCache();
     setLocationReady(true);
     setLocationToast(null);
-    setToken(null);
-    setDeviceMeta(null);
-    resetAllDataState();
-    setRevokedInfo({ reason: null, isExpired: false });
-    setAuthView('login');
+    clearSessionToLogin(null);
   };
 
   const handleTabSelect = (tab: TabKey) => {
@@ -760,6 +772,8 @@ export function App() {
         lang={lang}
         onChangeLang={handleChangeLang}
         onConnected={handleConnected}
+        sessionNotice={sessionNotice}
+        onDismissNotice={() => setSessionNotice(null)}
       />
     );
   }
@@ -789,20 +803,8 @@ export function App() {
         lang={lang}
         onChangeLang={handleChangeLang}
         onApproved={handlePendingApproved}
-        onRevoked={(reason, isExpired) => triggerRevoked(reason, isExpired)}
+        onRevoked={(reason) => clearSessionToLogin(reason || strings.sessionResetNotice)}
         onCancel={() => void handleLogout()}
-      />
-    );
-  }
-
-  if (authView === 'revoked') {
-    return (
-      <RevokedScreen
-        lang={lang}
-        onChangeLang={handleChangeLang}
-        reason={revokedInfo.reason}
-        isExpired={revokedInfo.isExpired}
-        onReconnect={() => void handleLogout()}
       />
     );
   }

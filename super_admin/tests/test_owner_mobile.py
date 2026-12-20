@@ -1146,3 +1146,151 @@ def test_admin_unified_license_inspect_and_audit_filters(activated):
     assert summary["total_licenses"] == 1
     assert summary["mobile_total"] == 1
 
+
+def test_admin_approve_pending_mobile_override_and_limits(activated):
+    """Super Admin can approve pending mobiles (audit-logged, CSRF & limit enforced) so owner is never blocked."""
+    env = activated
+    desk_hdrs = _desktop_headers(env["client"])
+    admin_hdrs = admin_login(env)
+
+    # Connect pending phone
+    con = env["api"].post(
+        "/owner/connect",
+        json={
+            "license_key": env["activation"],
+            "device_name": "Vivo V2117",
+            "device_model": "V2117",
+            "manufacturer": "vivo",
+            "platform": "android",
+            "os_version": "13",
+            "app_version": "1.2.1",
+            "install_id": "v2117-inst-1",
+            "lat": 19.3919,
+            "lng": 74.6487,
+        },
+    ).json()
+    mob_id, mob_tok = con["device_id"], con["mobile_token"]
+    assert con["status"] == "pending"
+
+    # CSRF header required on /admin/mobile-devices/{id}/approve
+    approve_path = f"/admin/mobile-devices/{mob_id}/approve"
+    no_csrf = env["api"].post(
+        approve_path,
+        json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "Manual admin override"},
+    )
+    assert no_csrf.status_code == 403
+
+    # Mismatched confirmed_mobile_id rejected
+    bad_id = env["api"].post(
+        approve_path,
+        headers=admin_hdrs,
+        json={"confirm": True, "confirmed_mobile_id": str(uuid.uuid4()), "reason": "Manual override"},
+    )
+    assert bad_id.status_code == 400
+
+    # Valid approve unlocks mobile immediately & writes Audit + OwnerAuditLog
+    app_res = env["api"].post(
+        approve_path,
+        headers=admin_hdrs,
+        json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "Desktop popup missed"},
+    )
+    assert app_res.status_code == 200, app_res.text
+    assert app_res.json()["status"] == "approved"
+
+    assert env["api"].post("/owner/desktop/sync", headers=desk_hdrs, json=_sample_snapshot()).status_code == 200
+    st = env["api"].get("/owner/status", headers={"Authorization": f"Bearer {mob_tok}"})
+    assert st.status_code == 200 and st.json()["status"] == "approved"
+    sm = env["api"].get("/owner/summary", headers={"Authorization": f"Bearer {mob_tok}"})
+    assert sm.status_code == 200 and sm.json()["has_snapshot"] is True
+
+    with env["app"].state.sessions() as session:
+        adm_aud = session.scalar(select(Audit).where(Audit.event == "mobile_device_approved", Audit.device_id == mob_id))
+        own_aud = session.scalar(
+            select(OwnerAuditLog).where(OwnerAuditLog.event == "mobile_approved_by_admin", OwnerAuditLog.mobile_device_id == mob_id)
+        )
+        assert adm_aud is not None
+        assert own_aud is not None
+
+    # Fill 2-mobile limit, then verify 3rd pending phone cannot bypass limit via Admin Approve
+    mob2 = env["api"].post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "Phone 2", "install_id": "inst-2"},
+    ).json()
+    mob3 = env["api"].post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "Phone 3", "install_id": "inst-3"},
+    ).json()
+    assert (
+        env["api"]
+        .post(
+            f"/admin/mobile-devices/{mob2['device_id']}/approve",
+            headers=admin_hdrs,
+            json={"confirm": True, "confirmed_mobile_id": mob2["device_id"], "reason": "Second phone"},
+        )
+        .status_code
+        == 200
+    )
+    over_limit = env["api"].post(
+        f"/admin/mobile-devices/{mob3['device_id']}/approve",
+        headers=admin_hdrs,
+        json={"confirm": True, "confirmed_mobile_id": mob3["device_id"], "reason": "Third phone"},
+    )
+    assert over_limit.status_code == 409
+    assert "limit reached" in over_limit.json()["detail"].lower()
+
+    # Revoked mobile cannot be approved by admin until reconnected cleanly
+    assert (
+        env["api"]
+        .post(
+            f"/admin/mobile-devices/{mob2['device_id']}/revoke",
+            headers=admin_hdrs,
+            json={"confirm": True, "confirmed_mobile_id": mob2["device_id"], "reason": "Test revoke"},
+        )
+        .status_code
+        == 200
+    )
+    revoked_approve = env["api"].post(
+        f"/admin/mobile-devices/{mob2['device_id']}/approve",
+        headers=admin_hdrs,
+        json={"confirm": True, "confirmed_mobile_id": mob2["device_id"], "reason": "Try approve revoked"},
+    )
+    assert revoked_approve.status_code == 409
+
+
+def test_e2e_stale_token_revoked_reconnect_increments_connect_count(activated):
+    """Verify full connect/allow/revoke/reconnect cycle and connect_count serialization for desktop."""
+    env = activated
+    desk_hdrs = _desktop_headers(env["client"])
+
+    c1 = env["api"].post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "V2117", "install_id": "v2117-e2e"},
+    ).json()
+    mob_id, tok1 = c1["device_id"], c1["mobile_token"]
+    pend1 = env["api"].get("/owner/desktop/pending", headers=desk_hdrs).json()
+    assert pend1["pending"][0]["id"] == mob_id
+    assert pend1["pending"][0]["connect_count"] == 1
+
+    # Stale/unknown token always gets clean 401
+    stale = env["api"].get("/owner/status", headers={"Authorization": "Bearer unknown-stale-token"})
+    assert stale.status_code == 401
+    assert stale.json()["detail"] == "Invalid mobile token"
+
+    # Allow -> Revoke -> tok1 returns 403 -> Reconnect same install_id returns to pending with connect_count=2
+    assert env["api"].post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+    assert env["api"].post(f"/owner/desktop/devices/{mob_id}/revoke", headers=desk_hdrs).status_code == 200
+    assert env["api"].get("/owner/summary", headers={"Authorization": f"Bearer {tok1}"}).status_code == 403
+
+    c2 = env["api"].post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "V2117", "install_id": "v2117-e2e"},
+    ).json()
+    assert c2["device_id"] == mob_id
+    assert c2["status"] == "pending"
+    assert c2["connect_count"] == 2
+    pend2 = env["api"].get("/owner/desktop/pending", headers=desk_hdrs).json()
+    assert len(pend2["pending"]) == 1
+    assert pend2["pending"][0]["id"] == mob_id
+    assert pend2["pending"][0]["connect_count"] == 2
+
+

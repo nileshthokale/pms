@@ -17,6 +17,7 @@ import type { ConnectPayload, ConnectResponse } from '../types';
 import {
   type LocationAdapter,
   captureSilentForegroundLocation,
+  requestAndCaptureForegroundLocation,
 } from '../utils/location';
 import { connectWithNativePermission } from '../screens/LoginScreen';
 import { buildBillWhatsAppText, buildWhatsAppShareUrl } from '../utils/whatsapp';
@@ -34,7 +35,10 @@ import {
 } from '../utils/storage';
 import {
   ApiError,
+  connectOwnerPhone,
+  formatHttpErrorMessage,
   getOwnerBills,
+  getOwnerStatus,
   getOwnerStock,
   getOwnerSummary,
   logOwnerBillShare,
@@ -620,5 +624,140 @@ describe('Native location permission on connect, reopen, and bill share logging'
     const hhmm = formatClockHHMM(syncedIso, 'en');
     expect(hhmm).toMatch(/^\d{2}:\d{2}$/);
     expect(TRANSLATIONS.en.cachedOfflineBanner).toContain('Offline');
+  });
+});
+
+describe('Connect error transparency, timeout, location safety & stale token recovery', () => {
+  it('surfaces real server detail + HTTP status (401, 409, 422 array) and timeouts cleanly', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      // 401 Invalid license key
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'Invalid license key' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      let caught401: unknown = null;
+      try {
+        await connectOwnerPhone({
+          license_key: 'bad-key',
+          device_name: 'V2117',
+          device_model: 'V2117',
+          platform: 'android',
+        });
+      } catch (e) {
+        caught401 = e;
+      }
+      expect(caught401).toBeInstanceOf(ApiError);
+      expect(formatHttpErrorMessage(caught401 as ApiError)).toBe('Invalid license key (HTTP 401)');
+
+      // 422 Pydantic validation array detail
+      fetchMock.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: [{ loc: ['body', 'lat'], msg: 'Value error, Both lat and lng are required' }],
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+      let caught422: unknown = null;
+      try {
+        await connectOwnerPhone({
+          license_key: 'lic-1',
+          device_name: 'V2117',
+          device_model: 'V2117',
+          platform: 'android',
+        });
+      } catch (e) {
+        caught422 = e;
+      }
+      expect(caught422).toBeInstanceOf(ApiError);
+      expect(formatHttpErrorMessage(caught422 as ApiError)).toBe(
+        'Both lat and lng are required (HTTP 422)'
+      );
+
+      // AbortError -> clean timeout message
+      fetchMock.mockRejectedValueOnce(new DOMException('The operation was aborted', 'AbortError'));
+      let caughtTimeout: unknown = null;
+      try {
+        await connectOwnerPhone({
+          license_key: 'lic-1',
+          device_name: 'V2117',
+          device_model: 'V2117',
+          platform: 'android',
+        });
+      } catch (e) {
+        caughtTimeout = e;
+      }
+      expect(caughtTimeout).toBeInstanceOf(ApiError);
+      expect((caughtTimeout as ApiError).status).toBe(0);
+      expect(formatHttpErrorMessage(caughtTimeout as ApiError)).toContain('timed out');
+      expect(formatHttpErrorMessage(caughtTimeout as ApiError)).not.toBe('Could not load data');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('catches native location plugin exceptions cleanly and returns GPS toast instead of crashing', async () => {
+    const brokenAdapter: LocationAdapter = {
+      isNativePlatform: () => true,
+      checkPermission: async () => {
+        throw new Error('Google Play Services location provider unavailable');
+      },
+      requestPermission: async () => 'denied',
+      getCurrentPosition: async () => ({ lat: 0, lng: 0 }),
+    };
+
+    const locOutcome = await requestAndCaptureForegroundLocation(brokenAdapter);
+    expect(locOutcome).toEqual({ status: 'gps_off', permanentlyDenied: false });
+
+    const connectSpy = vi.fn();
+    const res = await connectWithNativePermission({
+      licenseKey: 'LIC-999',
+      deviceName: 'V2117',
+      lang: 'en',
+      defaults: { deviceModel: 'V2117', platform: 'android' },
+      locationAdapter: brokenAdapter,
+      connectFn: connectSpy,
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.toastMessage).toContain('Location/GPS');
+      expect(res.toastMessage).not.toBe('Could not load data');
+    }
+    expect(connectSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects stale/revoked tokens with exact server error detail and wipes cached summary', async () => {
+    const store = new MemoryStorage();
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = { localStorage: store };
+    writeEndpointCache('summary', { has_snapshot: true }, store);
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'Invalid mobile token' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      await expect(getOwnerStatus('stale_tok')).rejects.toThrow('Invalid mobile token');
+
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'Mobile device access is revoked' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      await expect(getOwnerSummary('revoked_tok')).rejects.toThrow('Mobile device access is revoked');
+      expect(readEndpointCache('summary', store)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
   });
 });

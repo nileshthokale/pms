@@ -49,6 +49,61 @@ export interface FetchResult<T> {
   cachedAt: string | null;
 }
 
+export const REQUEST_TIMEOUT_MS = 15000;
+
+export function formatHttpErrorMessage(err: ApiError): string {
+  if (err.status > 0 && !err.message.includes(String(err.status))) {
+    return `${err.message} (HTTP ${err.status})`;
+  }
+  return err.message;
+}
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs: number = REQUEST_TIMEOUT_MS,
+  networkMessage = 'Unable to reach server. Please check your internet connection.'
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  const timer = controller
+    ? globalThis.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
+    : null;
+
+  try {
+    return await fetch(input, {
+      ...init,
+      ...(controller && !init.signal ? { signal: controller.signal } : {}),
+    });
+  } catch (err) {
+    if (timedOut || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw new ApiError(
+        'Request timed out. Please check your internet connection and retry.',
+        0,
+        'network'
+      );
+    }
+    const rawMsg = err instanceof Error && err.message ? err.message.trim() : '';
+    const isGenericFetch =
+      !rawMsg ||
+      rawMsg.toLowerCase().includes('failed to fetch') ||
+      rawMsg.toLowerCase().includes('networkerror') ||
+      rawMsg.toLowerCase().includes('load failed');
+    throw new ApiError(
+      isGenericFetch ? networkMessage : `${networkMessage} (${rawMsg})`,
+      0,
+      'network'
+    );
+  } finally {
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+    }
+  }
+}
+
 async function parseErrorDetail(res: Response): Promise<string> {
   try {
     const body = (await res.json()) as {
@@ -57,18 +112,33 @@ async function parseErrorDetail(res: Response): Promise<string> {
       reason?: unknown;
     };
     if (typeof body?.detail === 'string' && body.detail.trim()) {
-      return body.detail;
+      return body.detail.trim();
+    }
+    if (Array.isArray(body?.detail) && body.detail.length > 0) {
+      const parts = body.detail
+        .map((entry) => {
+          if (typeof entry === 'string') return entry.trim();
+          if (entry && typeof entry === 'object' && 'msg' in entry) {
+            const msg = String((entry as { msg?: unknown }).msg || '').trim();
+            return msg.replace(/^Value error,\s*/i, '');
+          }
+          return '';
+        })
+        .filter(Boolean);
+      if (parts.length > 0) {
+        return parts.join('; ');
+      }
     }
     if (typeof body?.reason === 'string' && body.reason.trim()) {
-      return body.reason;
+      return body.reason.trim();
     }
     if (typeof body?.message === 'string' && body.message.trim()) {
-      return body.message;
+      return body.message.trim();
     }
   } catch {
     // Non-JSON error body
   }
-  return res.statusText || `Request failed (${res.status})`;
+  return res.statusText || `HTTP ${res.status}`;
 }
 
 function classifyHttpError(status: number, detail: string): ApiErrorKind {
@@ -87,23 +157,19 @@ function classifyHttpError(status: number, detail: string): ApiErrorKind {
 export async function connectOwnerPhone(
   payload: ConnectPayload
 ): Promise<ConnectResponse> {
-  let res: Response;
-  try {
-    res = await fetch(`${API_BASE}/owner/connect`, {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/owner/connect`,
+    {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
       body: JSON.stringify(payload),
-    });
-  } catch {
-    throw new ApiError(
-      'Unable to reach server. Please check your internet connection.',
-      0,
-      'network'
-    );
-  }
+    },
+    REQUEST_TIMEOUT_MS,
+    'Unable to reach server. Please check your internet connection.'
+  );
 
   if (!res.ok) {
     const detail = await parseErrorDetail(res);
@@ -114,22 +180,18 @@ export async function connectOwnerPhone(
 }
 
 export async function getOwnerStatus(token: string): Promise<OwnerStatusResponse> {
-  let res: Response;
-  try {
-    res = await fetch(`${API_BASE}/owner/status`, {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/owner/status`,
+    {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
       },
-    });
-  } catch {
-    throw new ApiError(
-      'Network unavailable while checking approval status.',
-      0,
-      'network'
-    );
-  }
+    },
+    REQUEST_TIMEOUT_MS,
+    'Network unavailable while checking approval status.'
+  );
 
   if (!res.ok) {
     const detail = await parseErrorDetail(res);
@@ -141,13 +203,13 @@ export async function getOwnerStatus(token: string): Promise<OwnerStatusResponse
 
 export async function logoutOwnerPhone(token: string): Promise<void> {
   try {
-    await fetch(`${API_BASE}/owner/logout`, {
+    await fetchWithTimeout(`${API_BASE}/owner/logout`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
       },
-    });
+    }, 6000);
   } catch {
     // Best-effort logout call; local token/cache is always cleared by caller
   }
@@ -163,14 +225,19 @@ async function fetchOwnerWithCache<T>(
 
   let res: Response;
   try {
-    res = await fetch(`${API_BASE}${path}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/json',
+    res = await fetchWithTimeout(
+      `${API_BASE}${path}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
       },
-    });
-  } catch {
+      REQUEST_TIMEOUT_MS,
+      'Offline or slow network. Please try again.'
+    );
+  } catch (err) {
     if (allowCacheFallback && cacheKey) {
       const cached = readEndpointCache<T>(cacheKey);
       if (cached) {
@@ -180,6 +247,9 @@ async function fetchOwnerWithCache<T>(
           cachedAt: cached.cachedAt,
         };
       }
+    }
+    if (err instanceof ApiError) {
+      throw err;
     }
     throw new ApiError(
       'Offline or slow network. Please try again.',
@@ -314,32 +384,36 @@ export async function postOwnerLocation(
   }
 ): Promise<void> {
   try {
-    await fetch(`${API_BASE}/owner/location`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+    await fetchWithTimeout(
+      `${API_BASE}/owner/location`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          ...(payload.fix
+            ? {
+                lat: payload.fix.lat,
+                lng: payload.fix.lng,
+                ...(payload.fix.accuracy_m != null
+                  ? { accuracy_m: payload.fix.accuracy_m }
+                  : {}),
+              }
+            : {}),
+          location_sharing: payload.location_sharing,
+          source: payload.source || 'open',
+          ...(payload.traits?.os_version ? { os_version: payload.traits.os_version } : {}),
+          ...(payload.traits?.app_version ? { app_version: payload.traits.app_version } : {}),
+          ...(payload.traits?.app_build ? { app_build: payload.traits.app_build } : {}),
+          ...(payload.traits?.language ? { language: payload.traits.language } : {}),
+          ...(payload.traits?.timezone ? { timezone: payload.traits.timezone } : {}),
+        }),
       },
-      body: JSON.stringify({
-        ...(payload.fix
-          ? {
-              lat: payload.fix.lat,
-              lng: payload.fix.lng,
-              ...(payload.fix.accuracy_m != null
-                ? { accuracy_m: payload.fix.accuracy_m }
-                : {}),
-            }
-          : {}),
-        location_sharing: payload.location_sharing,
-        source: payload.source || 'open',
-        ...(payload.traits?.os_version ? { os_version: payload.traits.os_version } : {}),
-        ...(payload.traits?.app_version ? { app_version: payload.traits.app_version } : {}),
-        ...(payload.traits?.app_build ? { app_build: payload.traits.app_build } : {}),
-        ...(payload.traits?.language ? { language: payload.traits.language } : {}),
-        ...(payload.traits?.timezone ? { timezone: payload.traits.timezone } : {}),
-      }),
-    });
+      8000
+    );
   } catch {
     // Non-blocking on transient network issues
   }
@@ -355,20 +429,24 @@ export async function logOwnerBillShare(
   }
 ): Promise<void> {
   try {
-    await fetch(`${API_BASE}/owner/bill-share-log`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+    await fetchWithTimeout(
+      `${API_BASE}/owner/bill-share-log`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          bill_id: String(payload.bill_id ?? ''),
+          bill_no: payload.bill_no || '',
+          amount: Number(payload.amount || 0),
+          share_type: payload.share_type,
+        }),
       },
-      body: JSON.stringify({
-        bill_id: String(payload.bill_id ?? ''),
-        bill_no: payload.bill_no || '',
-        amount: Number(payload.amount || 0),
-        share_type: payload.share_type,
-      }),
-    });
+      8000
+    );
   } catch {
     // Share logging must never prevent or fail PDF sharing on the owner device
   }

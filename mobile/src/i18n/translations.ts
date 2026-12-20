@@ -47,6 +47,9 @@ export interface TranslationStrings {
   connectButton: string;
   connectingButton: string;
   licenseRequiredError: string;
+  connectFailedGeneric: string;
+  requestTimeoutError: string;
+  sessionResetNotice: string;
   readOnlySecurityNote: string;
 
   // Auth: Pending
@@ -70,6 +73,7 @@ export interface TranslationStrings {
   // Native Location Permission Toasts
   locationRequiredToast: string;
   locationSettingsToast: string;
+  locationGpsOffToast: string;
 
   // Home
   todaySale: string;
@@ -226,6 +230,12 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     connectButton: 'Connect Phone',
     connectingButton: 'Connecting...',
     licenseRequiredError: 'Please paste your shop license key.',
+    connectFailedGeneric:
+      'Unable to connect phone. Please check your internet connection and try again.',
+    requestTimeoutError:
+      'Request timed out. Please check your internet connection and retry.',
+    sessionResetNotice:
+      'Your previous mobile session is no longer active. Please reconnect using your shop license key.',
     readOnlySecurityNote:
       'Read-only access. Your license key is cleared immediately after pairing.',
 
@@ -353,6 +363,8 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     locationRequiredToast: 'Location permission required for security.',
     locationSettingsToast:
       'Location permission blocked. Please enable location in phone Settings > PMS Owner.',
+    locationGpsOffToast:
+      'Unable to read GPS location. Please turn on device Location/GPS and tap Connect again.',
   },
   mr: {
     appName: 'PMS मालक',
@@ -400,6 +412,12 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     connectButton: 'फोन जोडा',
     connectingButton: 'जोडत आहे...',
     licenseRequiredError: 'कृपया तुमची लायसन्स की टाका.',
+    connectFailedGeneric:
+      'फोन जोडला जाऊ शकला नाही. कृपया इंटरनेट तपासा आणि पुन्हा प्रयत्न करा.',
+    requestTimeoutError:
+      'विनंतीची वेळ संपली. कृपया इंटरनेट तपासा आणि पुन्हा प्रयत्न करा.',
+    sessionResetNotice:
+      'तुमचे मागील मोबाइल सत्र आता सक्रिय नाही. कृपया दुकानाची लायसन्स की वापरून पुन्हा जोडा.',
     readOnlySecurityNote:
       'ही सुविधा फक्त पाहण्यासाठी आहे. जोडल्यानंतर लायसन्स की लगेच पुसली जाते.',
 
@@ -527,6 +545,8 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     locationRequiredToast: 'सुरक्षेसाठी लोकेशन परवानगी आवश्यक आहे.',
     locationSettingsToast:
       'लोकेशन परवानगी बंद आहे. कृपया फोन Settings > PMS Owner मधून लोकेशन सुरू करा.',
+    locationGpsOffToast:
+      'GPS लोकेशन मिळू शकले नाही. कृपया फोनचे Location/GPS सुरू करा आणि पुन्हा जोडा.',
   },
 };
 

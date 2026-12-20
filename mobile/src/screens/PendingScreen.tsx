@@ -3,7 +3,7 @@ import { Clock, MonitorCheck, RefreshCw, XCircle } from 'lucide-react';
 import { STATUS_POLL_INTERVAL_MS } from '../config';
 import type { Lang, OwnerStatusResponse } from '../types';
 import { t } from '../i18n/translations';
-import { ApiError, getOwnerStatus } from '../services/api';
+import { ApiError, formatHttpErrorMessage, getOwnerStatus } from '../services/api';
 import { LanguageToggle } from '../components/LanguageToggle';
 
 interface PendingScreenProps {
@@ -57,10 +57,12 @@ export function PendingScreen({
       }
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        onRevoked(err.message, err.kind === 'expired');
+        onRevoked(formatHttpErrorMessage(err), err.kind === 'expired');
         return;
       }
-      if (err instanceof Error) {
+      if (err instanceof ApiError) {
+        setLastError(formatHttpErrorMessage(err));
+      } else if (err instanceof Error) {
         setLastError(err.message);
       }
     } finally {

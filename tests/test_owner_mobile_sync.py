@@ -1322,3 +1322,170 @@ def test_e2e_desktop_bill_insert_syncs_via_debounce_to_mobile_api(tmp_path, monk
         unregister_sync_listener(debouncer.trigger)
         debouncer.cancel()
         assert len(_gzip.compress(b"ok")) > 0
+
+
+def test_desktop_pending_poll_interval_repopup_and_visible_errors(tmp_path):
+    """Pending poll runs <= 10s, re-pops up when a device reconnects, and shows poll errors visibly in User Management."""
+    from licensing.mobile_sync import POLL_INTERVAL_SECONDS
+
+    assert POLL_INTERVAL_SECONDS <= 10
+
+    app = QApplication.instance() or QApplication([])
+    priv = Ed25519PrivateKey.generate()
+    pub = base64.b64encode(
+        priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    ).decode()
+    config = {
+        "server_url": "https://license.test",
+        "activation_mode": "ALERT",
+        "offline_grace_hours": 48,
+        "public_keys": {"primary": pub},
+    }
+    now_ts = time.time()
+    envelope = sign_license(
+        priv,
+        "primary",
+        {
+            "schema": 1,
+            "issuer": "pharmacy-license-service",
+            "audience": "pharmacy-desktop",
+            "device_id": "desk-poll-1",
+            "license_id": "lic-poll-1",
+            "customer_id": "cust-poll-1",
+            "status": "AUTHORIZED",
+            "issued_at": now_ts,
+            "offline_until": now_ts + 172800,
+            "license_expires_at": now_ts + 86400 * 30,
+            "revision": 1,
+            "nonce": "n-poll",
+        },
+    )
+    store = MemoryStore()
+    store.write(
+        {
+            "device_id": "desk-poll-1",
+            "device_secret": "sec-poll",
+            "registered": True,
+            "license": envelope,
+            "trusted_time": now_ts,
+            "wall_high": now_ts,
+        }
+    )
+    transport = MockOwnerDesktopTransport()
+    client = LicenseClient(config, store, transport=transport)
+    ctrl = LicenseController(client, app)
+    from PySide6.QtWidgets import QMainWindow
+
+    win = QMainWindow()
+    ctrl.window = win
+    ctrl.decision = client.decision()
+    ctrl.gate.set_access(True, "Authorized")
+
+    try:
+        # 1. First pending request -> popup appears
+        ctrl._on_mobile_polled(
+            {
+                "ok": True,
+                "mobile_limit": 2,
+                "approved_count": 0,
+                "pending": [
+                    {
+                        "id": "mob-reconn-1",
+                        "device_name": "V2117",
+                        "device_model": "V2117",
+                        "manufacturer": "vivo",
+                        "platform": "android",
+                        "status": "pending",
+                        "connect_count": 1,
+                    }
+                ],
+                "approved": [],
+            }
+        )
+        assert ctrl._pending_mobile_dialog is not None
+        first_dlg = ctrl._pending_mobile_dialog
+        first_dlg.reject()  # Decide Later
+        app.processEvents()
+
+        # 2. Same pending request still waiting (connect_count=1) -> does NOT nag repeatedly
+        ctrl._pending_mobile_dialog = None
+        ctrl._on_mobile_polled(
+            {
+                "ok": True,
+                "mobile_limit": 2,
+                "approved_count": 0,
+                "pending": [
+                    {
+                        "id": "mob-reconn-1",
+                        "device_name": "V2117",
+                        "device_model": "V2117",
+                        "manufacturer": "vivo",
+                        "platform": "android",
+                        "status": "pending",
+                        "connect_count": 1,
+                    }
+                ],
+                "approved": [],
+            }
+        )
+        assert ctrl._pending_mobile_dialog is None
+
+        # 3. Same mobile reconnects later (connect_count=2) -> popup appears again!
+        ctrl._on_mobile_polled(
+            {
+                "ok": True,
+                "mobile_limit": 2,
+                "approved_count": 0,
+                "pending": [
+                    {
+                        "id": "mob-reconn-1",
+                        "device_name": "V2117",
+                        "device_model": "V2117",
+                        "manufacturer": "vivo",
+                        "platform": "android",
+                        "status": "pending",
+                        "connect_count": 2,
+                    }
+                ],
+                "approved": [],
+            }
+        )
+        assert ctrl._pending_mobile_dialog is not None
+        ctrl._pending_mobile_dialog.close()
+
+        # 4. Panel displays poll errors visibly and allows manual refresh/table actions
+        panel = LicenseValidityPanel()
+        panel._on_mobile_devices_updated({"ok": False, "error": "Server error (401): Invalid desktop credentials"})
+        assert "Invalid desktop credentials" in panel._mobile_poll_status_label.text()
+        assert not panel._mobile_poll_status_label.isHidden()
+
+        panel._on_mobile_devices_updated(
+            {
+                "ok": True,
+                "mobile_limit": 2,
+                "approved_count": 0,
+                "pending": [
+                    {
+                        "id": "mob-reconn-1",
+                        "device_name": "V2117",
+                        "device_model": "V2117",
+                        "manufacturer": "vivo",
+                        "platform": "android",
+                        "status": "pending",
+                        "connect_count": 2,
+                    }
+                ],
+                "approved": [],
+            }
+        )
+        assert "1 pending mobile approval" in panel._mobile_poll_status_label.text()
+        assert panel._mobile_devices_table.rowCount() == 1
+        panel.close()
+    finally:
+        ctrl.shutdown()
+        win.close()
+        install_gate(None)
+

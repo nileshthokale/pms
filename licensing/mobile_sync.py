@@ -36,7 +36,7 @@ SETTINGS_FILENAME = "mobile_sync_settings.json"
 MAX_SNAPSHOT_BYTES = 5_000_000
 SYNC_INTERVAL_SECONDS = 900  # 15 minutes periodic backup sync
 SYNC_DEBOUNCE_SECONDS = 2  # Coalesce rapid desktop edits into one background sync
-POLL_INTERVAL_SECONDS = 25
+POLL_INTERVAL_SECONDS = 8
 
 _VALID_STATUSES = {"never", "ok", "error"}
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -98,7 +98,17 @@ def _safe_error_detail(response: httpx.Response, *, secrets: tuple[str, ...] = (
     try:
         data = response.json()
         if isinstance(data, dict):
-            detail = str(data.get("detail") or data.get("message") or "")
+            raw_detail = data.get("detail")
+            if isinstance(raw_detail, list) and raw_detail:
+                parts = []
+                for item in raw_detail:
+                    if isinstance(item, dict) and item.get("msg"):
+                        parts.append(str(item["msg"]).removeprefix("Value error, ").strip())
+                    elif item:
+                        parts.append(str(item))
+                detail = "; ".join(p for p in parts if p)
+            else:
+                detail = str(raw_detail or data.get("message") or "")
     except Exception:
         detail = ""
     clean = _sanitize_message(detail, secrets=secrets)
