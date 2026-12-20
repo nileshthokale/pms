@@ -114,7 +114,38 @@ def ensure_schema_compatibility(engine):
         Base.metadata.create_all(engine)
     except Exception:
         pass
-    if getattr(engine, "dialect", None) and engine.dialect.name in ("postgresql", "sqlite"):
+    dialect = getattr(getattr(engine, "dialect", None), "name", "")
+    mobile_columns = (
+        ("manufacturer", "VARCHAR(120)", "''"),
+        ("os_version", "VARCHAR(60)", "''"),
+        ("app_version", "VARCHAR(60)", "''"),
+        ("app_build", "VARCHAR(40)", "''"),
+        ("install_id", "VARCHAR(128)", "''"),
+        ("fingerprint_hash", "VARCHAR(64)", "''"),
+        ("language", "VARCHAR(30)", "''"),
+        ("timezone", "VARCHAR(80)", "''"),
+        ("first_seen", "TIMESTAMPTZ", None),
+        ("connect_count", "INTEGER", "1"),
+        ("last_ip", "VARCHAR(45)", None),
+        ("last_lat", "DOUBLE PRECISION", None),
+        ("last_lng", "DOUBLE PRECISION", None),
+        ("location_accuracy_m", "DOUBLE PRECISION", None),
+        ("location_at", "TIMESTAMPTZ", None),
+        ("location_sharing", "VARCHAR(40)", "'unknown'"),
+    )
+    if dialect == "sqlite":
+        try:
+            from sqlalchemy import text
+            with engine.begin() as conn:
+                existing = {row[1] for row in conn.execute(text("PRAGMA table_info(mobile_devices)")).all()}
+                for col, sql_type, default_val in mobile_columns:
+                    if col not in existing:
+                        sqlite_type = "REAL" if sql_type == "DOUBLE PRECISION" else ("TEXT" if "TIMESTAMPTZ" in sql_type else sql_type)
+                        default_clause = f" DEFAULT {default_val}" if default_val is not None else ""
+                        conn.execute(text(f"ALTER TABLE mobile_devices ADD COLUMN {col} {sqlite_type}{default_clause}"))
+        except Exception:
+            pass
+    if dialect in ("postgresql", "sqlite"):
         try:
             from sqlalchemy import text
             with engine.begin() as conn:
@@ -122,9 +153,25 @@ def ensure_schema_compatibility(engine):
                     "CREATE INDEX IF NOT EXISTS ix_mobile_devices_license_status "
                     "ON mobile_devices (license_id, status)"
                 ))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_mobile_devices_license_install "
+                    "ON mobile_devices (license_id, install_id)"
+                ))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_mobile_devices_fingerprint "
+                    "ON mobile_devices (fingerprint_hash)"
+                ))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_device_location_log_device_time "
+                    "ON device_location_log (mobile_device_id, recorded_at)"
+                ))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_bill_share_log_license_time "
+                    "ON bill_share_log (license_id, shared_at)"
+                ))
         except Exception:
             pass
-    if getattr(engine, "dialect", None) and engine.dialect.name == "postgresql":
+    if dialect == "postgresql":
         try:
             from sqlalchemy import text
             with engine.begin() as conn:
@@ -143,6 +190,11 @@ def ensure_schema_compatibility(engine):
                 """))
                 conn.execute(text("ALTER TABLE devices ADD COLUMN IF NOT EXISTS ip_address VARCHAR(45);"))
                 conn.execute(text("ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_info JSONB;"))
+                for col, sql_type, default_val in mobile_columns:
+                    default_clause = f" DEFAULT {default_val}" if default_val is not None else ""
+                    conn.execute(text(
+                        f"ALTER TABLE mobile_devices ADD COLUMN IF NOT EXISTS {col} {sql_type}{default_clause};"
+                    ))
                 conn.execute(text("""
                     DO $$
                     BEGIN

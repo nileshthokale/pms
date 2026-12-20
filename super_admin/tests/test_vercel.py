@@ -54,6 +54,8 @@ def test_vercel_manifest_and_server_only_dependencies():
         "mobile_devices",
         "shop_sync_snapshot",
         "owner_audit_log",
+        "device_location_log",
+        "bill_share_log",
     }
 
 

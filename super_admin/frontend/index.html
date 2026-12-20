@@ -36,6 +36,7 @@
     <a class="nav-link active" href="#overview"><svg class="icon"><use href="#i-grid"/></svg>Overview</a>
     <a class="nav-link" href="#device-section"><svg class="icon"><use href="#i-device"/></svg>Devices<span id="nav-devices" class="nav-count">—</span></a>
     <a class="nav-link" href="#license-section"><svg class="icon"><use href="#i-shield"/></svg>Licenses</a>
+    <a class="nav-link" href="#mobile-section"><svg class="icon"><use href="#i-mobile"/></svg>Mobiles<span id="nav-mobiles" class="nav-count">—</span></a>
     <a class="nav-link" href="#alert-section"><svg class="icon"><use href="#i-alert"/></svg>Installations<span id="nav-alerts" class="nav-count amber">—</span></a>
     <a class="nav-link" href="#update-section"><svg class="icon"><use href="#i-update"/></svg>Updates</a>
     <a class="nav-link" href="#audit-section"><svg class="icon"><use href="#i-clock"/></svg>Audit trail</a>
@@ -61,6 +62,7 @@
     </div>
     <section id="device-section" class="panel management" aria-labelledby="devices-title"><div class="panel-heading"><div><p class="eyebrow">INSTALLATION INVENTORY</p><h2 id="devices-title">Registered devices</h2></div><div class="heading-controls"><button id="open-authorize-device" class="primary" type="button"><svg class="icon"><use href="#i-shield"/></svg>+ Authorize Device</button><span class="section-meta" id="device-total">Loading records</span></div></div><div class="toolbar"><label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="device-search" type="search" placeholder="Search device, customer or version" maxlength="200" aria-label="Search devices"></label><div class="filters"><label>Activity<select id="activity"><option value="all">All activity</option><option value="online">Online within threshold</option><option value="recent">Recently online</option><option value="offline">Offline</option></select></label><label>Authorization<select id="device-status"><option value="all">All statuses</option><option value="AUTHORIZED">Authorized</option><option value="PENDING">Pending</option><option value="REVOKED">Revoked</option><option value="EXPIRED">Expired</option><option value="LIMIT_REACHED">Limit reached</option><option value="NEW">New installations</option><option value="UNLINKED">Unlinked</option></select></label></div></div><div class="table-scroll-hint" aria-hidden="true"><svg class="icon"><use href="#i-chevron"/></svg><span>Swipe horizontally to view full table details</span></div><div class="table-wrap"><table><thead><tr><th>Workstation & OS</th><th>Customer & License</th><th>Network & IP</th><th>Session / RDP</th><th>Hardware Specs</th><th>Security</th><th>Status & Activity</th><th>Actions</th></tr></thead><tbody id="devices"></tbody></table></div><div class="pagination"><p id="page" role="status">Loading records…</p><div><button id="previous" class="secondary" disabled>Previous</button><button id="next" class="secondary" disabled>Next</button></div></div></section>
     <section id="license-section" class="panel management" aria-labelledby="licenses-title"><div class="panel-heading"><div><p class="eyebrow">SOFTWARE ACCESS</p><h2 id="licenses-title">License management</h2></div><div class="heading-controls"><button id="open-issue-license" class="primary" type="button"><svg class="icon"><use href="#i-plus"/></svg>+ Issue New License</button><span class="section-meta" id="license-total">Loading records</span></div></div><div class="toolbar"><label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="license-search" type="search" placeholder="Search customer or license ID" maxlength="200" aria-label="Search licenses"></label><label class="filter-label">Status<select id="license-status"><option value="all">All licenses</option><option value="ACTIVE">Active</option><option value="REVOKED">Revoked</option><option value="EXPIRED">Expired</option><option value="ARCHIVED">Archived</option></select></label></div><div class="table-scroll-hint" aria-hidden="true"><svg class="icon"><use href="#i-chevron"/></svg><span>Swipe horizontally to view full table details</span></div><div class="table-wrap"><table><thead><tr><th>Customer / license</th><th>Status</th><th>Expires</th><th>Device capacity</th><th>Actions</th></tr></thead><tbody id="licenses"></tbody></table></div><div class="pagination"><p id="licenses-page" role="status">Loading records…</p><div><button id="licenses-previous" class="secondary" disabled>Previous</button><button id="licenses-next" class="secondary" disabled>Next</button></div></div></section>
+    <section id="mobile-section" class="panel management" aria-labelledby="mobiles-title"><div class="panel-heading"><div><p class="eyebrow">OWNER MOBILE ACCESS</p><h2 id="mobiles-title">Mobile Devices</h2></div><div class="heading-controls"><button id="open-bill-share-logs" class="secondary" type="button"><svg class="icon"><use href="#i-clock"/></svg>Bill Share Log (50)</button><span class="section-meta" id="mobile-total">Loading records</span></div></div><div class="toolbar"><label class="search"><svg class="icon"><use href="#i-search"/></svg><input id="mobile-search" type="search" placeholder="Search device, customer, model or fingerprint" maxlength="200" aria-label="Search mobile devices"></label><div class="filters"><label>Status<select id="mobile-status"><option value="all">All statuses</option><option value="approved">Approved</option><option value="pending">Pending</option><option value="revoked">Revoked</option></select></label><label>Location<select id="mobile-location"><option value="all">All location states</option><option value="shared">Location shared</option><option value="old_app">Old app version</option><option value="missing">No location fix</option></select></label></div></div><div class="table-scroll-hint" aria-hidden="true"><svg class="icon"><use href="#i-chevron"/></svg><span>Swipe horizontally to view full table details</span></div><div class="table-wrap"><table><thead><tr><th>Device &amp; Hardware</th><th>Customer &amp; License</th><th>IP &amp; Seen / Connects</th><th>Location Security</th><th>Status</th><th>Actions</th></tr></thead><tbody id="mobile-devices"></tbody></table></div><div class="pagination"><p id="mobiles-page" role="status">Loading records…</p><div><button id="mobiles-previous" class="secondary" disabled>Previous</button><button id="mobiles-next" class="secondary" disabled>Next</button></div></div></section>
     <section id="update-section" class="panel update-panel" aria-labelledby="update-title"><div class="panel-heading"><div><p class="eyebrow">RELEASE OPERATIONS</p><h2 id="update-title">Application updates</h2></div><span class="badge neutral">Not configured</span></div><div class="update-content"><div class="update-object" aria-hidden="true"><svg class="icon"><use href="#i-update"/></svg></div><div><h3>A space for your next release.</h3><p>Connect an update service to manage releases. No update API is configured for this installation.</p><div class="future-steps"><span><small>01</small>Upload & version</span><span><small>02</small>Release notes & publish</span><span><small>03</small>Device rollout status</span><span><small>04</small>History & rollback</span></div><button class="secondary" disabled>Update service required</button></div></div></section>
     <section id="audit-section" class="panel" aria-labelledby="audit-title"><div class="panel-heading"><div><p class="eyebrow">ADMINISTRATOR ACCOUNTABILITY</p><h2 id="audit-title">Audit trail</h2></div><span class="section-meta">Latest 200 events</span></div><div id="audit" class="audit-list" aria-busy="true"></div></section>
     <footer class="site-footer" role="contentinfo">
@@ -85,6 +87,7 @@
                 <li><a href="#overview">Command Overview</a></li>
                 <li><a href="#device-section">Device Inventory</a></li>
                 <li><a href="#license-section">License Management</a></li>
+                <li><a href="#mobile-section">Mobile Devices</a></li>
                 <li><a href="#alert-section">Installation Alerts</a></li>
                 <li><a href="#audit-section">Audit Trail</a></li>
               </ul>
@@ -523,6 +526,22 @@
       <button id="regenerate-key-submit" type="submit" class="primary"><svg class="icon"><use href="#i-renew"/></svg>Generate New Key</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="mobile-audit-dialog" class="detail-drawer" aria-labelledby="mobile-audit-title">
+  <div class="dialog-heading">
+    <div>
+      <p id="mobile-audit-eyebrow" class="eyebrow">MOBILE SECURITY AUDIT</p>
+      <h2 id="mobile-audit-title">Location &amp; Bill Share Audit</h2>
+    </div>
+    <button id="mobile-audit-close" type="button" class="icon-button" aria-label="Close mobile audit"><svg class="icon"><use href="#i-close"/></svg></button>
+  </div>
+  <p id="mobile-audit-sub" class="mono detail-note"></p>
+  <div class="mobile-audit-tabs">
+    <button id="mobile-tab-locations" type="button" class="secondary">Location History (50)</button>
+    <button id="mobile-tab-shares" type="button" class="secondary">Bill Share Log (50)</button>
+  </div>
+  <div id="mobile-audit-body" class="audit-list"></div>
 </dialog>
 
 <script type="module" src="/admin/assets/dashboard.js?v=2.9.2"></script>

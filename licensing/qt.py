@@ -79,19 +79,32 @@ class MobileApprovalDialog(QDialog):
         self.mobile_id = str(device.get("id") or device.get("device_id") or "")
         device_name = str(device.get("device_name") or "Owner Mobile").strip()
         device_model = str(device.get("device_model") or "").strip()
+        manufacturer = str(device.get("manufacturer") or "").strip()
         platform = str(device.get("platform") or "").strip()
+        os_version = str(device.get("os_version") or "").strip()
+        app_version = str(device.get("app_version") or "").strip()
+        revoked_fp = bool(device.get("revoked_fingerprint"))
+
+        if manufacturer and device_model:
+            hw_label = (
+                device_model
+                if device_model.lower().startswith(manufacturer.lower())
+                else f"{manufacturer} {device_model}"
+            )
+        else:
+            hw_label = device_model or manufacturer
 
         self.setWindowTitle("Mobile App Connection Request")
         self.setWindowModality(Qt.NonModal)
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(460)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
 
         header_text = (
-            f"Mobile App Connection Request — {device_name} ({device_model})"
-            if device_model
+            f"Mobile App Connection Request — {device_name} ({hw_label})"
+            if hw_label
             else f"Mobile App Connection Request — {device_name}"
         )
         title = QLabel(header_text)
@@ -100,15 +113,37 @@ class MobileApprovalDialog(QDialog):
         layout.addWidget(title)
 
         meta_parts = []
+        if manufacturer:
+            meta_parts.append(f"Manufacturer: {manufacturer}")
+        if device_model:
+            meta_parts.append(f"Model: {device_model}")
         if platform:
             meta_parts.append(f"Platform: {platform}")
+        if os_version:
+            meta_parts.append(f"OS: {os_version}")
+        if app_version:
+            meta_parts.append(f"App: v{app_version}")
         ip_addr = str(device.get("ip_address") or "").strip()
         if ip_addr:
             meta_parts.append(f"IP: {ip_addr}")
         if meta_parts:
             meta = QLabel(" · ".join(meta_parts))
+            meta.setWordWrap(True)
             meta.setStyleSheet("font-size: 11px; color: #555;")
             layout.addWidget(meta)
+
+        if revoked_fp:
+            warn = QLabel(
+                "Security Notice: This phone matches a previously revoked device fingerprint. "
+                "Verify carefully before allowing."
+            )
+            warn.setWordWrap(True)
+            warn.setStyleSheet(
+                "font-size: 11px; font-weight: bold; color: #991b1b; "
+                "background-color: #fef2f2; border: 1px solid #fecaca; "
+                "border-radius: 4px; padding: 6px 8px;"
+            )
+            layout.addWidget(warn)
 
         desc = QLabel(
             "Allowing grants this phone read-only access to shop summaries, "

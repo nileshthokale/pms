@@ -272,7 +272,7 @@ def test_dpapi_encryption_roundtrip_and_corruption(tmp_path):
 
 
 def test_licensing_schema_compiles_for_postgresql():
-    assert len(Base.metadata.tables) == 11
+    assert len(Base.metadata.tables) == 13
     for table in Base.metadata.sorted_tables:
         ddl = str(CreateTable(table).compile(dialect=postgresql.dialect()))
         assert "CREATE TABLE" in ddl

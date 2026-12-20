@@ -9,7 +9,8 @@ from PySide6.QtWidgets import QApplication
 
 from licensing.client import LicenseClient
 from licensing.protocol import sign_license
-from licensing.qt import LicenseController
+from licensing.qt import LicenseController, MobileApprovalDialog
+from PySide6.QtWidgets import QLabel
 from screens.user_management import LicenseValidityPanel, _ActivateLicenseDialog
 from tests.licensing.conftest import MemoryStore
 
@@ -103,6 +104,26 @@ class LicenseValidityUITests(unittest.TestCase):
         # Test activation dialog instantiation
         dlg = _ActivateLicenseDialog(panel)
         self.assertIsNotNone(dlg.key_field)
+
+    def test_mobile_approval_dialog_shows_model_manufacturer_and_revoked_warning(self):
+        dlg = MobileApprovalDialog(
+            {
+                "id": "mob-123",
+                "device_name": "Owner Galaxy",
+                "manufacturer": "Samsung",
+                "device_model": "SM-S921B",
+                "platform": "android",
+                "os_version": "15",
+                "app_version": "1.2.0",
+                "ip_address": "10.0.0.5",
+                "revoked_fingerprint": True,
+            }
+        )
+        labels = " | ".join(lbl.text() for lbl in dlg.findChildren(QLabel))
+        self.assertIn("Samsung", labels)
+        self.assertIn("SM-S921B", labels)
+        self.assertIn("previously revoked", labels.lower())
+        dlg.close()
 
     @classmethod
     def tearDownClass(cls):

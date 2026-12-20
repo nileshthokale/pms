@@ -14,7 +14,20 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import case, delete, func, or_, select, text
 from sqlalchemy.orm import Session
 
-from license_server.models import AdminSession, Administrator, Alert, Audit, Customer, Device, License, MobileDevice, OwnerAuditLog, ShopSyncSnapshot
+from license_server.models import (
+    AdminSession,
+    Administrator,
+    Alert,
+    Audit,
+    BillShareLog,
+    Customer,
+    Device,
+    DeviceLocationLog,
+    License,
+    MobileDevice,
+    OwnerAuditLog,
+    ShopSyncSnapshot,
+)
 from license_server.security import digest, utc
 
 class Login(BaseModel):
@@ -704,6 +717,142 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         record_view(session, auth[0], "admin_licenses_viewed", token_hash=auth[1].token_hash)
         return result
 
+    def _mobile_location_status_label(m: MobileDevice) -> str:
+        if m.last_lat is not None and m.last_lng is not None:
+            return m.location_sharing or "granted"
+        if not (getattr(m, "app_version", "") or "").strip():
+            return "location not shared (old app version)"
+        return getattr(m, "location_sharing", "") or "not_shared"
+
+    def _revoked_fingerprints(session: Session) -> set[str]:
+        rows = session.scalars(
+            select(MobileDevice.fingerprint_hash).where(
+                MobileDevice.fingerprint_hash != "",
+                or_(MobileDevice.status == "revoked", MobileDevice.revoked_at.is_not(None)),
+            )
+        )
+        return {fp for fp in rows if fp}
+
+    def _serialize_admin_mobile(
+        m: MobileDevice,
+        *,
+        revoked_fps: set[str],
+        customer_name: str | None = None,
+    ) -> dict:
+        fp = (getattr(m, "fingerprint_hash", "") or "").strip()
+        is_revoked_fp = bool(
+            m.status == "revoked"
+            or m.revoked_at is not None
+            or (fp and fp in revoked_fps)
+        )
+        last_lat = getattr(m, "last_lat", None)
+        last_lng = getattr(m, "last_lng", None)
+        return {
+            "mobile_id": m.id,
+            "id": m.id,
+            "license_id": m.license_id,
+            "customer": customer_name,
+            "device_name": m.device_name,
+            "device_model": m.device_model,
+            "manufacturer": getattr(m, "manufacturer", "") or "",
+            "platform": m.platform,
+            "os_version": getattr(m, "os_version", "") or "",
+            "app_version": getattr(m, "app_version", "") or "",
+            "app_build": getattr(m, "app_build", "") or "",
+            "install_id": getattr(m, "install_id", "") or "",
+            "fingerprint_hash": fp,
+            "revoked_fingerprint": is_revoked_fp,
+            "language": getattr(m, "language", "") or "",
+            "timezone": getattr(m, "timezone", "") or "",
+            "connect_count": int(getattr(m, "connect_count", 1) or 1),
+            "status": m.status,
+            "status_reason": m.status_reason,
+            "created_at": utc(m.created_at).isoformat(),
+            "first_seen": utc(getattr(m, "first_seen", None) or m.created_at).isoformat(),
+            "approved_at": utc(m.approved_at).isoformat() if m.approved_at else None,
+            "approved_by_device_id": m.approved_by_device_id,
+            "revoked_at": utc(m.revoked_at).isoformat() if m.revoked_at else None,
+            "last_seen": utc(m.last_seen).isoformat(),
+            "ip_address": m.ip_address,
+            "last_ip": getattr(m, "last_ip", None) or m.ip_address,
+            "last_lat": last_lat,
+            "last_lng": last_lng,
+            "location_accuracy_m": getattr(m, "location_accuracy_m", None),
+            "location_at": utc(m.location_at).isoformat() if getattr(m, "location_at", None) else None,
+            "location_sharing": getattr(m, "location_sharing", "unknown") or "unknown",
+            "location_status_label": _mobile_location_status_label(m),
+            "maps_url": (
+                f"https://www.google.com/maps?q={last_lat:.6f},{last_lng:.6f}"
+                if last_lat is not None and last_lng is not None
+                else None
+            ),
+        }
+
+    def _query_all_mobiles(
+        session: Session,
+        *,
+        offset: int = 0,
+        limit: int = 20,
+        status: str = "all",
+        location_state: str = "all",
+        q: str = "",
+        license_id: uuid.UUID | None = None,
+    ) -> dict:
+        query = (
+            select(MobileDevice, Customer)
+            .outerjoin(License, MobileDevice.license_id == License.id)
+            .outerjoin(Customer, License.customer_id == Customer.id)
+        )
+        if status != "all":
+            query = query.where(MobileDevice.status == status)
+        if license_id is not None:
+            query = query.where(MobileDevice.license_id == str(license_id))
+        if location_state == "shared":
+            query = query.where(MobileDevice.last_lat.is_not(None), MobileDevice.last_lng.is_not(None))
+        elif location_state == "old_app":
+            query = query.where(
+                MobileDevice.last_lat.is_(None),
+                or_(MobileDevice.app_version == "", MobileDevice.app_version.is_(None)),
+            )
+        elif location_state == "missing":
+            query = query.where(MobileDevice.last_lat.is_(None))
+        if q.strip():
+            term = q.strip()
+            query = query.where(
+                or_(
+                    *(
+                        col.icontains(term, autoescape=True)
+                        for col in (
+                            MobileDevice.id,
+                            MobileDevice.device_name,
+                            MobileDevice.device_model,
+                            MobileDevice.manufacturer,
+                            MobileDevice.fingerprint_hash,
+                            MobileDevice.license_id,
+                            Customer.name,
+                        )
+                    )
+                )
+            )
+        total = session.scalar(select(func.count()).select_from(query.with_only_columns(MobileDevice.id).subquery())) or 0
+        rows = session.execute(
+            query.order_by(MobileDevice.last_seen.desc(), MobileDevice.created_at.desc(), MobileDevice.id)
+            .offset(offset)
+            .limit(limit)
+        ).all()
+        revoked_fps = _revoked_fingerprints(session)
+        return {
+            "total": total,
+            "mobile_devices": [
+                _serialize_admin_mobile(
+                    m,
+                    revoked_fps=revoked_fps,
+                    customer_name=c.name if c else None,
+                )
+                for m, c in rows
+            ],
+        }
+
     @router.get("/admin/licenses/{license_id}/devices")
     def license_devices(license_id: uuid.UUID, auth=Depends(admin), session: Session = Depends(db)):
         lic = session.get(License, str(license_id))
@@ -717,7 +866,16 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         mobile_rows = list(session.scalars(
             select(MobileDevice).where(MobileDevice.license_id == lic.id).order_by(MobileDevice.created_at.desc(), MobileDevice.id)
         ))
+        revoked_fps = _revoked_fingerprints(session)
         snap = session.get(ShopSyncSnapshot, lic.id)
+        share_rows = list(
+            session.scalars(
+                select(BillShareLog)
+                .where(BillShareLog.license_id == lic.id)
+                .order_by(BillShareLog.shared_at.desc(), BillShareLog.id.desc())
+                .limit(50)
+            )
+        )
         record_view(session, auth[0], "admin_license_devices_viewed", token_hash=auth[1].token_hash)
         return {
             "license_id": lic.id,
@@ -728,22 +886,174 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             "last_synced_at": utc(snap.synced_at).isoformat() if snap else None,
             "desktop_devices": [device_record(d, l, c, a, now) for d, l, c, a in desktop_rows],
             "mobile_devices": [
-                {
-                    "mobile_id": m.id,
-                    "id": m.id,
-                    "device_name": m.device_name,
-                    "device_model": m.device_model,
-                    "platform": m.platform,
-                    "status": m.status,
-                    "status_reason": m.status_reason,
-                    "created_at": utc(m.created_at).isoformat(),
-                    "approved_at": utc(m.approved_at).isoformat() if m.approved_at else None,
-                    "approved_by_device_id": m.approved_by_device_id,
-                    "revoked_at": utc(m.revoked_at).isoformat() if m.revoked_at else None,
-                    "last_seen": utc(m.last_seen).isoformat(),
-                    "ip_address": m.ip_address,
-                }
+                _serialize_admin_mobile(
+                    m,
+                    revoked_fps=revoked_fps,
+                    customer_name=customer.name if customer else None,
+                )
                 for m in mobile_rows
+            ],
+            "bill_shares": [
+                {
+                    "id": s.id,
+                    "mobile_device_id": s.mobile_device_id,
+                    "bill_id": s.bill_id,
+                    "bill_no": s.bill_no,
+                    "amount": float(s.amount or 0.0),
+                    "share_type": s.share_type,
+                    "device_name": s.device_name,
+                    "device_model": s.device_model,
+                    "shared_at": utc(s.shared_at).isoformat(),
+                }
+                for s in share_rows
+            ],
+        }
+
+    @router.get("/admin/mobile-devices")
+    def all_mobile_devices(
+        offset: int = 0,
+        limit: int = 50,
+        status: Literal["all", "pending", "approved", "revoked"] = "all",
+        location_state: Literal["all", "shared", "old_app", "missing"] = "all",
+        q: str = Query(default="", max_length=200),
+        license_id: uuid.UUID | None = None,
+        auth=Depends(admin),
+        session: Session = Depends(db),
+    ):
+        if offset < 0 or not 1 <= limit <= 500:
+            raise HTTPException(422, "Invalid pagination")
+        result = _query_all_mobiles(
+            session,
+            offset=offset,
+            limit=limit,
+            status=status,
+            location_state=location_state,
+            q=q,
+            license_id=license_id,
+        )
+        record_view(session, auth[0], "admin_mobile_devices_viewed", token_hash=auth[1].token_hash)
+        return result
+
+    @router.get("/admin/mobile-devices/{mobile_id}/locations")
+    def mobile_device_locations(
+        mobile_id: uuid.UUID,
+        limit: int = 50,
+        auth=Depends(admin),
+        session: Session = Depends(db),
+    ):
+        if not 1 <= limit <= 50:
+            raise HTTPException(422, "Limit must be between 1 and 50")
+        mobile = session.get(MobileDevice, str(mobile_id))
+        if not mobile:
+            raise HTTPException(404, "Mobile device not found")
+        rows = list(
+            session.scalars(
+                select(DeviceLocationLog)
+                .where(DeviceLocationLog.mobile_device_id == mobile.id)
+                .order_by(DeviceLocationLog.recorded_at.desc(), DeviceLocationLog.id.desc())
+                .limit(limit)
+            )
+        )
+        record_view(session, auth[0], "admin_mobile_locations_viewed", mobile.id, token_hash=auth[1].token_hash)
+        return {
+            "mobile_id": mobile.id,
+            "license_id": mobile.license_id,
+            "device_name": mobile.device_name,
+            "location_status_label": _mobile_location_status_label(mobile),
+            "total": len(rows),
+            "locations": [
+                {
+                    "id": loc.id,
+                    "lat": loc.lat,
+                    "lng": loc.lng,
+                    "accuracy_m": loc.accuracy_m,
+                    "ip_address": loc.ip_address,
+                    "source": loc.source,
+                    "recorded_at": utc(loc.recorded_at).isoformat(),
+                    "maps_url": f"https://www.google.com/maps?q={loc.lat:.6f},{loc.lng:.6f}",
+                }
+                for loc in rows
+            ],
+        }
+
+    @router.get("/admin/mobile-devices/{mobile_id}/shares")
+    def mobile_device_shares(
+        mobile_id: uuid.UUID,
+        limit: int = 50,
+        auth=Depends(admin),
+        session: Session = Depends(db),
+    ):
+        if not 1 <= limit <= 50:
+            raise HTTPException(422, "Limit must be between 1 and 50")
+        mobile = session.get(MobileDevice, str(mobile_id))
+        if not mobile:
+            raise HTTPException(404, "Mobile device not found")
+        rows = list(
+            session.scalars(
+                select(BillShareLog)
+                .where(BillShareLog.mobile_device_id == mobile.id)
+                .order_by(BillShareLog.shared_at.desc(), BillShareLog.id.desc())
+                .limit(limit)
+            )
+        )
+        record_view(session, auth[0], "admin_mobile_shares_viewed", mobile.id, token_hash=auth[1].token_hash)
+        return {
+            "mobile_id": mobile.id,
+            "license_id": mobile.license_id,
+            "total": len(rows),
+            "shares": [
+                {
+                    "id": s.id,
+                    "bill_id": s.bill_id,
+                    "bill_no": s.bill_no,
+                    "amount": float(s.amount or 0.0),
+                    "share_type": s.share_type,
+                    "device_name": s.device_name,
+                    "device_model": s.device_model,
+                    "shared_at": utc(s.shared_at).isoformat(),
+                }
+                for s in rows
+            ],
+        }
+
+    @router.get("/admin/bill-shares")
+    def bill_shares_list(
+        license_id: uuid.UUID | None = None,
+        mobile_device_id: uuid.UUID | None = None,
+        limit: int = 50,
+        auth=Depends(admin),
+        session: Session = Depends(db),
+    ):
+        if not 1 <= limit <= 50:
+            raise HTTPException(422, "Limit must be between 1 and 50")
+        query = select(BillShareLog, Customer).outerjoin(License, BillShareLog.license_id == License.id).outerjoin(
+            Customer, License.customer_id == Customer.id
+        )
+        if license_id is not None:
+            query = query.where(BillShareLog.license_id == str(license_id))
+        if mobile_device_id is not None:
+            query = query.where(BillShareLog.mobile_device_id == str(mobile_device_id))
+        rows = session.execute(
+            query.order_by(BillShareLog.shared_at.desc(), BillShareLog.id.desc()).limit(limit)
+        ).all()
+        record_view(session, auth[0], "admin_bill_shares_viewed", token_hash=auth[1].token_hash)
+        return {
+            "total": len(rows),
+            "shares": [
+                {
+                    "id": s.id,
+                    "license_id": s.license_id,
+                    "customer": c.name if c else None,
+                    "mobile_device_id": s.mobile_device_id,
+                    "bill_id": s.bill_id,
+                    "bill_no": s.bill_no,
+                    "amount": float(s.amount or 0.0),
+                    "share_type": s.share_type,
+                    "device_name": s.device_name,
+                    "device_model": s.device_model,
+                    "shared_at": utc(s.shared_at).isoformat(),
+                }
+                for s, c in rows
             ],
         }
 
@@ -1043,18 +1353,33 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
         license_limit: int = 20,
         license_q: str = Query(default="", max_length=200),
         license_status: Literal["all", "ACTIVE", "REVOKED", "EXPIRED", "ARCHIVED"] = "all",
+        mobile_offset: int = 0,
+        mobile_limit: int = 20,
+        mobile_status: Literal["all", "pending", "approved", "revoked"] = "all",
+        mobile_location: Literal["all", "shared", "old_app", "missing"] = "all",
+        mobile_q: str = Query(default="", max_length=200),
         network_limit: int = 24,
         auth=Depends(admin),
         session: Session = Depends(db),
     ):
         if (device_offset < 0 or not 1 <= device_limit <= 500
                 or license_offset < 0 or not 1 <= license_limit <= 500
+                or mobile_offset < 0 or not 1 <= mobile_limit <= 500
                 or not 1 <= network_limit <= 500):
             raise HTTPException(422, "Invalid pagination")
         now = clock()
         summary_data = _query_summary(session, now)
         devices_data = _query_devices(session, now, device_offset, device_limit, activity, device_q, device_status, license_id)
         licenses_data = _query_licenses(session, now, license_offset, license_limit, license_q, license_status)
+        mobiles_data = _query_all_mobiles(
+            session,
+            offset=mobile_offset,
+            limit=mobile_limit,
+            status=mobile_status,
+            location_state=mobile_location,
+            q=mobile_q,
+            license_id=license_id,
+        )
         alerts_data = _query_alerts(session)
         audit_data = _query_audit(session)
         if (device_offset == 0 and activity == "all" and device_status == "all"
@@ -1072,6 +1397,7 @@ def create_admin_router(settings, sessions, clock, audit, throttle, request_ip, 
             "summary": summary_data,
             "devices": devices_data,
             "licenses": licenses_data,
+            "mobile_devices": mobiles_data,
             "alerts": alerts_data,
             "audit": audit_data,
             "network": network_data,

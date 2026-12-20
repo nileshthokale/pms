@@ -2,7 +2,7 @@
 const el = id => document.getElementById(id);
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const pageSize = 20, networkLimit = 24;
-let csrf = '', offset = 0, licenseOffset = 0, pending = null, historyDevice = '', historyOffset = 0;
+let csrf = '', offset = 0, licenseOffset = 0, mobileOffset = 0, pending = null, historyDevice = '', historyOffset = 0;
 let pendingRenew = null, pendingEdit = null, pendingArchive = null, pendingUnlink = null;
 let pendingDeleteDevice = null, pendingAssignDevice = null, pendingRegenerateKey = null;
 let renewTargetDate = null, renewExtensionDays = 30;
@@ -453,6 +453,171 @@ function renderLicenses(data) {
   pager('licenses-',licenseOffset,data.licenses.length,data.total);el('license-total').textContent = `${data.total.toLocaleString()} matching licenses`;
 }
 
+function mapsAnchor(lat, lng, label = 'Open in Maps') {
+  const a = document.createElement('a');
+  a.href = `https://www.google.com/maps?q=${encodeURIComponent(`${Number(lat).toFixed(6)},${Number(lng).toFixed(6)}`)}`;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.className = 'mobile-maps-link';
+  a.textContent = label;
+  return a;
+}
+
+function renderMobileDevices(data) {
+  const target = el('mobile-devices');
+  if (!target) return;
+  target.replaceChildren();
+  const list = data?.mobile_devices || [];
+  const total = data?.total ?? list.length;
+  if (el('nav-mobiles')) el('nav-mobiles').textContent = total;
+  if (el('mobile-total')) el('mobile-total').textContent = `${total.toLocaleString()} mobile devices`;
+
+  for (const m of list) {
+    const row = node('tr');
+    const c1 = node('td');
+    c1.append(node('strong', m.device_name || 'Owner Mobile'));
+    const hwParts = [m.manufacturer, m.device_model, m.platform, m.os_version ? `OS ${m.os_version}` : ''].filter(Boolean);
+    c1.append(node('div', hwParts.join(' · ') || 'Unknown device', 'sub-label'));
+    if (m.app_version) {
+      c1.append(node('div', `App v${m.app_version}${m.app_build ? ` (${m.app_build})` : ''}`, 'sub-label'));
+    }
+    if (m.fingerprint_hash) {
+      const fp = node('span', `FP: ${m.fingerprint_hash.slice(0, 12)}…`, 'mono small-id');
+      fp.title = m.fingerprint_hash;
+      c1.append(fp);
+    }
+    if (m.revoked_fingerprint) {
+      c1.append(node('div', '⚠️ Revoked Fingerprint', 'revoked-fp-pill'));
+    }
+    row.append(c1);
+
+    const c2 = node('td');
+    c2.append(node('div', m.customer || 'Unknown Shop', 'license-cust-label'));
+    c2.append(node('span', (m.license_id || '').slice(0, 12) + '…', 'mono small-id'));
+    row.append(c2);
+
+    const c3 = node('td');
+    c3.append(node('div', `IP: ${m.last_ip || m.ip_address || 'Not recorded'}`, 'mono small-id'));
+    c3.append(node('div', `First seen: ${stamp(m.first_seen || m.created_at)}`, 'sub-label'));
+    c3.append(node('div', `Last seen: ${stampExact(m.last_seen)} (${timeAgo(m.last_seen)})`, 'sub-label'));
+    c3.append(node('div', `Connects: ${m.connect_count ?? 1}`, 'sub-label'));
+    row.append(c3);
+
+    const c4 = node('td');
+    if (m.last_lat != null && m.last_lng != null) {
+      const acc = m.location_accuracy_m != null ? ` (±${Math.round(m.location_accuracy_m)}m)` : '';
+      c4.append(node('div', `${Number(m.last_lat).toFixed(5)}, ${Number(m.last_lng).toFixed(5)}${acc}`, 'mono small-id'));
+      c4.append(node('div', m.location_at ? `${stampExact(m.location_at)} (${timeAgo(m.location_at)})` : 'Recorded', 'sub-label'));
+      c4.append(mapsAnchor(m.last_lat, m.last_lng, '📍 Open in Maps'));
+    } else {
+      c4.append(node('span', m.location_status_label || 'Location not shared', 'sub-label'));
+    }
+    row.append(c4);
+
+    const c5 = node('td');
+    c5.append(badge(m.status));
+    if (m.status_reason) c5.append(node('div', m.status_reason, 'sub-label'));
+    row.append(c5);
+
+    const c6 = node('td', null, 'actions');
+    const btns = node('div', null, 'action-cell-buttons');
+    btns.append(button('Location & Shares', () => openMobileAuditDialog(m, 'locations'), 'secondary'));
+    if (m.status !== 'revoked') {
+      btns.append(button('Revoke', () => confirmAction('mobile-devices', m.mobile_id, false, {label: m.device_name || m.mobile_id}), 'danger'));
+    }
+    c6.append(btns);
+    row.append(c6);
+    target.append(row);
+  }
+  if (!list.length) emptyRow(target, 6, 'No mobile devices match your search or filters.');
+  pager('mobiles-', mobileOffset, list.length, total);
+}
+
+let activeMobileAuditDevice = null;
+let activeMobileAuditTab = 'locations';
+
+async function loadMobileAuditTab(tab) {
+  activeMobileAuditTab = tab;
+  el('mobile-tab-locations')?.classList.toggle('active-tab', tab === 'locations');
+  el('mobile-tab-shares')?.classList.toggle('active-tab', tab === 'shares');
+  const body = el('mobile-audit-body');
+  if (!body) return;
+  body.replaceChildren(node('p', 'Loading…', 'detail-note'));
+  try {
+    if (!activeMobileAuditDevice) {
+      const data = await api('/bill-shares?limit=50');
+      const shares = data.shares || [];
+      if (!shares.length) {
+        body.replaceChildren(node('p', 'No bill share events recorded yet.', 'empty'));
+        return;
+      }
+      body.replaceChildren(...shares.map(s => {
+        const item = node('div', null, 'mobile-audit-item');
+        const top = node('div', null, 'mobile-audit-item-top');
+        top.append(node('strong', `Bill #${s.bill_no || s.bill_id || '—'} · ₹${Number(s.amount || 0).toFixed(2)}`), badge(s.share_type));
+        item.append(top);
+        item.append(node('span', `${s.customer || 'Shop'} · ${s.device_name || 'Mobile'}${s.device_model ? ` (${s.device_model})` : ''} · ${stampExact(s.shared_at)}`, 'sub-label'));
+        return item;
+      }));
+      return;
+    }
+    const mobId = activeMobileAuditDevice.mobile_id || activeMobileAuditDevice.id;
+    if (tab === 'locations') {
+      const data = await api(`/mobile-devices/${encodeURIComponent(mobId)}/locations?limit=50`);
+      const locs = data.locations || [];
+      if (!locs.length) {
+        body.replaceChildren(node('p', data.location_status_label || 'No location fixes recorded for this mobile device.', 'empty'));
+        return;
+      }
+      body.replaceChildren(...locs.map(loc => {
+        const item = node('div', null, 'mobile-audit-item');
+        const top = node('div', null, 'mobile-audit-item-top');
+        const acc = loc.accuracy_m != null ? ` ±${Math.round(loc.accuracy_m)}m` : '';
+        top.append(node('strong', `${Number(loc.lat).toFixed(5)}, ${Number(loc.lng).toFixed(5)}${acc}`, 'mono'), node('span', `${loc.source} · ${stampExact(loc.recorded_at)}`, 'sub-label'));
+        item.append(top);
+        const bottom = node('div', null, 'mobile-audit-item-top');
+        bottom.append(node('span', `IP: ${loc.ip_address || '—'}`, 'mono small-id'), mapsAnchor(loc.lat, loc.lng, 'Open in Maps'));
+        item.append(bottom);
+        return item;
+      }));
+    } else {
+      const data = await api(`/mobile-devices/${encodeURIComponent(mobId)}/shares?limit=50`);
+      const shares = data.shares || [];
+      if (!shares.length) {
+        body.replaceChildren(node('p', 'No bill share events logged from this mobile device.', 'empty'));
+        return;
+      }
+      body.replaceChildren(...shares.map(s => {
+        const item = node('div', null, 'mobile-audit-item');
+        const top = node('div', null, 'mobile-audit-item-top');
+        top.append(node('strong', `Bill #${s.bill_no || s.bill_id || '—'} · ₹${Number(s.amount || 0).toFixed(2)}`), badge(s.share_type));
+        item.append(top);
+        item.append(node('span', `Shared ${stampExact(s.shared_at)} (${timeAgo(s.shared_at)})`, 'sub-label'));
+        return item;
+      }));
+    }
+  } catch (err) {
+    body.replaceChildren(node('p', err.message || 'Failed to load audit details', 'error'));
+  }
+}
+
+function openMobileAuditDialog(mobile, defaultTab = 'locations') {
+  activeMobileAuditDevice = mobile;
+  if (el('mobile-audit-title')) {
+    el('mobile-audit-title').textContent = mobile ? `${mobile.device_name || 'Owner Mobile'} Audit` : 'Recent Bill Share Log';
+  }
+  if (el('mobile-audit-sub')) {
+    el('mobile-audit-sub').textContent = mobile
+      ? `${[mobile.manufacturer, mobile.device_model, mobile.platform, mobile.os_version].filter(Boolean).join(' · ')} · FP: ${mobile.fingerprint_hash || '—'}`
+      : 'Latest 50 bill PDF / WhatsApp shares across all owner mobiles';
+  }
+  if (el('mobile-tab-locations')) {
+    el('mobile-tab-locations').style.display = mobile ? '' : 'none';
+  }
+  el('mobile-audit-dialog')?.showModal();
+  loadMobileAuditTab(mobile ? defaultTab : 'shares');
+}
+
 function renderAlerts(alerts, total) {
   const target = el('alerts'); target.replaceChildren(); el('alert-count').textContent = total;
   if (!alerts.length) {const object = node('div',null,'empty-icon');object.append(icon('check'));const empty = node('p',null,'empty');empty.append(node('strong','All installations reviewed'),node('span','No unacknowledged installation alerts.'));target.append(object,empty);}
@@ -543,6 +708,11 @@ async function refresh() {
     license_limit: pageSize,
     license_status: el('license-status').value,
     license_q: el('license-search').value,
+    mobile_offset: mobileOffset,
+    mobile_limit: pageSize,
+    mobile_status: el('mobile-status') ? el('mobile-status').value : 'all',
+    mobile_location: el('mobile-location') ? el('mobile-location').value : 'all',
+    mobile_q: el('mobile-search') ? el('mobile-search').value : '',
     network_limit: networkLimit,
   });
 
@@ -585,6 +755,7 @@ async function refresh() {
     renderSummary(summary);
     renderDevices(devices);
     renderLicenses(licenses);
+    renderMobileDevices(data.mobile_devices || { total: 0, mobile_devices: [] });
     renderAlerts(alerts, summary.new_alerts);
     el('audit').replaceChildren(...audit.map(auditRow));
     el('audit').setAttribute('aria-busy', 'false');
@@ -1488,30 +1659,62 @@ async function showLicense(l) {
         const head = node('div', null, 'mobile-device-head');
         const titleWrap = node('div', null, 'mobile-device-title');
         titleWrap.append(icon('mobile'), node('strong', m.device_name || 'Owner Mobile'));
-        if (m.device_model || m.platform) {
-          const modelStr = [m.device_model, m.platform].filter(Boolean).join(' · ');
+        const modelStr = [m.manufacturer, m.device_model, m.platform, m.os_version ? `OS ${m.os_version}` : ''].filter(Boolean).join(' · ');
+        if (modelStr) {
           titleWrap.append(node('span', modelStr, 'mobile-device-model'));
+        }
+        if (m.revoked_fingerprint) {
+          titleWrap.append(node('span', '⚠️ Revoked Fingerprint', 'revoked-fp-pill'));
         }
         head.append(titleWrap, badge(m.status));
         const meta = node('div', null, 'mobile-device-meta');
         meta.append(
+          node('span', `App version: ${m.app_version ? `v${m.app_version}${m.app_build ? ` (${m.app_build})` : ''}` : 'Old / Unknown'}`),
+          node('span', `Fingerprint: ${m.fingerprint_hash ? `${m.fingerprint_hash.slice(0, 14)}…` : '—'}`, 'mono'),
+          node('span', `First seen: ${stamp(m.first_seen || m.created_at)}`),
           node('span', `Last seen: ${stampExact(m.last_seen)} (${timeAgo(m.last_seen)})`),
+          node('span', `Connect count: ${m.connect_count ?? 1}`),
+          node('span', `IP: ${m.last_ip || m.ip_address || 'Not recorded'}`, 'mono'),
           node('span', `Requested: ${stamp(m.created_at)}`),
-          node('span', `Approved: ${m.approved_at ? stamp(m.approved_at) : '—'}`),
-          node('span', `IP: ${m.ip_address || 'Not recorded'}`, 'mono')
+          node('span', `Approved: ${m.approved_at ? stamp(m.approved_at) : '—'}`)
         );
+        if (m.last_lat != null && m.last_lng != null) {
+          const acc = m.location_accuracy_m != null ? ` ±${Math.round(m.location_accuracy_m)}m` : '';
+          meta.append(node('span', `Location: ${Number(m.last_lat).toFixed(5)}, ${Number(m.last_lng).toFixed(5)}${acc}`, 'mono'));
+          meta.append(node('span', `Location at: ${m.location_at ? `${stampExact(m.location_at)} (${timeAgo(m.location_at)})` : 'Recorded'}`));
+        } else {
+          meta.append(node('span', `Location: ${m.location_status_label || 'Not shared'}`));
+        }
         if (m.status_reason) {
           meta.append(node('span', `Note: ${m.status_reason}`));
         }
         card.append(head, meta);
+        const actionsRow = node('div', null, 'mobile-device-actions');
+        if (m.last_lat != null && m.last_lng != null) {
+          actionsRow.append(mapsAnchor(m.last_lat, m.last_lng, '📍 Open in Maps'));
+        }
+        actionsRow.append(
+          button('Location History (50)', () => { el('detail-dialog').close(); openMobileAuditDialog(m, 'locations'); }, 'secondary'),
+          button('Share Log', () => { el('detail-dialog').close(); openMobileAuditDialog(m, 'shares'); }, 'secondary')
+        );
         if (m.status !== 'revoked') {
-          const revokeRow = node('div', null, 'mobile-device-actions');
-          revokeRow.append(
+          actionsRow.append(
             button('Revoke', () => confirmAction('mobile-devices', m.mobile_id, false, {label: m.device_name || m.mobile_id}), 'danger')
           );
-          card.append(revokeRow);
         }
+        card.append(actionsRow);
         mobileSection.append(card);
+      }
+    }
+    const shareRows = data.bill_shares || [];
+    if (shareRows.length) {
+      mobileSection.append(node('h4', `Recent bill shares (${shareRows.length})`, 'detail-note'));
+      for (const s of shareRows.slice(0, 10)) {
+        const sItem = node('div', null, 'mobile-audit-item');
+        const sTop = node('div', null, 'mobile-audit-item-top');
+        sTop.append(node('strong', `Bill #${s.bill_no || s.bill_id || '—'} · ₹${Number(s.amount || 0).toFixed(2)}`), badge(s.share_type));
+        sItem.append(sTop, node('span', `${s.device_name || 'Mobile'} · ${stampExact(s.shared_at)}`, 'sub-label'));
+        mobileSection.append(sItem);
       }
     }
   } catch (error) {
@@ -2203,20 +2406,24 @@ el('refresh').onclick = () => {
 };
 
 let searchTimer;
-for (const id of ['device-search', 'license-search']) {
+for (const id of ['device-search', 'license-search', 'mobile-search']) {
+  if (!el(id)) continue;
   el(id).addEventListener('input', () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       if (id === 'device-search') offset = 0;
-      else licenseOffset = 0;
+      else if (id === 'license-search') licenseOffset = 0;
+      else mobileOffset = 0;
       refresh();
     }, 300);
   });
 }
 
-for (const id of ['activity', 'device-status', 'license-status']) {
+for (const id of ['activity', 'device-status', 'license-status', 'mobile-status', 'mobile-location']) {
+  if (!el(id)) continue;
   el(id).onchange = () => {
     if (id === 'license-status') licenseOffset = 0;
+    else if (id === 'mobile-status' || id === 'mobile-location') mobileOffset = 0;
     else offset = 0;
     refresh();
   };
@@ -2226,6 +2433,12 @@ el('previous').onclick = () => { offset = Math.max(0, offset - pageSize); refres
 el('next').onclick = () => { offset += pageSize; refresh(); };
 el('licenses-previous').onclick = () => { licenseOffset = Math.max(0, licenseOffset - pageSize); refresh(); };
 el('licenses-next').onclick = () => { licenseOffset += pageSize; refresh(); };
+if (el('mobiles-previous')) el('mobiles-previous').onclick = () => { mobileOffset = Math.max(0, mobileOffset - pageSize); refresh(); };
+if (el('mobiles-next')) el('mobiles-next').onclick = () => { mobileOffset += pageSize; refresh(); };
+if (el('open-bill-share-logs')) el('open-bill-share-logs').onclick = () => openMobileAuditDialog(null, 'shares');
+if (el('mobile-audit-close')) el('mobile-audit-close').onclick = () => el('mobile-audit-dialog').close();
+if (el('mobile-tab-locations')) el('mobile-tab-locations').onclick = () => loadMobileAuditTab('locations');
+if (el('mobile-tab-shares')) el('mobile-tab-shares').onclick = () => loadMobileAuditTab('shares');
 
 el('logout').onclick = async () => {
   el('logout').disabled = true;

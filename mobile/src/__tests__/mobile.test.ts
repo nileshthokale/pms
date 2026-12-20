@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { inflateSync } from 'node:zlib';
 import { API_BASE, AUTO_REFRESH_INTERVAL_MS, LIST_PAGE_SIZE, STATUS_POLL_INTERVAL_MS } from '../config';
 import {
@@ -10,6 +10,14 @@ import {
 } from '../utils/billPdf';
 import { TRANSLATIONS, t } from '../i18n/translations';
 import { detectDeviceDefaults, formatINR, formatNumberIN } from '../utils/format';
+import { getOrCreateStableInstallId } from '../utils/deviceInfo';
+import {
+  LocationAccessError,
+  type LocationAdapter,
+  evaluateLocationGateOnOpen,
+  hasAcceptedLocationConsent,
+  requestConsentAndCaptureLocation,
+} from '../utils/location';
 import { buildBillWhatsAppText, buildWhatsAppShareUrl } from '../utils/whatsapp';
 import {
   clearAuthAndCache,
@@ -23,7 +31,13 @@ import {
   type StorageLike,
   writeEndpointCache,
 } from '../utils/storage';
-import { ApiError, getOwnerBills, getOwnerStock, getOwnerSummary } from '../services/api';
+import {
+  ApiError,
+  getOwnerBills,
+  getOwnerStock,
+  getOwnerSummary,
+  logOwnerBillShare,
+} from '../services/api';
 
 class MemoryStorage implements StorageLike {
   private map = new Map<string, string>();
@@ -439,5 +453,109 @@ describe('A5 Bill PDF generation', () => {
     expect(text).toContain('Continued on next page');
     expect(text).not.toContain('undefined');
     expect(text).not.toContain('NaN');
+  });
+});
+
+describe('Location security gate, device traits, and bill share logging', () => {
+  it('requires one-time disclosure, asks permission once, and silently sends fix on reopen', async () => {
+    const storage = new MemoryStorage();
+    let osPerm: 'prompt' | 'granted' | 'denied' = 'prompt';
+    let requestCalls = 0;
+
+    const adapter: LocationAdapter = {
+      isNativePlatform: () => true,
+      checkPermission: async () => osPerm,
+      requestPermission: async () => {
+        requestCalls += 1;
+        osPerm = 'granted';
+        return osPerm;
+      },
+      getCurrentPosition: async () => ({ lat: 19.3919, lng: 74.6487, accuracy_m: 14 }),
+      exitApp: async () => true,
+    };
+
+    // First boot requires disclosure without popping OS permission
+    const first = await evaluateLocationGateOnOpen(adapter, storage);
+    expect(first.status).toBe('needs_disclosure');
+    expect(requestCalls).toBe(0);
+    expect(hasAcceptedLocationConsent(storage)).toBe(false);
+
+    // Owner clicks [Allow Location] -> OS prompt triggered once, location captured
+    const allowed = await requestConsentAndCaptureLocation(adapter, storage);
+    expect(allowed.status).toBe('granted');
+    expect(requestCalls).toBe(1);
+    expect(hasAcceptedLocationConsent(storage)).toBe(true);
+    if (allowed.status === 'granted') {
+      expect(allowed.fix.lat).toBeCloseTo(19.3919, 4);
+      expect(allowed.fix.lng).toBeCloseTo(74.6487, 4);
+    }
+
+    // Reopening app checks silently and captures fix with NO second permission popup
+    const reopen = await evaluateLocationGateOnOpen(adapter, storage);
+    expect(reopen.status).toBe('granted');
+    expect(requestCalls).toBe(1);
+
+    // Revoking OS permission later immediately blocks access
+    osPerm = 'denied';
+    const revoked = await evaluateLocationGateOnOpen(adapter, storage);
+    expect(revoked.status).toBe('blocked');
+    if (revoked.status === 'blocked') {
+      expect(revoked.reason).toBe('denied');
+    }
+
+    // Restoring OS permission but turning GPS off still blocks until enabled
+    osPerm = 'granted';
+    adapter.getCurrentPosition = async () => {
+      throw new LocationAccessError('gps_off', 'GPS disabled');
+    };
+    const gpsOff = await evaluateLocationGateOnOpen(adapter, storage);
+    expect(gpsOff.status).toBe('blocked');
+    if (gpsOff.status === 'blocked') {
+      expect(gpsOff.reason).toBe('gps_off');
+    }
+  });
+
+  it('persists a stable install_id and translates EN/MR location disclosure text', () => {
+    const storage = new MemoryStorage();
+    const first = getOrCreateStableInstallId(null, storage);
+    const second = getOrCreateStableInstallId(null, storage);
+    expect(first).toBeTruthy();
+    expect(second).toBe(first);
+
+    expect(TRANSLATIONS.en.locationDisclosureText).toContain('Desktop software is not affected.');
+    expect(TRANSLATIONS.mr.locationDisclosureText).toContain('डेस्कटॉप सॉफ्टवेअरवर कोणताही परिणाम होत नाही.');
+  });
+
+  it('posts bill share audit event and stays non-blocking on network failure', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await logOwnerBillShare('tok-123', {
+        bill_id: 42,
+        bill_no: '2026-042',
+        amount: 450.5,
+        share_type: 'pdf_share',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(String(url)).toContain('/owner/bill-share-log');
+      expect((init as RequestInit).method).toBe('POST');
+      const sent = JSON.parse(String((init as RequestInit).body));
+      expect(sent.bill_no).toBe('2026-042');
+      expect(sent.share_type).toBe('pdf_share');
+      expect(sent.amount).toBe(450.5);
+
+      fetchMock.mockRejectedValueOnce(new Error('offline'));
+      await expect(
+        logOwnerBillShare('tok-123', {
+          bill_id: 43,
+          bill_no: '2026-043',
+          amount: 100,
+          share_type: 'whatsapp_text',
+        })
+      ).resolves.toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

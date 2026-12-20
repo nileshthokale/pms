@@ -12,11 +12,37 @@ export type StockFilter =
 
 export type MobileStatus = 'pending' | 'approved' | 'revoked';
 
+export type BillShareType = 'pdf_share' | 'pdf_download' | 'whatsapp_text';
+
+export interface DeviceTraits {
+  device_name: string;
+  device_model: string;
+  manufacturer: string;
+  platform: string;
+  os_version: string;
+  app_version: string;
+  app_build: string;
+  install_id: string;
+  language: string;
+  timezone: string;
+}
+
 export interface ConnectPayload {
   license_key: string;
   device_name: string;
   device_model?: string;
+  manufacturer?: string;
   platform?: string;
+  os_version?: string;
+  app_version?: string;
+  app_build?: string;
+  install_id?: string;
+  language?: string;
+  timezone?: string;
+  location_sharing?: string;
+  lat?: number;
+  lng?: number;
+  accuracy_m?: number;
 }
 
 export interface ConnectResponse {
@@ -25,6 +51,8 @@ export interface ConnectResponse {
   status: MobileStatus;
   shop_name?: string;
   mobile_limit?: number;
+  connect_count?: number;
+  revoked_fingerprint?: boolean;
   message?: string;
 }
 
@@ -37,6 +65,14 @@ export interface OwnerStatusResponse {
   shop_name?: string;
   last_synced_at?: string | null;
   reason?: string | null;
+  location_sharing?: string | null;
+  location_at?: string | null;
+}
+
+export interface LocationFix {
+  lat: number;
+  lng: number;
+  accuracy_m?: number | null;
 }
 
 export interface ShopProfile {

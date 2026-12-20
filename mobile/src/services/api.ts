@@ -2,8 +2,11 @@ import { API_BASE, LIST_PAGE_SIZE } from '../config';
 import type {
   BillDetailResponse,
   BillsResponse,
+  BillShareType,
   ConnectPayload,
   ConnectResponse,
+  DeviceTraits,
+  LocationFix,
   OutstandingResponse,
   OwnerStatusResponse,
   PartyLedgerResponse,
@@ -299,4 +302,74 @@ export function getOwnerBillDetail(
     `bill_${encodedId}`,
     token
   );
+}
+
+export async function postOwnerLocation(
+  token: string,
+  payload: {
+    fix?: LocationFix | null;
+    location_sharing: string;
+    source?: 'connect' | 'open' | 'status';
+    traits?: Partial<DeviceTraits>;
+  }
+): Promise<void> {
+  try {
+    await fetch(`${API_BASE}/owner/location`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        ...(payload.fix
+          ? {
+              lat: payload.fix.lat,
+              lng: payload.fix.lng,
+              ...(payload.fix.accuracy_m != null
+                ? { accuracy_m: payload.fix.accuracy_m }
+                : {}),
+            }
+          : {}),
+        location_sharing: payload.location_sharing,
+        source: payload.source || 'open',
+        ...(payload.traits?.os_version ? { os_version: payload.traits.os_version } : {}),
+        ...(payload.traits?.app_version ? { app_version: payload.traits.app_version } : {}),
+        ...(payload.traits?.app_build ? { app_build: payload.traits.app_build } : {}),
+        ...(payload.traits?.language ? { language: payload.traits.language } : {}),
+        ...(payload.traits?.timezone ? { timezone: payload.traits.timezone } : {}),
+      }),
+    });
+  } catch {
+    // Non-blocking on transient network issues
+  }
+}
+
+export async function logOwnerBillShare(
+  token: string,
+  payload: {
+    bill_id: string | number;
+    bill_no: string;
+    amount: number;
+    share_type: BillShareType;
+  }
+): Promise<void> {
+  try {
+    await fetch(`${API_BASE}/owner/bill-share-log`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        bill_id: String(payload.bill_id ?? ''),
+        bill_no: payload.bill_no || '',
+        amount: Number(payload.amount || 0),
+        share_type: payload.share_type,
+      }),
+    });
+  } catch {
+    // Share logging must never prevent or fail PDF sharing on the owner device
+  }
 }

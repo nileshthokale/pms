@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { App as CapApp } from '@capacitor/app';
 import { ArrowDown, Clock, RefreshCw } from 'lucide-react';
 import { AUTO_REFRESH_INTERVAL_MS, LIST_PAGE_SIZE } from './config';
 import {
@@ -9,7 +10,16 @@ import {
   getOwnerStock,
   getOwnerSummary,
   logoutOwnerPhone,
+  postOwnerLocation,
 } from './services/api';
+import { getDeviceTraits } from './utils/deviceInfo';
+import {
+  defaultLocationAdapter,
+  evaluateLocationGateOnOpen,
+  hasAcceptedLocationConsent,
+  requestConsentAndCaptureLocation,
+  setAcceptedLocationConsent,
+} from './utils/location';
 import type {
   BillsResponse,
   ConnectResponse,
@@ -41,6 +51,7 @@ import { BottomNav } from './components/BottomNav';
 import { LoginScreen } from './screens/LoginScreen';
 import { PendingScreen } from './screens/PendingScreen';
 import { RevokedScreen } from './screens/RevokedScreen';
+import { LocationGateScreen } from './screens/LocationGateScreen';
 import { HomeScreen } from './screens/HomeScreen';
 import { StockScreen } from './screens/StockScreen';
 import { UdhariScreen } from './screens/UdhariScreen';
@@ -48,6 +59,7 @@ import { BillsScreen } from './screens/BillsScreen';
 import { MoreScreen } from './screens/MoreScreen';
 
 type AuthView = 'login' | 'checking' | 'pending' | 'approved' | 'revoked';
+type LocationGateView = 'checking' | 'disclosure' | 'blocked' | 'granted';
 
 interface ResourceState<T> {
   data: T | null;
@@ -139,6 +151,13 @@ export function App() {
   const [stockLoadingMore, setStockLoadingMore] = useState(false);
   const [billsLoadingMore, setBillsLoadingMore] = useState(false);
   const lastAutoRefreshRef = useRef<number>(0);
+  const lastLocationSyncRef = useRef<number>(0);
+
+  const [locationGate, setLocationGate] = useState<LocationGateView>(() =>
+    hasAcceptedLocationConsent() ? 'checking' : 'disclosure'
+  );
+  const [locationBusy, setLocationBusy] = useState(false);
+  const [locationError, setLocationError] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLElement | null>(null);
 
@@ -415,28 +434,97 @@ export function App() {
     void loadBills(currentLen, true);
   }, [loadBills, billsLoadingMore, billsState.loading, billsState.data]);
 
-  // Fetch when approved or when tab/filters change
+  // Fetch when approved AND location gate passes or when tab/filters change
   useEffect(() => {
-    if (authView !== 'approved' || !token) return;
+    if (authView !== 'approved' || !token || locationGate !== 'granted') return;
     if (activeTab === 'home' || activeTab === 'more') {
       void loadSummary();
     }
-  }, [authView, token, activeTab, loadSummary]);
+  }, [authView, token, locationGate, activeTab, loadSummary]);
+
+  const syncLocationOnOpen = useCallback(
+    async (forcePromptIfNeeded = false) => {
+      if (!token) return;
+      const now = Date.now();
+      if (!forcePromptIfNeeded && locationGate === 'granted' && now - lastLocationSyncRef.current < 5000) {
+        return;
+      }
+      const outcome = await evaluateLocationGateOnOpen(defaultLocationAdapter);
+      if (outcome.status === 'granted') {
+        lastLocationSyncRef.current = now;
+        setLocationError(null);
+        setLocationGate('granted');
+        const traits = await getDeviceTraits();
+        void postOwnerLocation(token, {
+          fix: outcome.fix,
+          location_sharing: 'granted',
+          source: 'open',
+          traits,
+        });
+      } else if (outcome.status === 'needs_disclosure') {
+        setLocationError(null);
+        setLocationGate('disclosure');
+      } else {
+        setLocationError(outcome.message);
+        setLocationGate('blocked');
+        void postOwnerLocation(token, {
+          location_sharing: outcome.reason,
+          source: 'open',
+        });
+      }
+    },
+    [token, locationGate]
+  );
 
   useEffect(() => {
-    if (authView !== 'approved' || !token || activeTab !== 'stock') return;
+    if (authView !== 'approved' || !token) return;
+    void syncLocationOnOpen(true);
+  }, [authView, token, syncLocationOnOpen]);
+
+  const handleAllowLocation = async () => {
+    if (!token || locationBusy) return;
+    setLocationBusy(true);
+    setLocationError(null);
+    try {
+      const outcome = await requestConsentAndCaptureLocation(defaultLocationAdapter);
+      if (outcome.status === 'granted') {
+        lastLocationSyncRef.current = Date.now();
+        setLocationError(null);
+        setLocationGate('granted');
+        const traits = await getDeviceTraits();
+        void postOwnerLocation(token, {
+          fix: outcome.fix,
+          location_sharing: 'granted',
+          source: 'open',
+          traits,
+        });
+      } else {
+        setLocationError(outcome.message);
+        setLocationGate('blocked');
+        void postOwnerLocation(token, {
+          location_sharing: outcome.reason,
+          source: 'open',
+        });
+      }
+    } finally {
+      setLocationBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (authView !== 'approved' || !token || locationGate !== 'granted' || activeTab !== 'stock') return;
     void loadStock();
-  }, [authView, token, activeTab, loadStock]);
+  }, [authView, token, locationGate, activeTab, loadStock]);
 
   useEffect(() => {
-    if (authView !== 'approved' || !token || activeTab !== 'udhari') return;
+    if (authView !== 'approved' || !token || locationGate !== 'granted' || activeTab !== 'udhari') return;
     void loadUdhari();
-  }, [authView, token, activeTab, loadUdhari]);
+  }, [authView, token, locationGate, activeTab, loadUdhari]);
 
   useEffect(() => {
-    if (authView !== 'approved' || !token || activeTab !== 'bills') return;
+    if (authView !== 'approved' || !token || locationGate !== 'granted' || activeTab !== 'bills') return;
     void loadBills();
-  }, [authView, token, activeTab, loadBills]);
+  }, [authView, token, locationGate, activeTab, loadBills]);
 
   const refreshActiveTab = useCallback(async () => {
     if (authView !== 'approved' || !token) return;
@@ -479,23 +567,40 @@ export function App() {
   // Auto-refresh every 30s while open and immediately on foreground / reconnect
   useEffect(() => {
     if (authView !== 'approved' || !token) return;
-    const triggerAutoRefresh = (minGapMs: number) => {
+    const triggerAutoRefresh = (minGapMs: number, checkLocation = false) => {
+      if (checkLocation) {
+        void syncLocationOnOpen(false);
+      }
+      if (locationGate !== 'granted') return;
       const now = Date.now();
       if (now - lastAutoRefreshRef.current < minGapMs) return;
       lastAutoRefreshRef.current = now;
       void refreshRef.current();
     };
     const intervalId = window.setInterval(
-      () => triggerAutoRefresh(AUTO_REFRESH_INTERVAL_MS - 1000),
+      () => triggerAutoRefresh(AUTO_REFRESH_INTERVAL_MS - 1000, false),
       AUTO_REFRESH_INTERVAL_MS
     );
     const onVisibility = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        triggerAutoRefresh(2000);
+        triggerAutoRefresh(2000, true);
       }
     };
-    const onFocus = () => triggerAutoRefresh(2000);
-    const onOnline = () => triggerAutoRefresh(1000);
+    const onFocus = () => triggerAutoRefresh(2000, true);
+    const onOnline = () => triggerAutoRefresh(1000, false);
+
+    let capListenerRemove: (() => Promise<void>) | null = null;
+    try {
+      void CapApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) {
+          triggerAutoRefresh(2000, true);
+        }
+      }).then((handle) => {
+        capListenerRemove = () => handle.remove();
+      }).catch(() => {});
+    } catch {
+      // Ignore in plain web/test runtime
+    }
 
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('focus', onFocus);
@@ -505,8 +610,11 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('online', onOnline);
+      if (capListenerRemove) {
+        void capListenerRemove();
+      }
     };
-  }, [authView, token]);
+  }, [authView, token, locationGate, syncLocationOnOpen]);
 
   const {
     pullDistance,
@@ -558,6 +666,9 @@ export function App() {
       await logoutOwnerPhone(currentToken);
     }
     clearAuthAndCache();
+    setAcceptedLocationConsent(false);
+    setLocationGate('disclosure');
+    setLocationError(null);
     setToken(null);
     setDeviceMeta(null);
     resetAllDataState();
@@ -621,6 +732,36 @@ export function App() {
         reason={revokedInfo.reason}
         isExpired={revokedInfo.isExpired}
         onReconnect={() => void handleLogout()}
+      />
+    );
+  }
+
+  if (authView === 'approved' && locationGate === 'checking') {
+    return (
+      <div className="auth-screen">
+        <header className="auth-hero">
+          <div style={{ fontWeight: 800, fontSize: '1.05rem' }}>
+            {strings.appName}
+          </div>
+        </header>
+        <main className="auth-body" style={{ justifyContent: 'center', alignItems: 'center' }}>
+          <RefreshCw size={26} className="spin" color="var(--teal-700)" />
+          <div className="muted-label">{strings.locationCheckingButton}</div>
+        </main>
+      </div>
+    );
+  }
+
+  if (authView === 'approved' && locationGate !== 'granted') {
+    return (
+      <LocationGateScreen
+        lang={lang}
+        blocked={locationGate === 'blocked'}
+        errorMessage={locationError}
+        busy={locationBusy}
+        onChangeLang={handleChangeLang}
+        onAllowLocation={handleAllowLocation}
+        onExit={() => defaultLocationAdapter.exitApp()}
       />
     );
   }

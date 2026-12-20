@@ -801,11 +801,14 @@ class LicenseValidityPanel(QWidget):
         for idx, dev in enumerate(rows):
             mobile_id = str(dev.get("id") or dev.get("device_id") or "")
             name = str(dev.get("device_name") or "Owner Mobile")
-            model = str(dev.get("device_model") or "")
-            platform = str(dev.get("platform") or "")
-            model_plat = " · ".join(x for x in (model, platform) if x) or "—"
+            manufacturer = str(dev.get("manufacturer") or "").strip()
+            model = str(dev.get("device_model") or "").strip()
+            platform = str(dev.get("platform") or "").strip()
+            model_plat = " · ".join(x for x in (manufacturer, model, platform) if x) or "—"
             status = str(dev.get("status") or "").lower()
             status_text = "Pending Approval" if status == "pending" else status.title()
+            if dev.get("revoked_fingerprint"):
+                status_text += " (Revoked FP)"
             last_seen = format_sync_timestamp(
                 dev.get("last_seen") or dev.get("created_at")
             )

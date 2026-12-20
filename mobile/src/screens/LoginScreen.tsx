@@ -4,7 +4,9 @@ import { Eye, EyeOff, KeyRound, ShieldCheck, Smartphone } from 'lucide-react';
 import type { ConnectResponse, Lang } from '../types';
 import { t } from '../i18n/translations';
 import { ApiError, connectOwnerPhone } from '../services/api';
+import { getDeviceTraits } from '../utils/deviceInfo';
 import { detectDeviceDefaults } from '../utils/format';
+import { hasAcceptedLocationConsent } from '../utils/location';
 import { LanguageToggle } from '../components/LanguageToggle';
 
 interface LoginScreenProps {
@@ -40,11 +42,22 @@ export function LoginScreen({
     setErrorMsg(null);
 
     try {
+      const traits = await getDeviceTraits();
       const resp = await connectOwnerPhone({
         license_key: cleanedKey,
         device_name: finalDeviceName,
-        device_model: defaults.deviceModel,
-        platform: defaults.platform,
+        device_model: traits.device_model || defaults.deviceModel,
+        manufacturer: traits.manufacturer,
+        platform: traits.platform || defaults.platform,
+        os_version: traits.os_version,
+        app_version: traits.app_version,
+        app_build: traits.app_build,
+        install_id: traits.install_id,
+        language: traits.language,
+        timezone: traits.timezone,
+        location_sharing: hasAcceptedLocationConsent()
+          ? 'granted'
+          : 'pending_permission',
       });
       // Immediately clear license key from React state — never store it
       setLicenseKey('');

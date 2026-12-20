@@ -2491,8 +2491,15 @@ td.actions .action-cell-buttons {
 .mobile-device-title strong{font-size:13px;font-weight:500;color:#fff}
 .mobile-device-model{font-size:11px;color:var(--soft);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
 .mobile-device-meta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 14px;font-size:11px;color:var(--soft)}
-.mobile-device-actions{display:flex;justify-content:flex-end;gap:8px;padding-top:6px;border-top:1px solid var(--line)}
-.mobile-device-actions button{min-height:32px;padding:5px 12px;font-size:12px}
+.mobile-device-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding-top:6px;border-top:1px solid var(--line)}
+.mobile-device-actions button,.mobile-device-actions a{min-height:32px;padding:5px 12px;font-size:12px}
+.revoked-fp-pill{display:inline-flex;align-items:center;gap:4px;font-size:10px;font-weight:600;color:#fca5a5;background:#2b1116;border:1px solid #7f1d1d;border-radius:4px;padding:2px 7px}
+.mobile-maps-link{display:inline-flex;align-items:center;gap:4px;color:var(--cyan);text-decoration:none;font-size:11px;border:1px solid #164e63;background:#082026;border-radius:4px;padding:3px 8px;width:fit-content}
+.mobile-maps-link:hover{background:#0c2d36;text-decoration:underline}
+.mobile-audit-tabs{display:flex;gap:8px;margin:12px 0}
+.mobile-audit-tabs button.active-tab{border-color:var(--cyan);color:#fff;background:#0f2930}
+.mobile-audit-item{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:#080808;margin-bottom:8px;font-size:12px}
+.mobile-audit-item-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 @media(max-width:600px){.mobile-device-meta{grid-template-columns:1fr}}
 
 

@@ -1,7 +1,7 @@
 """Central schema only; independent from the local pharmacy SQLite schema."""
 from datetime import datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -92,21 +92,74 @@ class MobileDevice(Base):
     __table_args__ = (
         CheckConstraint("status IN ('pending', 'approved', 'revoked')"),
         Index("ix_mobile_devices_license_status", "license_id", "status"),
+        Index("ix_mobile_devices_license_install", "license_id", "install_id"),
+        Index("ix_mobile_devices_fingerprint", "fingerprint_hash"),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     license_id: Mapped[str] = mapped_column(ForeignKey("licenses.id"), index=True, nullable=False)
     device_name: Mapped[str] = mapped_column(String(120), default="")
     device_model: Mapped[str] = mapped_column(String(120), default="")
+    manufacturer: Mapped[str] = mapped_column(String(120), default="")
     platform: Mapped[str] = mapped_column(String(30), default="web")
+    os_version: Mapped[str] = mapped_column(String(60), default="")
+    app_version: Mapped[str] = mapped_column(String(60), default="")
+    app_build: Mapped[str] = mapped_column(String(40), default="")
+    install_id: Mapped[str] = mapped_column(String(128), default="")
+    fingerprint_hash: Mapped[str] = mapped_column(String(64), default="")
+    language: Mapped[str] = mapped_column(String(30), default="")
+    timezone: Mapped[str] = mapped_column(String(80), default="")
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     status: Mapped[str] = mapped_column(String(20), index=True, default="pending")
     status_reason: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    first_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    connect_count: Mapped[int] = mapped_column(Integer, default=1)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     approved_by_device_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    last_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    last_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
+    location_accuracy_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    location_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    location_sharing: Mapped[str] = mapped_column(String(40), default="unknown")
+
+
+class DeviceLocationLog(Base):
+    __tablename__ = "device_location_log"
+    __table_args__ = (
+        Index("ix_device_location_log_device_time", "mobile_device_id", "recorded_at"),
+        Index("ix_device_location_log_license_time", "license_id", "recorded_at"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    mobile_device_id: Mapped[str] = mapped_column(ForeignKey("mobile_devices.id"), index=True, nullable=False)
+    license_id: Mapped[str] = mapped_column(ForeignKey("licenses.id"), index=True, nullable=False)
+    lat: Mapped[float] = mapped_column(Float, nullable=False)
+    lng: Mapped[float] = mapped_column(Float, nullable=False)
+    accuracy_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    source: Mapped[str] = mapped_column(String(30), default="open")
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class BillShareLog(Base):
+    __tablename__ = "bill_share_log"
+    __table_args__ = (
+        Index("ix_bill_share_log_license_time", "license_id", "shared_at"),
+        Index("ix_bill_share_log_device_time", "mobile_device_id", "shared_at"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    license_id: Mapped[str] = mapped_column(ForeignKey("licenses.id"), index=True, nullable=False)
+    mobile_device_id: Mapped[str] = mapped_column(ForeignKey("mobile_devices.id"), index=True, nullable=False)
+    bill_id: Mapped[str] = mapped_column(String(80), default="")
+    bill_no: Mapped[str] = mapped_column(String(80), default="")
+    amount: Mapped[float] = mapped_column(Float, default=0.0)
+    share_type: Mapped[str] = mapped_column(String(30), default="pdf_share")
+    device_name: Mapped[str] = mapped_column(String(120), default="")
+    device_model: Mapped[str] = mapped_column(String(120), default="")
+    shared_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class ShopSyncSnapshot(Base):

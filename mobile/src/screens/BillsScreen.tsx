@@ -8,7 +8,7 @@ import type {
   ShopProfile,
 } from '../types';
 import { t } from '../i18n/translations';
-import { getOwnerBillDetail } from '../services/api';
+import { getOwnerBillDetail, logOwnerBillShare } from '../services/api';
 import { generateBillPdf } from '../utils/billPdf';
 import { downloadBillPdf, shareBillPdf } from '../utils/billShare';
 import { formatINR, formatNumberIN } from '../utils/format';
@@ -123,6 +123,12 @@ export function BillsScreen({
     try {
       const pdf = await generateBillPdf(activeBill, activeShop);
       const outcome = await shareBillPdf(pdf, activeBill, activeShop);
+      void logOwnerBillShare(token, {
+        bill_id: activeBill.id,
+        bill_no: activeBill.bill_no,
+        amount: Number(activeBill.net_amount ?? activeBill.total_amount ?? 0),
+        share_type: 'pdf_share',
+      });
       if (outcome.kind === 'downloaded_fallback') {
         setPdfNotice({ kind: 'info', text: strings.pdfDownloadFallback });
       }
@@ -140,6 +146,12 @@ export function BillsScreen({
     try {
       const pdf = await generateBillPdf(activeBill, activeShop);
       const outcome = await downloadBillPdf(pdf);
+      void logOwnerBillShare(token, {
+        bill_id: activeBill.id,
+        bill_no: activeBill.bill_no,
+        amount: Number(activeBill.net_amount ?? activeBill.total_amount ?? 0),
+        share_type: 'pdf_download',
+      });
       if (outcome.kind === 'downloaded') {
         setPdfNotice({ kind: 'info', text: `${strings.pdfDownloaded} (${pdf.fileName})` });
       } else if (outcome.kind === 'saved_native') {
@@ -520,6 +532,15 @@ export function BillsScreen({
                         rel="noopener noreferrer"
                         className="btn btn-outline"
                         style={{ flex: 1, textDecoration: 'none' }}
+                        onClick={() => {
+                          if (!activeBill) return;
+                          void logOwnerBillShare(token, {
+                            bill_id: activeBill.id,
+                            bill_no: activeBill.bill_no,
+                            amount: Number(activeBill.net_amount ?? activeBill.total_amount ?? 0),
+                            share_type: 'whatsapp_text',
+                          });
+                        }}
                       >
                         <MessageCircle size={16} />
                         {strings.shareAsText}

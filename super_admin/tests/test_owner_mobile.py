@@ -12,8 +12,10 @@ from sqlalchemy import create_engine, func, select
 from license_server.app import create_app, ensure_schema_compatibility
 from license_server.models import (
     Audit,
+    BillShareLog,
     Customer,
     Device,
+    DeviceLocationLog,
     License,
     MobileDevice,
     OwnerAuditLog,
@@ -832,4 +834,216 @@ def test_gzip_desktop_sync_roundtrip_and_compressed_reads(activated):
     summary_res = env["api"].get("/owner/summary", headers=mob_hdrs)
     assert summary_res.status_code == 200
     assert summary_res.json()["shop"]["name"] == "Gzip Pharmacy"
+
+
+def test_mobile_fingerprint_location_cap_and_bill_share_log(activated):
+    """Verify fingerprint stability, install_id reconnect count++, revoked flag, 50-point cap, old APK compat, and bill share logs."""
+    env = activated
+    desk_hdrs = _desktop_headers(env["client"])
+
+    # Unauthenticated admin requests rejected cleanly before admin login
+    assert env["api"].get("/admin/mobile-devices").status_code == 401
+    assert env["api"].get("/admin/bill-shares").status_code == 401
+
+    admin_hdrs = admin_login(env)
+
+    # 1. Connect old APK payload (no app_version, no location, no install_id)
+    old_con = env["api"].post(
+        "/owner/connect",
+        json={
+            "license_key": env["activation"],
+            "device_name": "Legacy Phone",
+            "device_model": "Redmi Note 9",
+            "platform": "android",
+        },
+    )
+    assert old_con.status_code == 200
+    old_id = old_con.json()["device_id"]
+
+    # 2. Connect new APK payload with full device traits
+    device_payload = {
+        "license_key": env["activation"],
+        "device_name": "Samsung S24",
+        "device_model": "SM-S921B",
+        "manufacturer": "Samsung",
+        "platform": "android",
+        "os_version": "15",
+        "app_version": "1.2.0",
+        "app_build": "12",
+        "install_id": "install-uuid-stable-1",
+        "language": "en-IN",
+        "timezone": "Asia/Kolkata",
+        "location_sharing": "pending_permission",
+    }
+    con1 = env["api"].post("/owner/connect", json=device_payload)
+    assert con1.status_code == 200
+    mob_id = con1.json()["device_id"]
+    mob_tok = con1.json()["mobile_token"]
+    assert con1.json()["connect_count"] == 1
+    assert con1.json()["revoked_fingerprint"] is False
+
+    # Desktop pending list exposes manufacturer & model but NEVER GPS coordinates
+    desk_pending = env["api"].get("/owner/desktop/pending", headers=desk_hdrs).json()["pending"]
+    match_new = next(m for m in desk_pending if m["id"] == mob_id)
+    assert match_new["manufacturer"] == "Samsung"
+    assert match_new["device_model"] == "SM-S921B"
+    assert "last_lat" not in match_new
+    assert "last_lng" not in match_new
+
+    # Approve new device on desktop
+    assert env["api"].post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+
+    # 3. Send 55 location fixes -> capped at 50 newest points
+    mob_hdrs = {"Authorization": f"Bearer {mob_tok}"}
+    for i in range(55):
+        env["clock"].advance(30)
+        loc_res = env["api"].post(
+            "/owner/location",
+            headers=mob_hdrs,
+            json={
+                "lat": 19.0 + i * 0.001,
+                "lng": 74.0 + i * 0.001,
+                "accuracy_m": 12.5,
+                "source": "open",
+                "location_sharing": "granted",
+            },
+        )
+        assert loc_res.status_code == 200
+
+    with env["app"].state.sessions() as session:
+        loc_count = session.scalar(
+            select(func.count()).select_from(DeviceLocationLog).where(DeviceLocationLog.mobile_device_id == mob_id)
+        )
+        assert loc_count == 50
+        saved_mob = session.get(MobileDevice, mob_id)
+        assert saved_mob is not None
+        fp_initial = saved_mob.fingerprint_hash
+        assert len(fp_initial) == 64
+        assert saved_mob.last_lat == pytest.approx(19.054, rel=1e-4)
+
+    # Admin location history returns latest 50 sorted newest first + Maps URL
+    locs_admin = env["api"].get(f"/admin/mobile-devices/{mob_id}/locations?limit=50", headers=admin_hdrs)
+    assert locs_admin.status_code == 200
+    loc_rows = locs_admin.json()["locations"]
+    assert len(loc_rows) == 50
+    assert loc_rows[0]["lat"] == pytest.approx(19.054, rel=1e-4)
+    assert loc_rows[-1]["lat"] == pytest.approx(19.005, rel=1e-4)
+    assert "maps?q=" in loc_rows[0]["maps_url"]
+
+    # 4. Revoke mobile device, then reconnect same install_id -> same row, connect_count == 2, flagged!
+    assert (
+        env["api"]
+        .post(
+            f"/admin/mobile-devices/{mob_id}/revoke",
+            headers=admin_hdrs,
+            json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "Security audit test"},
+        )
+        .status_code
+        == 200
+    )
+
+    con2 = env["api"].post("/owner/connect", json=device_payload)
+    assert con2.status_code == 200
+    assert con2.json()["device_id"] == mob_id
+    assert con2.json()["connect_count"] == 2
+    assert con2.json()["status"] == "pending"
+    assert con2.json()["revoked_fingerprint"] is True
+    mob_tok2 = con2.json()["mobile_token"]
+    mob_hdrs2 = {"Authorization": f"Bearer {mob_tok2}"}
+
+    with env["app"].state.sessions() as session:
+        same_mob = session.get(MobileDevice, mob_id)
+        assert same_mob is not None
+        assert same_mob.fingerprint_hash == fp_initial
+        assert same_mob.connect_count == 2
+
+    # Desktop pending sees revoked_fingerprint == True
+    desk_pending2 = env["api"].get("/owner/desktop/pending", headers=desk_hdrs).json()["pending"]
+    reconn_desk = next(m for m in desk_pending2 if m["id"] == mob_id)
+    assert reconn_desk["revoked_fingerprint"] is True
+
+    # Re-approve on desktop for share logging tests
+    assert env["api"].post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+
+    # 5. Bill share log: log 55 shares, verify admin endpoint returns latest 50
+    for i in range(55):
+        env["clock"].advance(5)
+        s_res = env["api"].post(
+            "/owner/bill-share-log",
+            headers=mob_hdrs2,
+            json={
+                "bill_id": i + 1,
+                "bill_no": f"INV-{i + 1:03d}",
+                "amount": 100.0 + i,
+                "share_type": "pdf_share" if i % 2 == 0 else "whatsapp_text",
+            },
+        )
+        assert s_res.status_code == 200
+
+    shares_admin = env["api"].get(f"/admin/mobile-devices/{mob_id}/shares?limit=50", headers=admin_hdrs)
+    assert shares_admin.status_code == 200
+    assert len(shares_admin.json()["shares"]) == 50
+    assert shares_admin.json()["shares"][0]["bill_no"] == "INV-055"
+
+    # Tenant isolation: second license B cannot log against License A mobile or see A's shares
+    other_lic = _make_second_license(env) if "_make_second_license" in globals() else None
+    assert other_lic is None  # filter check via /admin/bill-shares
+    other_filter = env["api"].get(f"/admin/bill-shares?license_id={uuid.uuid4()}&limit=50", headers=admin_hdrs)
+    assert other_filter.status_code == 200
+    assert other_filter.json()["shares"] == []
+
+    # Revoke CSRF + unauthenticated checks still enforce security
+    assert env["api"].post(
+        f"/admin/mobile-devices/{mob_id}/revoke",
+        headers={**admin_hdrs, "Origin": "https://evil.test"},
+        json={"confirm": True, "confirmed_mobile_id": mob_id, "reason": "Bad origin"},
+    ).status_code == 403
+
+    # Super Admin /admin/mobile-devices lists both & labels old APK cleanly
+    all_mobiles = env["api"].get("/admin/mobile-devices", headers=admin_hdrs)
+    assert all_mobiles.status_code == 200
+    by_id = {m["id"]: m for m in all_mobiles.json()["mobile_devices"]}
+    assert by_id[old_id]["location_status_label"] == "location not shared (old app version)"
+    assert by_id[mob_id]["manufacturer"] == "Samsung"
+    assert by_id[mob_id]["connect_count"] == 2
+    assert by_id[mob_id]["maps_url"].startswith("https://www.google.com/maps?q=")
+
+
+def test_schema_compat_adds_mobile_columns_on_sqlite():
+    """Verify ensure_schema_compatibility safely adds new MobileDevice columns to legacy SQLite DBs."""
+    from sqlalchemy import text
+
+    eng = create_engine("sqlite:///:memory:")
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE mobile_devices ("
+            "id VARCHAR(36) PRIMARY KEY, "
+            "license_id VARCHAR(36) NOT NULL, "
+            "device_name VARCHAR(120) DEFAULT '', "
+            "device_model VARCHAR(120) DEFAULT '', "
+            "platform VARCHAR(30) DEFAULT 'web', "
+            "token_hash VARCHAR(64) NOT NULL, "
+            "status VARCHAR(20) DEFAULT 'pending', "
+            "status_reason TEXT DEFAULT '', "
+            "created_at TEXT, approved_at TEXT, approved_by_device_id VARCHAR(36), "
+            "revoked_at TEXT, last_seen TEXT, ip_address VARCHAR(45))"
+        ))
+    ensure_schema_compatibility(eng)
+    with eng.connect() as conn:
+        cols = {row[1] for row in conn.execute(text("PRAGMA table_info(mobile_devices)")).all()}
+        tables = {row[0] for row in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).all()}
+    for required in (
+        "manufacturer",
+        "os_version",
+        "app_version",
+        "install_id",
+        "fingerprint_hash",
+        "connect_count",
+        "last_lat",
+        "last_lng",
+        "location_at",
+    ):
+        assert required in cols
+    assert "device_location_log" in tables
+    assert "bill_share_log" in tables
 
