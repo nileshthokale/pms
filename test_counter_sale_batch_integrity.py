@@ -65,6 +65,7 @@ class TestCounterSaleBatchIntegrity(unittest.TestCase):
                 os.remove(_TEST_DB)
             except Exception:
                 pass
+        cls._prev_db = os.environ.get("PHARMACY_DB")
         os.environ["PHARMACY_DB"] = _TEST_DB
         init_database()
         auth.ensure_auth_schema()
@@ -76,7 +77,10 @@ class TestCounterSaleBatchIntegrity(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        os.environ.pop("PHARMACY_DB", None)
+        if getattr(cls, "_prev_db", None) is None:
+            os.environ.pop("PHARMACY_DB", None)
+        else:
+            os.environ["PHARMACY_DB"] = cls._prev_db
         if os.path.exists(_TEST_DB):
             try:
                 os.remove(_TEST_DB)

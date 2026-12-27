@@ -49,10 +49,16 @@ class TestStockAdjustment(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls._prev_db = os.environ.get("PHARMACY_DB")
+        os.environ["PHARMACY_DB"] = _TMP_DB
         init_database()
 
     @classmethod
     def tearDownClass(cls):
+        if getattr(cls, "_prev_db", None) is None:
+            os.environ.pop("PHARMACY_DB", None)
+        else:
+            os.environ["PHARMACY_DB"] = cls._prev_db
         try:
             if os.path.exists(_TMP_DB):
                 os.remove(_TMP_DB)

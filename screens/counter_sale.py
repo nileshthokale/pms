@@ -67,7 +67,7 @@ from screens.item_master import _ItemDialog
 
 from ui.theme import combo_subcontrols, date_subcontrols, palette
 from ui.theme import indicator_style
-from ui.components import FONT_FAMILY, readable_font, refresh_containers, TableComboBox
+from ui.components import FONT_FAMILY, readable_font, refresh_containers, safe_set_tab_order, TableComboBox
 from ui.input_rules import attach_uppercase
 from ui import fy_view
 from ui.theme import (
@@ -1723,6 +1723,8 @@ class _DBLookupCombo(_KeyboardCombo):
     def __init__(self, option_provider, *, placeholder: str = "",
                  width: int | None = None):
         super().__init__()
+        self._lookup_model = QStandardItemModel(self)
+        self.setModel(self._lookup_model)
         self._option_provider = option_provider
         self._patient_addresses: list[str] | None = None
         self.setStyleSheet(_COMBO_STYLE)
@@ -1796,7 +1798,7 @@ class _DBLookupCombo(_KeyboardCombo):
                     self.addItem(str(option), option)
             # The completer reads the combo's own model, so a selected row
             # can always be matched back by text.
-            self.set_completion_model(self.model())
+            self.set_completion_model(self._lookup_model)
             self.setEditText(typed)
         finally:
             if hasattr(self, "lineEdit") and self.lineEdit():
@@ -2332,16 +2334,16 @@ class _ItemEntryBar(QWidget):
         # targets).  Their line edits are focus proxies and are skipped by
         # focus traversal, so naming them here would drop the batch combo
         # out of the chain entirely.
-        self.setTabOrder(self.item_combo, self.batch_combo)
-        self.setTabOrder(self.batch_combo, self.pack_edit)
-        self.setTabOrder(self.pack_edit, self.location_edit)
-        self.setTabOrder(self.location_edit, self.expiry_edit)
-        self.setTabOrder(self.expiry_edit, self.mrp_edit)
-        self.setTabOrder(self.mrp_edit, self.stock_edit)
-        self.setTabOrder(self.stock_edit, self.qty_edit)
-        self.setTabOrder(self.qty_edit, self.discount_edit)
-        self.setTabOrder(self.discount_edit, self.amount_edit)
-        self.setTabOrder(self.amount_edit, self.add_btn)
+        safe_set_tab_order(self.item_combo, self.batch_combo)
+        safe_set_tab_order(self.batch_combo, self.pack_edit)
+        safe_set_tab_order(self.pack_edit, self.location_edit)
+        safe_set_tab_order(self.location_edit, self.expiry_edit)
+        safe_set_tab_order(self.expiry_edit, self.mrp_edit)
+        safe_set_tab_order(self.mrp_edit, self.stock_edit)
+        safe_set_tab_order(self.stock_edit, self.qty_edit)
+        safe_set_tab_order(self.qty_edit, self.discount_edit)
+        safe_set_tab_order(self.discount_edit, self.amount_edit)
+        safe_set_tab_order(self.amount_edit, self.add_btn)
 
         # Wire signals
         self.item_combo.currentIndexChanged.connect(self._on_item_changed)
@@ -2632,8 +2634,10 @@ class _ItemEntryBar(QWidget):
             search_vals = self._item_search_values
             items_by_id = self._items_by_id
             combo_model = self.item_combo.model()
-            if combo_model is not None:
+            if combo_model is not None and hasattr(combo_model, "blockSignals"):
                 combo_model.blockSignals(True)
+            else:
+                combo_model = None
             try:
                 for it in items:
                     item_id = it.get("id")
@@ -4092,16 +4096,17 @@ class _SalePanel(QWidget):
         right.setColumnStretch(1, 1)  # Stretch right fields
         form_row.addLayout(right, 1)
 
-        # Explicit tab chain through the top strip
-        QWidget.setTabOrder(self.sale_type_combo, self.customer_combo)
-        QWidget.setTabOrder(self.customer_combo, self.patient_name_edit)
-        QWidget.setTabOrder(self.patient_name_edit, self.address_edit)
-        QWidget.setTabOrder(self.address_edit, self.mobile_edit)
-        QWidget.setTabOrder(self.mobile_edit, self.doctor_combo)
-        QWidget.setTabOrder(self.doctor_combo, self.bill_disc_edit)
-        QWidget.setTabOrder(self.bill_disc_edit, self.paid_edit)
-
         main_layout.addLayout(form_row)
+
+        # Explicit tab chain through the top strip (applied after form_row
+        # is attached so left, centre_container and right share one window).
+        safe_set_tab_order(self.sale_type_combo, self.customer_combo)
+        safe_set_tab_order(self.customer_combo, self.patient_name_edit)
+        safe_set_tab_order(self.patient_name_edit, self.address_edit)
+        safe_set_tab_order(self.address_edit, self.mobile_edit)
+        safe_set_tab_order(self.mobile_edit, self.doctor_combo)
+        safe_set_tab_order(self.doctor_combo, self.bill_disc_edit)
+        safe_set_tab_order(self.bill_disc_edit, self.paid_edit)
 
         saving_row = QHBoxLayout()
         saving_row.setContentsMargins(0, 2, 8, 2)
@@ -6023,9 +6028,15 @@ class _SalePanel(QWidget):
                 return False
 
         sale_time = self.sale_time_edit.text().strip()
-        try:
-            datetime.strptime(sale_time, "%H:%M")
-        except ValueError:
+        time_valid = False
+        for fmt in ("%H:%M", "%H:%M:%S", "%I:%M %p", "%I:%M:%S %p"):
+            try:
+                datetime.strptime(sale_time, fmt)
+                time_valid = True
+                break
+            except ValueError:
+                continue
+        if not time_valid:
             self.sale_time_edit.setFocus()
             QMessageBox.warning(self, "Validation", "Enter a valid sale time in HH:MM format.")
             return False
@@ -8820,7 +8831,8 @@ class CounterSalePage(QWidget):
         if not rows:
             return None
         row = rows[0].row()
-        return self._hist_table.item(row, 0).data(Qt.UserRole)
+        item = self._hist_table.item(row, 0)
+        return item.data(Qt.UserRole) if item is not None else None
 
     def _on_new(self):
         """Start a new sale inline: reset the form, focus Item Name."""

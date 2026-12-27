@@ -37,6 +37,13 @@ ROLE_PURCHASE = "PURCHASE"
 ROLE_SALES_RETURN = "SALES_RETURN"
 ROLE_PURCHASE_RETURN = "PURCHASE_RETURN"
 
+ROLE_INPUT_CGST = "INPUT_CGST"
+ROLE_INPUT_SGST = "INPUT_SGST"
+ROLE_INPUT_IGST = "INPUT_IGST"
+ROLE_OUTPUT_CGST = "OUTPUT_CGST"
+ROLE_OUTPUT_SGST = "OUTPUT_SGST"
+ROLE_OUTPUT_IGST = "OUTPUT_IGST"
+
 # ── Role registry ─────────────────────────────────────────────────────
 # role key → {name: ledger display name, account_group: legacy text,
 #             description: purpose of the role}
@@ -75,6 +82,72 @@ ACCOUNT_ROLES: dict[str, dict] = {
 
 # Every role in the registry is required before automatic posting can operate.
 REQUIRED_ROLES: tuple[str, ...] = tuple(ACCOUNT_ROLES.keys())
+
+# Separate GST ledger role registry (created lazily via ensure_gst_ledgers()
+# so existing 6-role unit tests and legacy migrations remain unchanged).
+GST_ACCOUNT_ROLES: dict[str, dict] = {
+    ROLE_INPUT_CGST: {
+        "name": "Input CGST",
+        "account_group": "Current Assets",
+        "statement_type": "ASSET",
+        "normal_balance": "DEBIT",
+        "opening_balance_type": "Debit",
+        "description": "Input CGST receivable (ITC) on purchases and debit-note reversals.",
+    },
+    ROLE_INPUT_SGST: {
+        "name": "Input SGST",
+        "account_group": "Current Assets",
+        "statement_type": "ASSET",
+        "normal_balance": "DEBIT",
+        "opening_balance_type": "Debit",
+        "description": "Input SGST receivable (ITC) on purchases and debit-note reversals.",
+    },
+    ROLE_INPUT_IGST: {
+        "name": "Input IGST",
+        "account_group": "Current Assets",
+        "statement_type": "ASSET",
+        "normal_balance": "DEBIT",
+        "opening_balance_type": "Debit",
+        "description": "Input IGST receivable (ITC) on inter-state purchases and debit-note reversals.",
+    },
+    ROLE_OUTPUT_CGST: {
+        "name": "Output CGST",
+        "account_group": "Current Liabilities",
+        "statement_type": "LIABILITY",
+        "normal_balance": "CREDIT",
+        "opening_balance_type": "Credit",
+        "description": "Output CGST payable on sales and credit-note reversals.",
+    },
+    ROLE_OUTPUT_SGST: {
+        "name": "Output SGST",
+        "account_group": "Current Liabilities",
+        "statement_type": "LIABILITY",
+        "normal_balance": "CREDIT",
+        "opening_balance_type": "Credit",
+        "description": "Output SGST payable on sales and credit-note reversals.",
+    },
+    ROLE_OUTPUT_IGST: {
+        "name": "Output IGST",
+        "account_group": "Current Liabilities",
+        "statement_type": "LIABILITY",
+        "normal_balance": "CREDIT",
+        "opening_balance_type": "Credit",
+        "description": "Output IGST payable on inter-state sales and credit-note reversals.",
+    },
+}
+
+GST_ROLES: tuple[str, ...] = tuple(GST_ACCOUNT_ROLES.keys())
+
+ALL_ACCOUNT_ROLES: dict[str, dict] = {**ACCOUNT_ROLES, **GST_ACCOUNT_ROLES}
+
+
+def ensure_gst_ledgers(cur=None) -> dict:
+    """Ensure the 6 GST system ledgers exist with valid account_group_id.
+
+    Joins the caller's cursor ``cur`` when provided (safe inside an open
+    transaction); otherwise runs in its own transaction.
+    """
+    return LedgerDAO.ensure_gst_ledgers(cur=cur)
 
 
 def ensure_system_ledgers() -> dict:
@@ -176,6 +249,39 @@ _STRUCTURED_GROUPS: list[tuple[str, str | None, str, str]] = [
 ]
 
 
+def ensure_account_groups_cur(cur) -> dict:
+    """Create the structured account-group hierarchy using an open cursor.
+
+    Idempotent and transaction-safe: does not open a second connection or
+    commit on its own, so callers inside an active write transaction can
+    invoke it safely.
+    """
+    created: list[str] = []
+    already: list[str] = []
+
+    existing = cur.execute(
+        "SELECT id, group_name FROM account_groups"
+    ).fetchall()
+    name_to_id: dict[str, int] = {r["group_name"]: r["id"] for r in existing}
+
+    for group_name, parent_name, stmt, normal in _STRUCTURED_GROUPS:
+        if group_name in name_to_id:
+            already.append(group_name)
+            continue
+        parent_id = name_to_id.get(parent_name) if parent_name else None
+        cur.execute(
+            """INSERT INTO account_groups
+                (group_name, parent_group_id, statement_type,
+                 normal_balance, is_system)
+            VALUES (?, ?, ?, ?, 1)""",
+            (group_name, parent_id, stmt, normal),
+        )
+        name_to_id[group_name] = cur.lastrowid
+        created.append(group_name)
+
+    return {"status": "success", "created": created, "already_configured": already}
+
+
 def ensure_account_groups() -> dict:
     """Create the structured account-group hierarchy if it does not exist.
 
@@ -183,44 +289,18 @@ def ensure_account_groups() -> dict:
     does not already exist (by name).  Returns a summary dict:
         {"status": "success", "created": [...], "already_configured": [...]}
     """
-    created: list[str] = []
-    already: list[str] = []
-
     conn = get_connection()
     try:
         cur = conn.cursor()
         cur.execute("BEGIN")
-
-        # Build name → id map for existing groups
-        existing = cur.execute(
-            "SELECT id, group_name FROM account_groups"
-        ).fetchall()
-        name_to_id: dict[str, int] = {r["group_name"]: r["id"] for r in existing}
-
-        # Insert groups in order so parents exist before children
-        for group_name, parent_name, stmt, normal in _STRUCTURED_GROUPS:
-            if group_name in name_to_id:
-                already.append(group_name)
-                continue
-            parent_id = name_to_id.get(parent_name) if parent_name else None
-            cur.execute(
-                """INSERT INTO account_groups
-                    (group_name, parent_group_id, statement_type,
-                     normal_balance, is_system)
-                VALUES (?, ?, ?, ?, 1)""",
-                (group_name, parent_id, stmt, normal),
-            )
-            name_to_id[group_name] = cur.lastrowid
-            created.append(group_name)
-
+        result = ensure_account_groups_cur(cur)
         conn.commit()
+        return result
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
-
-    return {"status": "success", "created": created, "already_configured": already}
 
 
 # ── Legacy-group → structured-group mapping ─────────────────────────
@@ -233,6 +313,9 @@ _CLASSIFICATION_MAP: dict[str, str] = {
     "Bank Accounts":     "Current Assets",
     "Sales Accounts":    "Sales",
     "Purchase Accounts": "Purchase-related",
+    # Direct structured group names used by GST system ledgers
+    "Current Assets":      "Current Assets",
+    "Current Liabilities": "Current Liabilities",
     # Phase 4B — resolved party classifications (approved decisions)
     "Sundry Debtors":    "Current Assets",
     "Sundry Creditors":  "Current Liabilities",
@@ -348,15 +431,9 @@ def migrate_legacy_ledger_groups() -> dict:
     }
 
 
-def get_role_status() -> list[dict]:
-    """Return one row per required role for display/validation.
-
-    Row shape: {role, name, account_group, description,
-                ledger_id, ledger_name, status}
-    where status is "Configured" or "Missing".
-    """
+def _role_status_for(registry: dict[str, dict]) -> list[dict]:
     rows: list[dict] = []
-    for role, cfg in ACCOUNT_ROLES.items():
+    for role, cfg in registry.items():
         ledger = LedgerDAO.get_by_system_role(role)
         rows.append(
             {
@@ -370,6 +447,26 @@ def get_role_status() -> list[dict]:
             }
         )
     return rows
+
+
+def get_role_status() -> list[dict]:
+    """Return one row per required core role for display/validation.
+
+    Row shape: {role, name, account_group, description,
+                ledger_id, ledger_name, status}
+    where status is "Configured" or "Missing".
+    """
+    return _role_status_for(ACCOUNT_ROLES)
+
+
+def get_gst_role_status() -> list[dict]:
+    """Return status rows for the 6 GST ledger roles."""
+    return _role_status_for(GST_ACCOUNT_ROLES)
+
+
+def get_all_role_status() -> list[dict]:
+    """Return status rows for all core and GST system ledger roles."""
+    return _role_status_for(ALL_ACCOUNT_ROLES)
 
 
 def all_roles_configured() -> bool:

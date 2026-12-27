@@ -44,7 +44,7 @@ from database import financial_year
 from database.document_printing import DocumentPrintError, generate_purchase_invoice
 from screens.item_master import _ItemDialog
 
-from ui.components import ConstrainedComboBox, SearchableComboBox
+from ui.components import ConstrainedComboBox, safe_set_tab_order, SearchableComboBox
 from ui.fy_view import confirm_transaction_date, resolve_voucher_no_for_new_date, subscribe_active_fy
 from ui.theme import combo_subcontrols, date_subcontrols, palette, _drop_arrow_path
 _p = palette()
@@ -1197,14 +1197,14 @@ class _ItemEntryBar(QWidget):
         main_layout.addWidget(self.add_btn, 0)
 
         # Set logical tab traversal
-        QWidget.setTabOrder(self.item_combo, self.pay_qty_edit)
-        QWidget.setTabOrder(self.pay_qty_edit, self.free_qty_edit)
-        QWidget.setTabOrder(self.free_qty_edit, self.batch_edit)
-        QWidget.setTabOrder(self.batch_edit, self.expiry_edit)
-        QWidget.setTabOrder(self.expiry_edit, self.rate_edit)
-        QWidget.setTabOrder(self.rate_edit, self.mrp_edit)
-        QWidget.setTabOrder(self.mrp_edit, self.discount_edit)
-        QWidget.setTabOrder(self.discount_edit, self.add_btn)
+        safe_set_tab_order(self.item_combo, self.pay_qty_edit)
+        safe_set_tab_order(self.pay_qty_edit, self.free_qty_edit)
+        safe_set_tab_order(self.free_qty_edit, self.batch_edit)
+        safe_set_tab_order(self.batch_edit, self.expiry_edit)
+        safe_set_tab_order(self.expiry_edit, self.rate_edit)
+        safe_set_tab_order(self.rate_edit, self.mrp_edit)
+        safe_set_tab_order(self.mrp_edit, self.discount_edit)
+        safe_set_tab_order(self.discount_edit, self.add_btn)
 
         self._opening_new_item = False
         if self.item_combo.lineEdit() is not None:

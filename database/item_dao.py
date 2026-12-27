@@ -1,9 +1,26 @@
 from database.connection import get_connection
+from database.tax_structures import (
+    VALID_TAX_VALUES,
+    rate_percent,
+)
 
 # Sentinel for ItemDAO.update meaning "the caller did not mention provenance",
 # so whatever is stored must be preserved.  Distinct from an explicit ``None``,
 # which deliberately clears it when the user converts a legacy code to GST.
 _KEEP_PROVENANCE = object()
+
+
+def is_item_tax_empty(tax_structure: object, legacy_tax_id: object = None) -> bool:
+    """Return True when an item lacks a resolved GST rate ('0', '5', '12', '18', '28').
+
+    Blank/None ``tax_structure`` values always count as empty even if an old
+    ``legacy_tax_id`` is still recorded.  Unmapped legacy codes (e.g. 1, 4, 15)
+    return True because ``rate_percent(...)`` is ``None``.  ``'0'`` (ZERO GST)
+    is an explicitly assigned rate and returns False.
+    """
+    if tax_structure is None or not str(tax_structure).strip():
+        return True
+    return rate_percent(tax_structure, legacy_tax_id) is None
 
 
 def _has_legacy_id_map(conn) -> bool:
@@ -250,15 +267,22 @@ class ItemDAO:
         finally:
             conn.close()
 
+    is_item_tax_empty = staticmethod(is_item_tax_empty)
+
     @staticmethod
-    def search(name: str, category_id: int | None = None) -> list[dict]:
+    def search(
+        name: str = "",
+        category_id: int | None = None,
+        empty_tax_only: bool = False,
+    ) -> list[dict]:
         conn = get_connection()
         try:
+            clean = (name or "").strip()
             has_lim = _has_legacy_id_map(conn)
             lim_col = "GROUP_CONCAT(DISTINCT lim.legacy_id) AS legacy_id" if has_lim else "NULL AS legacy_id"
             lim_join = "LEFT JOIN legacy_id_map lim ON lim.entity = 'item' AND lim.new_id = i.id" if has_lim else ""
             where_match = "(i.item_name LIKE ? OR lim.legacy_id = ? OR CAST(i.id AS TEXT) = ?)" if has_lim else "(i.item_name LIKE ? OR CAST(i.id AS TEXT) = ?)"
-            params = (f"{name.strip()}%", name.strip(), name.strip(), category_id, category_id) if has_lim else (f"{name.strip()}%", name.strip(), category_id, category_id)
+            params = (f"{clean}%", clean, clean, category_id, category_id) if has_lim else (f"{clean}%", clean, category_id, category_id)
             rows = conn.execute(
                 f"""SELECT
                     i.id,
@@ -292,7 +316,89 @@ class ItemDAO:
                 ORDER BY i.item_name""",
                 params,
             ).fetchall()
-            return [dict(row) for row in rows]
+            items = [dict(row) for row in rows]
+            if empty_tax_only:
+                items = [
+                    item for item in items
+                    if is_item_tax_empty(
+                        item.get("tax_structure"), item.get("legacy_tax_id")
+                    )
+                ]
+            return items
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_empty_tax_items(
+        name: str = "", category_id: int | None = None
+    ) -> list[dict]:
+        """Return items with empty or unmapped tax structures."""
+        return ItemDAO.search(
+            name=name, category_id=category_id, empty_tax_only=True
+        )
+
+    @staticmethod
+    def count_empty_tax_items() -> int:
+        """Count items with empty or unmapped tax structures."""
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT tax_structure, legacy_tax_id FROM items"
+            ).fetchall()
+            return sum(
+                1
+                for row in rows
+                if is_item_tax_empty(row["tax_structure"], row["legacy_tax_id"])
+            )
+        finally:
+            conn.close()
+
+    @staticmethod
+    def bulk_update_tax_structure(item_ids: list[int], tax_value: str) -> int:
+        """Assign an explicit GST rate to the selected item IDs in one transaction.
+
+        Validates ``tax_value in VALID_TAX_VALUES`` and clears ``legacy_tax_id``
+        to NULL so the explicit assignment displays as a genuine GST rate.
+        """
+        if not isinstance(tax_value, str) or tax_value not in VALID_TAX_VALUES:
+            raise ValueError(
+                f"Invalid GST tax structure {tax_value!r}; "
+                f"must be one of {VALID_TAX_VALUES}."
+            )
+        clean_ids: list[int] = []
+        seen: set[int] = set()
+        for raw_id in item_ids or ():
+            if isinstance(raw_id, bool):
+                raise ValueError(f"Invalid item id: {raw_id!r}")
+            iid = int(raw_id)
+            if iid not in seen:
+                seen.add(iid)
+                clean_ids.append(iid)
+        if not clean_ids:
+            return 0
+
+        conn = get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            updated = 0
+            chunk_size = 500
+            for idx in range(0, len(clean_ids), chunk_size):
+                chunk = clean_ids[idx : idx + chunk_size]
+                placeholders = ", ".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"UPDATE items SET tax_structure = ?, legacy_tax_id = NULL "
+                    f"WHERE id IN ({placeholders})",
+                    [tax_value, *chunk],
+                )
+                updated += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            conn.commit()
+            return updated
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             conn.close()
 
