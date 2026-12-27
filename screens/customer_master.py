@@ -19,6 +19,11 @@ from PySide6.QtWidgets import (
 )
 
 from database.customer_dao import CustomerDAO
+from database.tax_structures import (
+    GST_STATE_CODES,
+    extract_gstin_state_code,
+    normalize_gstin,
+)
 
 from ui.theme import palette
 _p = palette()
@@ -35,14 +40,22 @@ _ERROR = "#c0392b"
 class _CustomerDialog(QDialog):
     """Modal dialog for adding or editing a customer."""
 
-    def __init__(self, parent: QWidget | None = None, *, customer: dict | None = None):
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        customer: dict | None = None,
+        customer_id: int | None = None,
+    ):
         super().__init__(parent)
+        if customer is None and customer_id is not None:
+            customer = CustomerDAO.get_by_id(customer_id)
         self._customer = customer
         self._saved = False
 
         self.setWindowTitle("Edit Customer" if customer else "Add New Customer")
         self.setMinimumWidth(520)
-        self.setMinimumHeight(450)
+        self.setMinimumHeight(490)
         self.setModal(True)
         self.setStyleSheet(
             f"QDialog {{ background-color: {_DARK_BG}; }}"
@@ -101,9 +114,16 @@ class _CustomerDialog(QDialog):
         form.addRow("City:", self._city_edit)
 
         self._state_edit = QLineEdit()
-        self._state_edit.setPlaceholderText("Enter state")
+        self._state_edit.setPlaceholderText("Enter state (e.g. MAHARASHTRA)")
         self._state_edit.setMinimumWidth(220)
         form.addRow("State:", self._state_edit)
+
+        self._gstin_edit = QLineEdit()
+        self._gstin_edit.setPlaceholderText("15-char GSTIN (optional)")
+        self._gstin_edit.setMaxLength(25)
+        self._gstin_edit.setFixedWidth(210)
+        self._gstin_edit.textChanged.connect(self._on_gstin_text_changed)
+        form.addRow("GSTIN:", self._gstin_edit)
 
         self._contact_person_edit = QLineEdit()
         self._contact_person_edit.setPlaceholderText("Enter contact person")
@@ -132,6 +152,7 @@ class _CustomerDialog(QDialog):
             self._address_edit.setText(customer.get("address", ""))
             self._city_edit.setText(customer.get("city", ""))
             self._state_edit.setText(customer.get("state", ""))
+            self._gstin_edit.setText(customer.get("gstin", "") or "")
             self._contact_person_edit.setText(customer.get("contact_person", ""))
             self._contact_no_edit.setText(customer.get("contact_no", ""))
             ledger_name = customer.get("ledger_name", "")
@@ -186,6 +207,7 @@ class _CustomerDialog(QDialog):
                 self._address_edit,
                 self._city_edit,
                 self._state_edit,
+                self._gstin_edit,
                 self._contact_person_edit,
                 self._contact_no_edit,
             ],
@@ -194,6 +216,11 @@ class _CustomerDialog(QDialog):
         )
 
         main_layout.addLayout(btn_layout)
+
+    def _on_gstin_text_changed(self, text: str):
+        code = extract_gstin_state_code(text)
+        if code and code in GST_STATE_CODES and not self._state_edit.text().strip():
+            self._state_edit.setText(GST_STATE_CODES[code])
 
     def _safe_float(self, text: str, default: float = 0.0) -> float:
         try:
@@ -226,6 +253,16 @@ class _CustomerDialog(QDialog):
             QMessageBox.warning(self, "Validation", "Discount must be between 0% and 100%.")
             return
 
+        gstin_val = normalize_gstin(self._gstin_edit.text())
+        if gstin_val:
+            if len(gstin_val) != 15 or not extract_gstin_state_code(gstin_val):
+                QMessageBox.warning(
+                    self,
+                    "Validation",
+                    "GSTIN must be 15 characters starting with a valid 2-digit state code.",
+                )
+                return
+
         kwargs = {
             "customer_name": name,
             "city": self._city_edit.text().strip(),
@@ -233,6 +270,7 @@ class _CustomerDialog(QDialog):
             "contact_no": self._contact_no_edit.text().strip(),
             "address": self._address_edit.text().strip(),
             "state": self._state_edit.text().strip(),
+            "gstin": gstin_val,
             "discount": discount_val,
             "credit_limit": self._safe_float(self._credit_limit_edit.text()),
             "credit_period": self._safe_int(self._credit_period_edit.text()),
@@ -352,9 +390,10 @@ class CustomerMasterPage(QWidget):
 
         # -- Table --
         self._table = QTableWidget()
-        self._table.setColumnCount(5)
+        self._table.setColumnCount(7)
         self._table.setHorizontalHeaderLabels([
-            "CustomerName", "City", "ContactPerson", "ContactNo", "Ledger"
+            "CustomerName", "GSTIN", "State", "City",
+            "ContactPerson", "ContactNo", "Ledger"
         ])
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -367,9 +406,8 @@ class CustomerMasterPage(QWidget):
         header_view = self._table.horizontalHeader()
         header_view.setStretchLastSection(True)
         header_view.setSectionResizeMode(0, QHeaderView.Stretch)
-        header_view.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header_view.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header_view.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        for col_i in range(1, 6):
+            header_view.setSectionResizeMode(col_i, QHeaderView.ResizeToContents)
         header_view.setStyleSheet(
             f"QHeaderView::section {{"
             f"  background-color: {_SURFACE}; color: {_TEXT};"
@@ -398,10 +436,12 @@ class CustomerMasterPage(QWidget):
         self._table.setRowCount(len(customers))
         for row, c in enumerate(customers):
             self._table.setItem(row, 0, QTableWidgetItem(c["customer_name"]))
-            self._table.setItem(row, 1, QTableWidgetItem(c.get("city", "")))
-            self._table.setItem(row, 2, QTableWidgetItem(c.get("contact_person", "")))
-            self._table.setItem(row, 3, QTableWidgetItem(c.get("contact_no", "")))
-            self._table.setItem(row, 4, QTableWidgetItem(c.get("ledger_name", "")))
+            self._table.setItem(row, 1, QTableWidgetItem(c.get("gstin", "") or ""))
+            self._table.setItem(row, 2, QTableWidgetItem(c.get("state", "") or ""))
+            self._table.setItem(row, 3, QTableWidgetItem(c.get("city", "")))
+            self._table.setItem(row, 4, QTableWidgetItem(c.get("contact_person", "")))
+            self._table.setItem(row, 5, QTableWidgetItem(c.get("contact_no", "")))
+            self._table.setItem(row, 6, QTableWidgetItem(c.get("ledger_name", "")))
 
     def _selected_customer(self) -> dict | None:
         rows = self._table.selectionModel().selectedRows()

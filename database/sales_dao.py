@@ -2,8 +2,222 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
+
 from database.connection import get_connection
 from database.accounting_posting import SOURCE_COUNTER_SALE, posting_engine
+from database.settings_dao import SettingsDAO
+from database.tax_structures import (
+    compute_gst_split,
+    extract_gstin_state_code,
+    is_inter_state,
+    parse_gst_percent,
+)
+
+
+def _r2(val: Decimal) -> Decimal:
+    return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _resolve_sale_inter_state(cur: sqlite3.Cursor, customer_id: int | None) -> bool:
+    """Return True when the billed sale is inter-state (IGST), False for CGST+SGST."""
+    if not customer_id:
+        return False
+    row = cur.execute(
+        """
+        SELECT c.state, c.gstin, c.customer_name,
+               COALESCE(al.tax_no, '') AS ledger_tax_no
+        FROM customers c
+        LEFT JOIN account_ledgers al ON al.id = c.ledger_id
+        WHERE c.id = ?
+        """,
+        (customer_id,),
+    ).fetchone()
+    if not row:
+        return False
+    party_gstin = ""
+    for cand in (row["gstin"], row["ledger_tax_no"]):
+        if extract_gstin_state_code(cand):
+            party_gstin = str(cand).strip()
+            break
+    cust_name = (row["customer_name"] or "").strip().upper()
+    if cust_name in ("WALKIN", "WALKIN CUSTOMER") and not (row["state"] or "").strip() and not party_gstin:
+        return False
+    shop = SettingsDAO.get_shop_profile()
+    return is_inter_state(
+        party_state=row["state"] or "",
+        party_gstin=party_gstin,
+        shop_state=shop.get("shop_state", "MAHARASHTRA"),
+        shop_gstin=shop.get("shop_gstin", ""),
+    )
+
+
+def _resolve_item_gst_percent(item_arg: object, master_row: sqlite3.Row | None) -> float:
+    """Resolve GST% from explicit caller override or Item Master tax_structure."""
+    if item_arg is not None and str(item_arg).strip() != "":
+        if isinstance(item_arg, (int, float)):
+            return max(0.0, float(item_arg))
+        parsed = parse_gst_percent(item_arg)
+        if parsed is not None:
+            return max(0.0, float(parsed))
+        return 0.0
+    if master_row is not None:
+        parsed_master = parse_gst_percent(
+            master_row["tax_structure"], master_row["legacy_tax_id"]
+        )
+        if parsed_master is not None:
+            return max(0.0, float(parsed_master))
+    return 0.0
+
+
+def _prepare_sale_items_and_gst(
+    cur: sqlite3.Cursor,
+    items: list[dict],
+    *,
+    inter_state: bool,
+    discount: float,
+    total_amount: float,
+    net_amount: float,
+    taxable_amount: float | None = None,
+    cgst_amount: float | None = None,
+    sgst_amount: float | None = None,
+    igst_amount: float | None = None,
+    total_gst_amount: float | None = None,
+) -> tuple[list[dict], tuple[float, float, float, float, float]]:
+    """Validate items and compute MRP-inclusive line + header GST breakup."""
+    if not items:
+        raise ValueError("Please select a medicine name before saving.")
+
+    prepared_items: list[dict] = []
+    sum_taxable = Decimal("0.00")
+    sum_cgst = Decimal("0.00")
+    sum_sgst = Decimal("0.00")
+    sum_igst = Decimal("0.00")
+    sum_line_amt = Decimal("0.00")
+
+    for itm in items:
+        i_id = itm.get("item_id")
+        if not i_id:
+            raise ValueError("Please select a medicine name before saving.")
+        row_check = cur.execute(
+            "SELECT id, item_name, tax_structure, legacy_tax_id FROM items WHERE id = ?",
+            (i_id,),
+        ).fetchone()
+        if not row_check or not (row_check["item_name"] or "").strip():
+            raise ValueError("Please select a medicine name before saving.")
+
+        gst_pct = _resolve_item_gst_percent(itm.get("gst_percent"), row_check)
+        amt = float(itm.get("amount") or 0.0)
+        amt_dec = _r2(Decimal(str(amt)))
+        sum_line_amt += amt_dec
+
+        has_explicit_split = (
+            itm.get("taxable_amount") is not None
+            and (
+                itm.get("cgst_amount") is not None
+                or itm.get("sgst_amount") is not None
+                or itm.get("igst_amount") is not None
+            )
+        )
+        if has_explicit_split:
+            l_taxable = float(_r2(Decimal(str(float(itm.get("taxable_amount") or 0.0)))))
+            l_cgst = float(_r2(Decimal(str(float(itm.get("cgst_amount") or 0.0)))))
+            l_sgst = float(_r2(Decimal(str(float(itm.get("sgst_amount") or 0.0)))))
+            l_igst = float(_r2(Decimal(str(float(itm.get("igst_amount") or 0.0)))))
+        else:
+            split = compute_gst_split(
+                amt, gst_pct, inclusive=True, inter_state=inter_state
+            )
+            l_taxable = split["taxable_amount"]
+            l_cgst = split["cgst_amount"]
+            l_sgst = split["sgst_amount"]
+            l_igst = split["igst_amount"]
+
+        enriched = dict(itm)
+        enriched["gst_percent"] = float(gst_pct)
+        enriched["taxable_amount"] = l_taxable
+        enriched["cgst_amount"] = l_cgst
+        enriched["sgst_amount"] = l_sgst
+        enriched["igst_amount"] = l_igst
+        prepared_items.append(enriched)
+
+        sum_taxable += _r2(Decimal(str(l_taxable)))
+        sum_cgst += _r2(Decimal(str(l_cgst)))
+        sum_sgst += _r2(Decimal(str(l_sgst)))
+        sum_igst += _r2(Decimal(str(l_igst)))
+
+    if (
+        taxable_amount is not None
+        and (
+            cgst_amount is not None
+            or sgst_amount is not None
+            or igst_amount is not None
+        )
+    ):
+        hdr_taxable = _r2(Decimal(str(float(taxable_amount))))
+        hdr_cgst = _r2(Decimal(str(float(cgst_amount or 0.0))))
+        hdr_sgst = _r2(Decimal(str(float(sgst_amount or 0.0))))
+        hdr_igst = _r2(Decimal(str(float(igst_amount or 0.0))))
+        hdr_total_gst = (
+            _r2(Decimal(str(float(total_gst_amount))))
+            if total_gst_amount is not None
+            else _r2(hdr_cgst + hdr_sgst + hdr_igst)
+        )
+    else:
+        bill_disc_dec = _r2(Decimal(str(max(0.0, float(discount or 0.0)))))
+        gross_dec = _r2(Decimal(str(float(total_amount or 0.0))))
+        if gross_dec <= Decimal("0.00"):
+            gross_dec = sum_line_amt
+        orig_gst_dec = _r2(sum_cgst + sum_sgst + sum_igst)
+
+        if bill_disc_dec > Decimal("0.00") and gross_dec > Decimal("0.00"):
+            post_disc = max(Decimal("0.00"), _r2(gross_dec - bill_disc_dec))
+            if orig_gst_dec > Decimal("0.00"):
+                scaled_gst = _r2(orig_gst_dec * post_disc / gross_dec)
+                if inter_state:
+                    hdr_cgst = Decimal("0.00")
+                    hdr_sgst = Decimal("0.00")
+                    hdr_igst = scaled_gst
+                else:
+                    hdr_cgst = _r2(scaled_gst / Decimal("2"))
+                    hdr_sgst = _r2(scaled_gst - hdr_cgst)
+                    hdr_igst = Decimal("0.00")
+                hdr_total_gst = scaled_gst
+                hdr_taxable = max(Decimal("0.00"), _r2(post_disc - scaled_gst))
+            else:
+                hdr_cgst = Decimal("0.00")
+                hdr_sgst = Decimal("0.00")
+                hdr_igst = Decimal("0.00")
+                hdr_total_gst = Decimal("0.00")
+                hdr_taxable = post_disc
+        else:
+            hdr_taxable = sum_taxable
+            hdr_cgst = sum_cgst
+            hdr_sgst = sum_sgst
+            hdr_igst = sum_igst
+            hdr_total_gst = orig_gst_dec
+
+    # PostingEngine safety invariant: when net_amount > 0, GST total must not exceed net_amount
+    net_dec = max(Decimal("0.00"), _r2(Decimal(str(float(net_amount or 0.0)))))
+    if net_dec > Decimal("0.00") and hdr_total_gst > net_dec:
+        if inter_state or hdr_igst > Decimal("0.00"):
+            hdr_cgst = Decimal("0.00")
+            hdr_sgst = Decimal("0.00")
+            hdr_igst = net_dec
+        else:
+            hdr_cgst = _r2(net_dec / Decimal("2"))
+            hdr_sgst = _r2(net_dec - hdr_cgst)
+            hdr_igst = Decimal("0.00")
+        hdr_total_gst = net_dec
+        hdr_taxable = Decimal("0.00")
+
+    return prepared_items, (
+        float(hdr_taxable),
+        float(hdr_cgst),
+        float(hdr_sgst),
+        float(hdr_igst),
+        float(hdr_total_gst),
+    )
 
 
 class SalesDAO:
@@ -236,9 +450,14 @@ class SalesDAO:
         try:
             cur = conn.execute(
                 """
-                SELECT si.*, c.customer_name, c.address, d.doctor_name
+                SELECT si.*, c.customer_name, c.address,
+                       COALESCE(c.gstin, '') AS customer_gstin,
+                       COALESCE(c.state, '') AS customer_state,
+                       COALESCE(al.tax_no, '') AS customer_ledger_tax_no,
+                       d.doctor_name
                 FROM sales_invoices si
                 LEFT JOIN customers c ON c.id = si.customer_id
+                LEFT JOIN account_ledgers al ON al.id = c.ledger_id
                 LEFT JOIN doctors d ON d.id = si.doctor_id
                 WHERE si.id = ?
                 """,
@@ -310,7 +529,12 @@ class SalesDAO:
                        items: list[dict],
                        cn_amount: float = 0.0,
                        dr_amount: float = 0.0,
-                       settlements: list[dict] | None = None) -> int:
+                       settlements: list[dict] | None = None,
+                       taxable_amount: float | None = None,
+                       cgst_amount: float | None = None,
+                       sgst_amount: float | None = None,
+                       igst_amount: float | None = None,
+                       total_gst_amount: float | None = None) -> int:
         """Insert sales invoice + items + stock deduction in a single transaction.
 
         Each dict in *items* must contain:
@@ -336,6 +560,27 @@ class SalesDAO:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
 
+            inter_state = _resolve_sale_inter_state(cur, customer_id)
+            prepared_items, (
+                hdr_taxable,
+                hdr_cgst,
+                hdr_sgst,
+                hdr_igst,
+                hdr_total_gst,
+            ) = _prepare_sale_items_and_gst(
+                cur,
+                items,
+                inter_state=inter_state,
+                discount=discount,
+                total_amount=total_amount,
+                net_amount=net_amount,
+                taxable_amount=taxable_amount,
+                cgst_amount=cgst_amount,
+                sgst_amount=sgst_amount,
+                igst_amount=igst_amount,
+                total_gst_amount=total_gst_amount,
+            )
+
             initial_bno = "" if explicit_blank else raw_bno
             if initial_bno and initial_bno.isdigit():
                 fy_name = _fy.resolve_fy_name(cur, transaction_date=sale_date)
@@ -350,8 +595,10 @@ class SalesDAO:
                         customer_id, patient_name, doctor_id,
                         discount, paid_amount, total_amount, round_off,
                         cn_amount, dr_amount,
-                        net_amount, remarks
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        net_amount, remarks,
+                        taxable_amount, cgst_amount, sgst_amount,
+                        igst_amount, total_gst_amount
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cand_bno, sale_date, sale_time, sale_type,
@@ -359,6 +606,8 @@ class SalesDAO:
                         discount, paid_amount, total_amount, round_off,
                         cn_amount, dr_amount,
                         net_amount, remarks,
+                        hdr_taxable, hdr_cgst, hdr_sgst,
+                        hdr_igst, hdr_total_gst,
                     ),
                 )
                 return cur.lastrowid
@@ -374,27 +623,17 @@ class SalesDAO:
                 allow_blank=explicit_blank,
             )
 
-            # Require valid medicine items before saving
-            if not items:
-                raise ValueError("Please select a medicine name before saving.")
-            for itm in items:
-                i_id = itm.get("item_id")
-                if not i_id:
-                    raise ValueError("Please select a medicine name before saving.")
-                cur.execute("SELECT id, item_name FROM items WHERE id = ?", (i_id,))
-                row_check = cur.fetchone()
-                if not row_check or not (row_check["item_name"] or "").strip():
-                    raise ValueError("Please select a medicine name before saving.")
-
             # Insert items and deduct stock
-            for item in items:
+            for item in prepared_items:
                 cur.execute(
                     """
                     INSERT INTO sales_invoice_items (
                         sales_invoice_id, item_id, stock_batch_id,
                         pack_size, location, batch_no, expiry,
-                        mrp, sale_qty, discount_amount, amount
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        mrp, sale_qty, discount_amount, amount,
+                        gst_percent, taxable_amount, cgst_amount,
+                        sgst_amount, igst_amount
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item["stock_batch_id"],
@@ -402,6 +641,9 @@ class SalesDAO:
                         item["batch_no"], item.get("expiry", ""),
                         item["mrp"], item["sale_qty"],
                         item.get("discount_amount", 0.0), item["amount"],
+                        item["gst_percent"], item["taxable_amount"],
+                        item["cgst_amount"], item["sgst_amount"],
+                        item["igst_amount"],
                     ),
                 )
 
@@ -459,7 +701,12 @@ class SalesDAO:
                        items: list[dict],
                        cn_amount: float = 0.0,
                        dr_amount: float = 0.0,
-                       settlements: list[dict] | None = None) -> None:
+                       settlements: list[dict] | None = None,
+                       taxable_amount: float | None = None,
+                       cgst_amount: float | None = None,
+                       sgst_amount: float | None = None,
+                       igst_amount: float | None = None,
+                       total_gst_amount: float | None = None) -> None:
         """Update sale header/items, adjust stock, and repost accounting.
 
         Runs in ONE transaction:
@@ -484,6 +731,27 @@ class SalesDAO:
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
+
+            inter_state = _resolve_sale_inter_state(cur, customer_id)
+            prepared_items, (
+                hdr_taxable,
+                hdr_cgst,
+                hdr_sgst,
+                hdr_igst,
+                hdr_total_gst,
+            ) = _prepare_sale_items_and_gst(
+                cur,
+                items,
+                inter_state=inter_state,
+                discount=discount,
+                total_amount=total_amount,
+                net_amount=net_amount,
+                taxable_amount=taxable_amount,
+                cgst_amount=cgst_amount,
+                sgst_amount=sgst_amount,
+                igst_amount=igst_amount,
+                total_gst_amount=total_gst_amount,
+            )
 
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_COUNTER_SALE, invoice_id, cur=cur)
@@ -515,7 +783,9 @@ class SalesDAO:
                     customer_id = ?, patient_name = ?, doctor_id = ?,
                     discount = ?, paid_amount = ?, total_amount = ?,
                     round_off = ?, cn_amount = ?, dr_amount = ?,
-                    net_amount = ?, remarks = ?
+                    net_amount = ?, remarks = ?,
+                    taxable_amount = ?, cgst_amount = ?, sgst_amount = ?,
+                    igst_amount = ?, total_gst_amount = ?
                 WHERE id = ?
                 """,
                 (
@@ -523,7 +793,10 @@ class SalesDAO:
                     customer_id, patient_name, doctor_id,
                     discount, paid_amount, total_amount, round_off,
                     cn_amount, dr_amount,
-                    net_amount, remarks, invoice_id,
+                    net_amount, remarks,
+                    hdr_taxable, hdr_cgst, hdr_sgst,
+                    hdr_igst, hdr_total_gst,
+                    invoice_id,
                 ),
             )
 
@@ -536,27 +809,17 @@ class SalesDAO:
                     settlement_date=sale_date, settlement_time=sale_time
                 )
 
-            # Require valid medicine items before saving
-            if not items:
-                raise ValueError("Please select a medicine name before saving.")
-            for itm in items:
-                i_id = itm.get("item_id")
-                if not i_id:
-                    raise ValueError("Please select a medicine name before saving.")
-                cur.execute("SELECT id, item_name FROM items WHERE id = ?", (i_id,))
-                row_check = cur.fetchone()
-                if not row_check or not (row_check["item_name"] or "").strip():
-                    raise ValueError("Please select a medicine name before saving.")
-
             # Insert new items and deduct stock (same checks as insert)
-            for item in items:
+            for item in prepared_items:
                 cur.execute(
                     """
                     INSERT INTO sales_invoice_items (
                         sales_invoice_id, item_id, stock_batch_id,
                         pack_size, location, batch_no, expiry,
-                        mrp, sale_qty, discount_amount, amount
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        mrp, sale_qty, discount_amount, amount,
+                        gst_percent, taxable_amount, cgst_amount,
+                        sgst_amount, igst_amount
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item["stock_batch_id"],
@@ -564,6 +827,9 @@ class SalesDAO:
                         item["batch_no"], item.get("expiry", ""),
                         item["mrp"], item["sale_qty"],
                         item.get("discount_amount", 0.0), item["amount"],
+                        item["gst_percent"], item["taxable_amount"],
+                        item["cgst_amount"], item["sgst_amount"],
+                        item["igst_amount"],
                     ),
                 )
                 cur.execute(

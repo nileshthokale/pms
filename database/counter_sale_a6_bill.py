@@ -71,9 +71,12 @@ def get_counter_sale_data(invoice_id: int) -> tuple[dict[str, Any], list[dict[st
             SELECT si.*,
                    COALESCE(c.customer_name, '') AS customer_name,
                    COALESCE(c.address, '') AS customer_address,
+                   COALESCE(c.gstin, '') AS customer_gstin,
+                   COALESCE(al.tax_no, '') AS customer_ledger_tax_no,
                    COALESCE(d.doctor_name, '') AS doctor_name
             FROM sales_invoices si
             LEFT JOIN customers c ON c.id = si.customer_id
+            LEFT JOIN account_ledgers al ON al.id = c.ledger_id
             LEFT JOIN doctors d ON d.id = si.doctor_id
             WHERE si.id = ?
             """,

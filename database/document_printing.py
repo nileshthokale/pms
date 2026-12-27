@@ -111,21 +111,59 @@ def _header(title: str, record: dict) -> list[str]:
 def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
     lines = _header(title, record)
     if title in {"Sales Bill", "Counter Sale Bill"}:
+        shop_gstin = ""
+        try:
+            from database.settings_dao import SettingsDAO
+            shop_gstin = (SettingsDAO.get_shop_profile().get("shop_gstin") or "").strip()
+        except Exception:
+            shop_gstin = ""
+        cust_gstin = (
+            _text(record.get("customer_gstin"))
+            or _text(record.get("customer_ledger_tax_no"))
+        ).strip()
+        has_gst_split = record.get("taxable_amount") is not None
         lines.extend([
             f"Sale Type: {_text(record.get('sale_type'))}",
             f"Patient: {_text(record.get('patient_name'))}",
             f"Doctor: {_text(record.get('doctor_name'))}",
+            *([f"Shop GSTIN: {shop_gstin}"] if shop_gstin else []),
+            *([f"Customer GSTIN: {cust_gstin}"] if cust_gstin else []),
             "",
-            "Item | Pack | Location | Batch | Expiry | MRP | Qty | Discount | Amount",
+            (
+                "Item | Pack | Location | Batch | Expiry | MRP | Qty | Discount | GST% | Taxable | CGST | SGST | IGST | Amount"
+                if has_gst_split
+                else "Item | Pack | Location | Batch | Expiry | MRP | Qty | Discount | Amount"
+            ),
         ])
         for item in items:
-            lines.append(" | ".join([
+            row_cols = [
                 _text(item.get("item_name")), _text(item.get("pack_size")), _text(item.get("location")),
                 _text(item.get("batch_no")), _text(item.get("expiry")), _money(item.get("mrp")),
-                _text(item.get("sale_qty")), _money(item.get("discount_amount")), _money(item.get("amount")),
-            ]))
+                _text(item.get("sale_qty")), _money(item.get("discount_amount")),
+            ]
+            if has_gst_split:
+                row_cols.extend([
+                    _money(item.get("gst_percent")),
+                    _money(item.get("taxable_amount")),
+                    _money(item.get("cgst_amount")),
+                    _money(item.get("sgst_amount")),
+                    _money(item.get("igst_amount")),
+                ])
+            row_cols.append(_money(item.get("amount")))
+            lines.append(" | ".join(row_cols))
+        gst_totals: list[str] = []
+        if has_gst_split:
+            cg = float(record.get("cgst_amount") or 0.0)
+            sg = float(record.get("sgst_amount") or 0.0)
+            ig = float(record.get("igst_amount") or 0.0)
+            tot_gst = float(record.get("total_gst_amount") or (cg + sg + ig))
+            gst_totals.append(f"Taxable Amount: {_money(record.get('taxable_amount'))}")
+            if ig > 0:
+                gst_totals.append(f"IGST Amount: {_money(ig)}    Total GST: {_money(tot_gst)}")
+            else:
+                gst_totals.append(f"CGST Amount: {_money(cg)}    SGST Amount: {_money(sg)}    Total GST: {_money(tot_gst)}")
         lines.extend([
-            "", f"Total Items: {len(items)}", f"Total Amount: {_money(record.get('total_amount'))}",
+            "", f"Total Items: {len(items)}", *gst_totals, f"Total Amount: {_money(record.get('total_amount'))}",
             f"Bill Discount: {_money(record.get('discount'))}", f"Round Off: {_money(record.get('round_off'))}",
             f"Paid Amount: {_money(record.get('paid_amount'))}", f"Net Amount: {_money(record.get('net_amount'))}",
         ])

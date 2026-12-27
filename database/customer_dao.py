@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from database.connection import get_connection
 from database.account_roles import resolve_account_group_id
+from database.tax_structures import normalize_gstin
 
 
 class PatientOption(str):
@@ -34,7 +35,7 @@ class CustomerDAO:
         conn = get_connection()
         try:
             rows = conn.execute(
-                """SELECT c.*, al.ledger_name
+                """SELECT c.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
                    FROM customers c
                    LEFT JOIN account_ledgers al ON al.id = c.ledger_id
                    ORDER BY c.customer_name"""
@@ -48,7 +49,7 @@ class CustomerDAO:
         conn = get_connection()
         try:
             row = conn.execute(
-                """SELECT c.*, al.ledger_name
+                """SELECT c.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
                    FROM customers c
                    LEFT JOIN account_ledgers al ON al.id = c.ledger_id
                    WHERE c.id = ?""",
@@ -81,7 +82,7 @@ class CustomerDAO:
         conn = get_connection()
         try:
             rows = conn.execute(
-                """SELECT c.*, al.ledger_name
+                """SELECT c.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
                    FROM customers c
                    LEFT JOIN account_ledgers al ON al.id = c.ledger_id
                    WHERE c.customer_name LIKE ?
@@ -725,11 +726,13 @@ class CustomerDAO:
         credit_limit: float = 0.0,
         credit_period: int = 0,
         opening_balance: float = 0.0,
+        gstin: str = "",
     ) -> int:
         """Insert a new customer and automatically create + link an Account Ledger.
 
         Returns the new customer id.
         """
+        clean_gstin = normalize_gstin(gstin)
         conn = get_connection()
         try:
             cur = conn.cursor()
@@ -740,12 +743,12 @@ class CustomerDAO:
                 """INSERT INTO customers (
                     customer_name, city, contact_person, contact_no,
                     address, state, discount, credit_limit,
-                    credit_period, opening_balance
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    credit_period, opening_balance, gstin
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     customer_name, city, contact_person, contact_no,
                     address, state, discount, credit_limit,
-                    credit_period, opening_balance,
+                    credit_period, opening_balance, clean_gstin,
                 ),
             )
             customer_id = cur.lastrowid
@@ -771,18 +774,23 @@ class CustomerDAO:
                             "UPDATE account_ledgers SET account_group_id = ? WHERE id = ?",
                             (gid, ledger_id),
                         )
+                if clean_gstin:
+                    cur.execute(
+                        "UPDATE account_ledgers SET tax_no = ? WHERE id = ? AND (tax_no IS NULL OR TRIM(tax_no) = '')",
+                        (clean_gstin, ledger_id),
+                    )
             else:
                 gid = resolve_account_group_id(cur, "Sundry Debtors")
                 cur.execute(
                     """INSERT INTO account_ledgers
                         (ledger_name, account_group, account_group_id, opening_balance,
                          opening_balance_type, credit_limit, credit_period,
-                         address, city, state, contact_person, contact_no)
-                    VALUES (?, 'Sundry Debtors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                         address, city, state, contact_person, contact_no, tax_no)
+                    VALUES (?, 'Sundry Debtors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         ledger_name, gid, ob_amount, ob_type,
                         credit_limit, credit_period,
-                        address, city, state, contact_person, contact_no,
+                        address, city, state, contact_person, contact_no, clean_gstin,
                     ),
                 )
                 ledger_id = cur.lastrowid
@@ -814,44 +822,70 @@ class CustomerDAO:
         credit_limit: float = 0.0,
         credit_period: int = 0,
         opening_balance: float = 0.0,
+        gstin: str | None = None,
     ) -> None:
         """Update customer and sync the linked ledger name/details.
 
         Does NOT create a second ledger. If no ledger exists yet, creates one.
         """
+        clean_gstin = normalize_gstin(gstin) if gstin is not None else None
         conn = get_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
 
             # 1. Update the customer record
-            cur.execute(
-                """UPDATE customers SET
-                    customer_name = ?,
-                    city = ?,
-                    contact_person = ?,
-                    contact_no = ?,
-                    address = ?,
-                    state = ?,
-                    discount = ?,
-                    credit_limit = ?,
-                    credit_period = ?,
-                    opening_balance = ?
-                WHERE id = ?""",
-                (
-                    customer_name, city, contact_person, contact_no,
-                    address, state, discount, credit_limit,
-                    credit_period, opening_balance,
-                    customer_id,
-                ),
-            )
+            if clean_gstin is not None:
+                cur.execute(
+                    """UPDATE customers SET
+                        customer_name = ?,
+                        city = ?,
+                        contact_person = ?,
+                        contact_no = ?,
+                        address = ?,
+                        state = ?,
+                        discount = ?,
+                        credit_limit = ?,
+                        credit_period = ?,
+                        opening_balance = ?,
+                        gstin = ?
+                    WHERE id = ?""",
+                    (
+                        customer_name, city, contact_person, contact_no,
+                        address, state, discount, credit_limit,
+                        credit_period, opening_balance, clean_gstin,
+                        customer_id,
+                    ),
+                )
+            else:
+                cur.execute(
+                    """UPDATE customers SET
+                        customer_name = ?,
+                        city = ?,
+                        contact_person = ?,
+                        contact_no = ?,
+                        address = ?,
+                        state = ?,
+                        discount = ?,
+                        credit_limit = ?,
+                        credit_period = ?,
+                        opening_balance = ?
+                    WHERE id = ?""",
+                    (
+                        customer_name, city, contact_person, contact_no,
+                        address, state, discount, credit_limit,
+                        credit_period, opening_balance,
+                        customer_id,
+                    ),
+                )
 
             # 2. Sync linked ledger (create if missing)
             row = cur.execute(
-                "SELECT ledger_id FROM customers WHERE id = ?",
+                "SELECT ledger_id, gstin FROM customers WHERE id = ?",
                 (customer_id,),
             ).fetchone()
             ledger_id = row["ledger_id"] if row else None
+            effective_gstin = clean_gstin if clean_gstin is not None else ((row["gstin"] or "") if row else "")
 
             if ledger_id:
                 # Update existing ledger (fill account_group_id if missing)
@@ -874,27 +908,52 @@ class CustomerDAO:
                 ob_val = float(opening_balance or 0.0)
                 ob_type = "Debit" if ob_val >= 0 else "Credit"
                 ob_amount = abs(ob_val)
-                cur.execute(
-                    """UPDATE account_ledgers SET
-                        ledger_name = ?,
-                        account_group_id = ?,
-                        opening_balance = ?,
-                        opening_balance_type = ?,
-                        credit_limit = ?,
-                        credit_period = ?,
-                        address = ?,
-                        city = ?,
-                        state = ?,
-                        contact_person = ?,
-                        contact_no = ?
-                    WHERE id = ?""",
-                    (
-                        ledger_name, resolved_gid, ob_amount, ob_type,
-                        credit_limit, credit_period,
-                        address, city, state, contact_person, contact_no,
-                        ledger_id,
-                    ),
-                )
+                if clean_gstin is not None:
+                    cur.execute(
+                        """UPDATE account_ledgers SET
+                            ledger_name = ?,
+                            account_group_id = ?,
+                            opening_balance = ?,
+                            opening_balance_type = ?,
+                            credit_limit = ?,
+                            credit_period = ?,
+                            address = ?,
+                            city = ?,
+                            state = ?,
+                            contact_person = ?,
+                            contact_no = ?,
+                            tax_no = ?
+                        WHERE id = ?""",
+                        (
+                            ledger_name, resolved_gid, ob_amount, ob_type,
+                            credit_limit, credit_period,
+                            address, city, state, contact_person, contact_no,
+                            clean_gstin,
+                            ledger_id,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """UPDATE account_ledgers SET
+                            ledger_name = ?,
+                            account_group_id = ?,
+                            opening_balance = ?,
+                            opening_balance_type = ?,
+                            credit_limit = ?,
+                            credit_period = ?,
+                            address = ?,
+                            city = ?,
+                            state = ?,
+                            contact_person = ?,
+                            contact_no = ?
+                        WHERE id = ?""",
+                        (
+                            ledger_name, resolved_gid, ob_amount, ob_type,
+                            credit_limit, credit_period,
+                            address, city, state, contact_person, contact_no,
+                            ledger_id,
+                        ),
+                    )
             else:
                 # Create new ledger and link
                 ledger_name = f"Customer - {customer_name}"
@@ -906,12 +965,13 @@ class CustomerDAO:
                     """INSERT INTO account_ledgers
                         (ledger_name, account_group, account_group_id, opening_balance,
                          opening_balance_type, credit_limit, credit_period,
-                         address, city, state, contact_person, contact_no)
-                    VALUES (?, 'Sundry Debtors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                         address, city, state, contact_person, contact_no, tax_no)
+                    VALUES (?, 'Sundry Debtors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         ledger_name, gid, ob_amount, ob_type,
                         credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
+                        effective_gstin,
                     ),
                 )
                 ledger_id = cur.lastrowid

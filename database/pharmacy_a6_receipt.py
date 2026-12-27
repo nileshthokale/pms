@@ -234,21 +234,46 @@ def wrap_text(text: str, size_pt: float, max_mm: float, max_lines: int, *, bold:
 def store_profile() -> dict[str, str]:
     """Configured pharmacy identity for the receipt header and footer.
 
-    The schema has no store/pharmacy-profile table, so the identity for this
-    counter is declared here: the shop name prints big and bold, and the
-    location line under it prints small.
-
-    It is the single extension point: return ``name``, ``address``,
-    ``jurisdiction``, ``gstin`` and ``pharmacist`` here once the application
-    stores that identity, and the cash-memo layout picks all of it up with no
-    layout change. Keys that are omitted are left out rather than invented.
+    Reads persisted shop profile values from ``app_settings`` when available
+    while preserving default counter identity and never inventing an unconfigured
+    GSTIN.
     """
-    return {
+    profile: dict[str, str] = {
         "name": "SHREE SAMARTH MEDICAL AND GEN STORE",
         "address": "GHORPADE HOSPITAL ,RAHURI",
         "jurisdiction": "AHMEDNAGAR",
         "licence": "20-MH-AHM-61069,21-MH-AHM-61070,20C-MH-AHM-61071",
     }
+    try:
+        from database.settings_dao import SettingsDAO, _DEFAULTS
+        stored = SettingsDAO.get_all()
+        raw_name = (stored.get("shop_name") or "").strip()
+        if raw_name:
+            profile["name"] = raw_name
+        raw_addr = (stored.get("shop_address") or "").strip()
+        if raw_addr and raw_addr != _DEFAULTS["shop_address"]:
+            profile["address"] = raw_addr
+        if "shop_jurisdiction" in stored:
+            jur = stored["shop_jurisdiction"].strip()
+            if jur:
+                profile["jurisdiction"] = jur
+            else:
+                profile.pop("jurisdiction", None)
+        if "shop_licence" in stored:
+            lic = stored["shop_licence"].strip()
+            if lic:
+                profile["licence"] = lic
+            else:
+                profile.pop("licence", None)
+        raw_gstin = (stored.get("shop_gstin") or "").strip()
+        if raw_gstin:
+            from database.tax_structures import normalize_gstin
+            norm = normalize_gstin(raw_gstin)
+            if norm:
+                profile["gstin"] = norm
+    except Exception:
+        pass
+    return profile
 
 
 # ── Layout model ──────────────────────────────────────────────────────
@@ -450,8 +475,9 @@ def build_layout(record: dict[str, Any], items: list[dict[str, Any]],
     left_x, left_w = x0, content_w * 0.50
     right_x, right_w = x0 + content_w * 0.52, content_w * 0.48
 
+    cust_gstin = _text(record.get("customer_gstin")).strip() or _text(record.get("customer_ledger_tax_no")).strip()
     left_lines: list[str] = []
-    for label, value in (("Name", customer), ("Doctor", doctor)):
+    for label, value in (("Name", customer), ("Doctor", doctor), ("Cust GSTIN", cust_gstin)):
         if value:
             left_lines.extend(wrap_text(f"{label} : {value}", META_PT, left_w, 2))
     right_lines: list[str] = []
@@ -518,6 +544,32 @@ def build_layout(record: dict[str, Any], items: list[dict[str, Any]],
 
     # ── Totals (held back to the final page) ──
     pending_gap = 1.0
+    if record.get("taxable_amount") is not None:
+        taxable_amt = float(record.get("taxable_amount") or 0.0)
+        cgst_amt = float(record.get("cgst_amount") or 0.0)
+        sgst_amt = float(record.get("sgst_amount") or 0.0)
+        igst_amt = float(record.get("igst_amount") or 0.0)
+        if igst_amt > 0:
+            gst_summary = f"Taxable: {_money(taxable_amt)}  IGST: {_money(igst_amt)}"
+        else:
+            gst_summary = (
+                f"Taxable: {_money(taxable_amt)}  "
+                f"CGST: {_money(cgst_amt)}  SGST: {_money(sgst_amt)}"
+            )
+        gst_lines = wrap_text(gst_summary, BODY_SMALL_PT, content_w, 2)
+        gst_lh = line_height_mm(BODY_SMALL_PT)
+        gst_block = Block(
+            kind="totals",
+            height_mm=gst_lh * len(gst_lines) + 0.5,
+            rules=[(cursor, 0.4)],
+        )
+        for idx, g_line in enumerate(gst_lines):
+            gst_block.runs.append(
+                Run(x0, cursor + 0.25 + gst_lh * 0.78 + idx * gst_lh, content_w, g_line, BODY_SMALL_PT, False, "left")
+            )
+        emit(gst_block)
+        pending_gap = 0.0
+
     net_label = "Net Amt :"
     net = Block(kind="totals", height_mm=line_height_mm(NET_PT) * 1.7,
                 rules=[(cursor, 0.4), (cursor + line_height_mm(NET_PT) * 1.7 - 0.4, 0.4)])

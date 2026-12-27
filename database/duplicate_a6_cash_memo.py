@@ -736,6 +736,9 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
         name_str = f"Name : {cust_name}, {addr}"
     else:
         name_str = f"Name : {cust_name}"
+    cust_gstin = str(head.get("customer_gstin") or head.get("customer_ledger_tax_no") or "").strip()
+    if cust_gstin:
+        name_str += f" (GSTIN: {cust_gstin})"
 
     doc_name = str(head.get("doctor_name") or "").strip()
     doc_str = f"Doctor : {doc_name}"
@@ -897,6 +900,33 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
         net_str = "Continued..."
 
     net_amt_y = prof["net_amt_y_mm"]
+    if is_last and head.get("taxable_amount") is not None:
+        taxable_val = float(head.get("taxable_amount") or 0.0)
+        cgst_val = float(head.get("cgst_amount") or 0.0)
+        sgst_val = float(head.get("sgst_amount") or 0.0)
+        igst_val = float(head.get("igst_amount") or 0.0)
+        if igst_val > 0:
+            gst_line = f"Taxable: {taxable_val:.2f}  IGST: {igst_val:.2f}"
+        else:
+            gst_line = (
+                f"Taxable: {taxable_val:.2f}  "
+                f"CGST: {cgst_val:.2f}  SGST: {sgst_val:.2f}"
+            )
+        _draw_shrink_to_fit_bold(
+            painter,
+            x0,
+            ry(net_amt_y),
+            left_w - rw(1.5),
+            rh(6.0 if paper_size == "A5" else 4.8),
+            gst_line,
+            max_pt=max(7.0, fonts["footer"] - 0.5),
+            min_pt=5.5,
+            align="left",
+            weight=400,
+            overdraw=False,
+            scale=scale,
+        )
+
     _draw_bold_text(
         painter,
         right_x,

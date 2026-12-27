@@ -46,8 +46,15 @@ from PySide6.QtGui import QColor, QFontMetrics, QPalette, QStandardItem, QStanda
 
 from database.customer_dao import CustomerDAO, PatientOption
 from database.doctor_dao import DoctorDAO
-from database.item_dao import ItemDAO
+from database.item_dao import ItemDAO, is_item_tax_empty
 from database.sales_dao import SalesDAO
+from database.settings_dao import SettingsDAO
+from database.tax_structures import (
+    compute_gst_split,
+    extract_gstin_state_code,
+    is_inter_state,
+    parse_gst_percent,
+)
 from database.draft_stock import reserved_quantity
 from database import auth
 from database import financial_year
@@ -1971,7 +1978,10 @@ class _BillItemRow:
                  pack_size: str, location: str, batch_no: str, expiry: str,
                  mrp: float, sale_qty: float, discount_amount: float,
                  amount: float, net_rate: float = 0.0, purchase_rate: float = 0.0,
-                 scheduled: str = ""):
+                 scheduled: str = "", gst_percent: float = 0.0,
+                 taxable_amount: float = 0.0, cgst_amount: float = 0.0,
+                 sgst_amount: float = 0.0, igst_amount: float = 0.0,
+                 gst_amount: float = 0.0, tax_missing: bool = False):
         self.item_id = item_id
         self.item_name = item_name
         self.scheduled = scheduled
@@ -1986,6 +1996,13 @@ class _BillItemRow:
         self.amount = amount
         self.net_rate = net_rate
         self.purchase_rate = purchase_rate
+        self.gst_percent = float(gst_percent or 0.0)
+        self.taxable_amount = float(taxable_amount or 0.0)
+        self.cgst_amount = float(cgst_amount or 0.0)
+        self.sgst_amount = float(sgst_amount or 0.0)
+        self.igst_amount = float(igst_amount or 0.0)
+        self.gst_amount = float(gst_amount or 0.0)
+        self.tax_missing = bool(tax_missing)
 
     def to_dict(self) -> dict:
         return {
@@ -2001,6 +2018,11 @@ class _BillItemRow:
             "amount": self.amount,
             "net_rate": self.net_rate,
             "purchase_rate": self.purchase_rate,
+            "gst_percent": self.gst_percent,
+            "taxable_amount": self.taxable_amount,
+            "cgst_amount": self.cgst_amount,
+            "sgst_amount": self.sgst_amount,
+            "igst_amount": self.igst_amount,
         }
 
 
@@ -3318,10 +3340,17 @@ class _ItemEntryBar(QWidget):
         batch = SalesDAO.get_batch_by_id(batch_id)
         if not batch or batch.get("item_id") != item_id:
             return None
+        tax_structure = item.get("tax_structure", "")
+        legacy_tax_id = item.get("legacy_tax_id")
+        parsed_gst = parse_gst_percent(tax_structure, legacy_tax_id)
         return {
             "item_id": item_id,
             "item_name": item.get("item_name") or self.item_combo.currentText().split("(")[0].strip(),
             "scheduled": item.get("scheduled", ""),
+            "tax_structure": tax_structure,
+            "legacy_tax_id": legacy_tax_id,
+            "gst_percent": float(parsed_gst) if parsed_gst is not None else 0.0,
+            "tax_missing": is_item_tax_empty(tax_structure, legacy_tax_id),
             "stock_batch_id": batch_id,
             "pack_size": batch.get("pack_size", ""),
             "location": batch.get("location") or self.location_edit.text(),
@@ -3628,10 +3657,13 @@ class _SalePanel(QWidget):
         # The page supplies this callback; it never writes stock.
         self._other_draft_reserved_qty = lambda _batch_id: 0.0
         self._provisional_bill_no = False
-        # Contact number / address of each loaded customer, used by the
-        # popup's read-only Cnt No and Address fields.
+        # Contact number / address / state / GSTIN of each loaded customer, used by the
+        # popup's read-only Cnt No / Address fields and GST intra/inter-state split.
         self._customer_contacts: dict[int, str] = {}
         self._customer_addresses: dict[int, str] = {}
+        self._customer_states: dict[int, str] = {}
+        self._customer_gstins: dict[int, str] = {}
+        self._customer_names: dict[int, str] = {}
         self._auto_filled_address_patient: str | None = None
         self._auto_filled_address_text: str | None = None
         self._user_edited_address: bool = False
@@ -3690,6 +3722,7 @@ class _SalePanel(QWidget):
 
             # -- Totals + actions --
             self._build_totals()
+            self.customer_combo.currentIndexChanged.connect(self._recalc_totals)
             root.addWidget(self._totals_widget)
 
         # Wire add button
@@ -4147,8 +4180,9 @@ class _SalePanel(QWidget):
         self.bill_disc_edit.textChanged.connect(self._recalc_totals)
         self.paid_edit.textChanged.connect(self._recalc_totals)
 
-        # Cnt No / Address follow the selected customer.
+        # Cnt No / Address / GST split follow the selected customer.
         self.customer_combo.currentIndexChanged.connect(self._refresh_customer_info)
+        self.customer_combo.currentIndexChanged.connect(self._recalc_totals)
 
         # Keep voucher/date/time labels in sync with edits
         self.bill_no_edit.textChanged.connect(self._update_header_labels)
@@ -4802,6 +4836,11 @@ class _SalePanel(QWidget):
                 self._auto_filled_mobile_digits = None
 
     def _load_customers(self):
+        self._customer_contacts.clear()
+        self._customer_addresses.clear()
+        self._customer_states.clear()
+        self._customer_gstins.clear()
+        self._customer_names.clear()
         customers = CustomerDAO.get_all()
         self.customer_combo.addItem("-- Select Customer --", None)
         for c in customers:
@@ -4810,6 +4849,11 @@ class _SalePanel(QWidget):
             # customer rows are already loaded here, so no extra query runs.
             self._customer_contacts[c["id"]] = c.get("contact_no") or ""
             self._customer_addresses[c["id"]] = c.get("address") or ""
+            self._customer_states[c["id"]] = c.get("state") or ""
+            self._customer_gstins[c["id"]] = (
+                c.get("gstin") or c.get("ledger_tax_no") or ""
+            )
+            self._customer_names[c["id"]] = c.get("customer_name") or ""
         # Try to default to WALKIN
         for i in range(self.customer_combo.count()):
             if self.customer_combo.itemText(i).strip().upper() in ("WALKIN", "WALKIN CUSTOMER"):
@@ -4941,6 +4985,31 @@ class _SalePanel(QWidget):
         self._table.cellClicked.connect(self._on_table_cell_clicked)
         self._table.doubleClicked.connect(self._on_table_double_clicked)
         layout.addWidget(self._table, 1)
+
+        self._gst_info_row = QWidget()
+        self._gst_info_row.setStyleSheet("background: transparent;")
+        gst_info_layout = QHBoxLayout(self._gst_info_row)
+        gst_info_layout.setContentsMargins(2, 2, 2, 0)
+        gst_info_layout.setSpacing(12)
+
+        self._tax_warning_label = QLabel("")
+        self._tax_warning_label.setWordWrap(False)
+        self._tax_warning_label.setStyleSheet(
+            f"color: {_WARNING}; font-size: {TYPE_HINT}px; font-weight: bold;"
+            f"font-family: {FONT_FAMILY}; background: transparent;"
+        )
+        self._tax_warning_label.setVisible(False)
+        gst_info_layout.addWidget(self._tax_warning_label, 1)
+
+        self._gst_summary_label = QLabel("")
+        self._gst_summary_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._gst_summary_label.setStyleSheet(
+            f"color: {_TEXT_DIM}; font-size: {TYPE_HINT}px; font-weight: bold;"
+            f"font-family: {FONT_FAMILY}; background: transparent;"
+        )
+        gst_info_layout.addWidget(self._gst_summary_label, 0)
+        self._gst_info_row.setVisible(False)
+        layout.addWidget(self._gst_info_row)
 
     def _on_table_cell_clicked(self, row: int, col: int):
         if col == 7:
@@ -5187,6 +5256,8 @@ class _SalePanel(QWidget):
             existing.discount_amount = _round2(existing.discount_amount + discount)
             combined_gross = _round2(existing.sale_qty * unit_price)
             existing.amount = _round2(combined_gross - existing.discount_amount)
+            existing.gst_percent = float(data.get("gst_percent", existing.gst_percent) or 0.0)
+            existing.tax_missing = bool(data.get("tax_missing", existing.tax_missing))
             if not getattr(existing, "net_rate", 0.0) and not getattr(existing, "purchase_rate", 0.0):
                 existing.net_rate = net_rate
                 existing.purchase_rate = purchase_rate
@@ -5199,6 +5270,8 @@ class _SalePanel(QWidget):
                 discount_amount=discount, amount=amount,
                 net_rate=net_rate, purchase_rate=purchase_rate,
                 scheduled=data.get("scheduled", ""),
+                gst_percent=float(data.get("gst_percent", 0.0) or 0.0),
+                tax_missing=bool(data.get("tax_missing", False)),
             )
             self._item_rows.append(row)
         self._refresh_table()
@@ -5547,7 +5620,152 @@ class _SalePanel(QWidget):
         except Exception:
             pass
 
+    def _is_current_sale_inter_state(self) -> bool:
+        cid = self.customer_combo.currentData() if hasattr(self, "customer_combo") else None
+        if cid is None:
+            return False
+        p_state = self._customer_states.get(cid, "")
+        p_gstin = self._customer_gstins.get(cid, "")
+        cname = (self._customer_names.get(cid, "") or "").strip().upper()
+        if cname in ("WALKIN", "WALKIN CUSTOMER") and not p_state.strip() and not extract_gstin_state_code(p_gstin):
+            return False
+        try:
+            shop = SettingsDAO.get_shop_profile()
+        except Exception:
+            shop = {}
+        return is_inter_state(
+            party_state=p_state,
+            party_gstin=p_gstin,
+            shop_state=shop.get("shop_state", "MAHARASHTRA"),
+            shop_gstin=shop.get("shop_gstin", ""),
+        )
+
+    def _recompute_line_gsts(self) -> tuple[float, float, float, float, float, list[str]]:
+        inter_state = self._is_current_sale_inter_state()
+        missing_names: list[str] = []
+        seen_missing: set[str] = set()
+        sum_taxable = Decimal("0.00")
+        sum_cgst = Decimal("0.00")
+        sum_sgst = Decimal("0.00")
+        sum_igst = Decimal("0.00")
+        sum_amt = Decimal("0.00")
+
+        for r in self._item_rows:
+            if getattr(r, "tax_missing", False):
+                nm = (r.item_name or "").strip() or f"Item #{r.item_id}"
+                if nm not in seen_missing:
+                    seen_missing.add(nm)
+                    missing_names.append(nm)
+            gst_pct = float(getattr(r, "gst_percent", 0.0) or 0.0)
+            split = compute_gst_split(
+                float(getattr(r, "amount", 0.0) or 0.0),
+                gst_pct,
+                inclusive=True,
+                inter_state=inter_state,
+            )
+            r.gst_percent = gst_pct
+            r.taxable_amount = split["taxable_amount"]
+            r.cgst_amount = split["cgst_amount"]
+            r.sgst_amount = split["sgst_amount"]
+            r.igst_amount = split["igst_amount"]
+            r.gst_amount = split["gst_amount"]
+
+            sum_taxable += _d(r.taxable_amount)
+            sum_cgst += _d(r.cgst_amount)
+            sum_sgst += _d(r.sgst_amount)
+            sum_igst += _d(r.igst_amount)
+            sum_amt += _d(r.amount)
+
+        bill_disc_val = 0.0
+        if hasattr(self, "bill_disc_edit") and self.bill_disc_edit is not None:
+            bill_disc_val = max(0.0, _safe_float(self.bill_disc_edit.text()))
+        bill_disc = Decimal(str(bill_disc_val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        total_gst = (sum_cgst + sum_sgst + sum_igst).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        gross_dec = sum_amt.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        if bill_disc > Decimal("0.00") and gross_dec > Decimal("0.00"):
+            post_disc = max(Decimal("0.00"), (gross_dec - bill_disc).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            if total_gst > Decimal("0.00"):
+                scaled_gst = (total_gst * post_disc / gross_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                if inter_state:
+                    hdr_cgst = Decimal("0.00")
+                    hdr_sgst = Decimal("0.00")
+                    hdr_igst = scaled_gst
+                else:
+                    hdr_cgst = (scaled_gst / Decimal("2")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    hdr_sgst = (scaled_gst - hdr_cgst).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    hdr_igst = Decimal("0.00")
+                hdr_gst = scaled_gst
+                hdr_taxable = max(Decimal("0.00"), (post_disc - scaled_gst).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            else:
+                hdr_taxable = post_disc
+                hdr_cgst = Decimal("0.00")
+                hdr_sgst = Decimal("0.00")
+                hdr_igst = Decimal("0.00")
+                hdr_gst = Decimal("0.00")
+        else:
+            hdr_taxable = sum_taxable.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            hdr_cgst = sum_cgst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            hdr_sgst = sum_sgst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            hdr_igst = sum_igst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            hdr_gst = total_gst
+
+        return (
+            float(hdr_taxable),
+            float(hdr_cgst),
+            float(hdr_sgst),
+            float(hdr_igst),
+            float(hdr_gst),
+            missing_names,
+        )
+
+    def _update_gst_banner(self, hdr_taxable: float, hdr_cgst: float,
+                           hdr_sgst: float, hdr_igst: float,
+                           hdr_gst: float, missing_names: list[str]) -> None:
+        if not hasattr(self, "_gst_info_row"):
+            return
+        if not self._item_rows:
+            self._tax_warning_label.clear()
+            self._tax_warning_label.setVisible(False)
+            self._gst_summary_label.clear()
+            self._gst_info_row.setVisible(False)
+            return
+
+        if missing_names:
+            warn_parts = [f"Tax not set for {nm}" for nm in missing_names]
+            warn_text = "; ".join(warn_parts) + " (GST 0%)"
+            self._tax_warning_label.setText(warn_text)
+            self._tax_warning_label.setToolTip(warn_text)
+            self._tax_warning_label.setVisible(True)
+        else:
+            self._tax_warning_label.clear()
+            self._tax_warning_label.setToolTip("")
+            self._tax_warning_label.setVisible(False)
+
+        if hdr_igst > 0:
+            sum_text = (
+                f"Taxable: {hdr_taxable:.2f}  |  "
+                f"IGST: {hdr_igst:.2f}  |  "
+                f"Total GST: {hdr_gst:.2f}"
+            )
+        else:
+            sum_text = (
+                f"Taxable: {hdr_taxable:.2f}  |  "
+                f"CGST: {hdr_cgst:.2f}  |  "
+                f"SGST: {hdr_sgst:.2f}  |  "
+                f"Total GST: {hdr_gst:.2f}"
+            )
+        self._gst_summary_label.setText(sum_text)
+        self._gst_info_row.setVisible(True)
+
     def _recalc_totals(self):
+        if not hasattr(self, "total_amount_label"):
+            return
+        hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst, missing_names = self._recompute_line_gsts()
+        self._update_gst_banner(
+            hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst, missing_names
+        )
+
         total = sum(r.amount for r in self._item_rows)
         if getattr(self, "total_items_label", None) is not None:
             self.total_items_label.setText(str(len(self._item_rows)))
@@ -5626,6 +5844,19 @@ class _SalePanel(QWidget):
             if hasattr(self, "_table"):
                 self._table.setStyleSheet(_fresh_bill_table_style(p))
                 self._table.horizontalHeader().setStyleSheet(_fresh_bill_header_style(p))
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_tax_warning_label"):
+                self._tax_warning_label.setStyleSheet(
+                    f"color: {_WARNING}; font-size: {TYPE_HINT}px; font-weight: bold;"
+                    f"font-family: {FONT_FAMILY}; background: transparent;"
+                )
+            if hasattr(self, "_gst_summary_label"):
+                self._gst_summary_label.setStyleSheet(
+                    f"color: {p['text_dim']}; font-size: {TYPE_HINT}px; font-weight: bold;"
+                    f"font-family: {FONT_FAMILY}; background: transparent;"
+                )
         except Exception:
             pass
         # Row Delete buttons inside the bill grid.
@@ -5753,9 +5984,24 @@ class _SalePanel(QWidget):
                 self.doctor_combo.setCurrentIndex(idx)
 
         items = SalesDAO.get_invoice_items(inv["id"])
+        items_by_id = getattr(getattr(self, "_entry_bar", None), "_items_by_id", {})
         for it in items:
+            item_id = it["item_id"]
+            item_info = items_by_id.get(item_id) or ItemDAO.get_by_id(item_id) or {}
+            tax_struct = item_info.get("tax_structure")
+            leg_tax = item_info.get("legacy_tax_id")
+            master_missing = is_item_tax_empty(tax_struct, leg_tax) if item_info else (it.get("gst_percent") is None)
+            master_pct = parse_gst_percent(tax_struct, leg_tax)
+            stored_pct = it.get("gst_percent")
+            if stored_pct is None:
+                eff_pct = float(master_pct) if master_pct is not None else 0.0
+            elif float(stored_pct or 0.0) == 0.0 and not master_missing and (master_pct or 0.0) > 0.0:
+                eff_pct = float(master_pct)
+            else:
+                eff_pct = float(stored_pct or 0.0)
+
             row = _BillItemRow(
-                item_id=it["item_id"],
+                item_id=item_id,
                 item_name=it.get("item_name", ""),
                 stock_batch_id=it["stock_batch_id"],
                 pack_size=it.get("pack_size", ""),
@@ -5768,6 +6014,9 @@ class _SalePanel(QWidget):
                 amount=it.get("amount", 0.0),
                 net_rate=float(it.get("net_rate") or 0.0),
                 purchase_rate=float(it.get("purchase_rate") or 0.0),
+                scheduled=item_info.get("scheduled", ""),
+                gst_percent=eff_pct,
+                tax_missing=master_missing,
             )
             self._item_rows.append(row)
             self._original_batch_qty[row.stock_batch_id] = (
@@ -6235,6 +6484,14 @@ class _SalePanel(QWidget):
                     "amount": r.amount,
                     "net_rate": getattr(r, "net_rate", 0.0),
                     "purchase_rate": getattr(r, "purchase_rate", 0.0),
+                    "scheduled": getattr(r, "scheduled", ""),
+                    "gst_percent": getattr(r, "gst_percent", 0.0),
+                    "taxable_amount": getattr(r, "taxable_amount", 0.0),
+                    "cgst_amount": getattr(r, "cgst_amount", 0.0),
+                    "sgst_amount": getattr(r, "sgst_amount", 0.0),
+                    "igst_amount": getattr(r, "igst_amount", 0.0),
+                    "gst_amount": getattr(r, "gst_amount", 0.0),
+                    "tax_missing": getattr(r, "tax_missing", False),
                 }
                 for r in self._item_rows
             ],
@@ -6330,6 +6587,14 @@ class _SalePanel(QWidget):
                 amount=row["amount"],
                 net_rate=float(row.get("net_rate") or 0.0),
                 purchase_rate=float(row.get("purchase_rate") or 0.0),
+                scheduled=row.get("scheduled", ""),
+                gst_percent=float(row.get("gst_percent") or 0.0),
+                taxable_amount=float(row.get("taxable_amount") or 0.0),
+                cgst_amount=float(row.get("cgst_amount") or 0.0),
+                sgst_amount=float(row.get("sgst_amount") or 0.0),
+                igst_amount=float(row.get("igst_amount") or 0.0),
+                gst_amount=float(row.get("gst_amount") or 0.0),
+                tax_missing=bool(row.get("tax_missing", False)),
             )
             for row in state.get("rows") or []
         ]
