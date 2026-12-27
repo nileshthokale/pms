@@ -1,10 +1,16 @@
 # Accounting Decisions — Phase 2A
 
 **Date:** 2026-09-15
-**Status:** DECISION DOCUMENT ONLY — no code, schema, posting, calculation, or UI changes
+**Status:** Historical decision snapshot; implementation has since advanced
 **Depends on:** `docs/accounting_posting_specification.md` (§17 decisions 1–9), `docs/accounting_integration_audit.md`, `docs/accounting_integration_phase1.md`
 
 ---
+
+> **Implementation note:** This records the decision state from 2026-09-15.
+> It predates the implemented GST capture and input/output GST ledger posting
+> for purchases, counter sales, and credit/debit notes. Its “currently posts
+> nothing” statements are historical; see `tests/test_gst_accounting_safety.py`
+> and `docs/gst_report.md` for current behavior.
 
 ## 0. Purpose
 

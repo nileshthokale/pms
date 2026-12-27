@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 
 from core.doc_formatter import format_purchase_voucher_number, format_sales_bill_number
 from database.schedule_reports_dao import ScheduleReportsDAO
+from database.settings_dao import SettingsDAO
 from database import financial_year
 from ui.crystal_report_viewer import (
     BlockKind,
@@ -59,6 +60,16 @@ from ui.theme import combo_subcontrols, date_subcontrols, palette
 
 STORE_LINE_1 = "SHREE SAMARTH MEDICAL AND GEN STORE"
 STORE_LINE_2 = "GHORPADE HOSPITAL, RAHURI"
+
+
+def _get_store_lines() -> tuple[str, str]:
+    try:
+        prof = SettingsDAO.get_shop_profile()
+        line1 = (prof.get("shop_name") or "").strip() or STORE_LINE_1
+        line2 = (prof.get("shop_address") or "").strip() or STORE_LINE_2
+        return line1, line2
+    except Exception:
+        return STORE_LINE_1, STORE_LINE_2
 
 MAX_PAGE_BODY_HEIGHT_LANDSCAPE = 635.0
 
@@ -446,8 +457,8 @@ class ScheduleSalesDatewisePage(_BaseScheduleReportPage):
         rows = ScheduleReportsDAO.get_sales_schedule(from_str, to_str, self.schedule_type)
 
         header = ReportHeaderData(
-            store_name=STORE_LINE_1,
-            store_address=STORE_LINE_2,
+            store_name=_get_store_lines()[0],
+            store_address=_get_store_lines()[1],
             header_line_1=f"SALES DATEWISE SHEDULED {self.schedule_type} REPORT",
             header_line_2=f"Report Date: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
             header_line_3=f"Sales Sheduled {self.schedule_type} Report for {fmt_from} To {fmt_to}",
@@ -792,8 +803,8 @@ class ScheduleSalesItemwisePage(_BaseScheduleReportPage):
             sub_header += f"  |  Item: {item_name}"
 
         header = ReportHeaderData(
-            store_name=STORE_LINE_1,
-            store_address=STORE_LINE_2,
+            store_name=_get_store_lines()[0],
+            store_address=_get_store_lines()[1],
             header_line_1=f"SALES ITEMWISE SHEDULED {self.schedule_type} REPORT",
             header_line_2=f"Report Date: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
             header_line_3=sub_header,
@@ -911,8 +922,8 @@ class ScheduleSalesAllItemsPage(_BaseScheduleReportPage):
         )
 
         header = ReportHeaderData(
-            store_name=STORE_LINE_1,
-            store_address=STORE_LINE_2,
+            store_name=_get_store_lines()[0],
+            store_address=_get_store_lines()[1],
             header_line_1=f"SALES ITEMS (ALL) SHEDULED {self.schedule_type} REPORT",
             header_line_2=f"Report Date: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
             header_line_3=f"Sales Sheduled {self.schedule_type} Report for {fmt_from} To {fmt_to}",
@@ -1083,8 +1094,8 @@ class SchedulePurchaseDatewisePage(_BaseScheduleReportPage):
         rows = ScheduleReportsDAO.get_purchase_schedule(from_str, to_str, self.schedule_type)
 
         header = ReportHeaderData(
-            store_name=STORE_LINE_1,
-            store_address=STORE_LINE_2,
+            store_name=_get_store_lines()[0],
+            store_address=_get_store_lines()[1],
             header_line_1=f"DATEWISE PURCHASE SHEDULED {self.schedule_type} REPORT",
             header_line_2=f"Report Date: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
             header_line_3=f"Purchase Sheduled {self.schedule_type} Report for {fmt_from} To {fmt_to}",
@@ -1246,8 +1257,8 @@ class SchedulePurchaseItemwisePage(_BaseScheduleReportPage):
             sub_header += f"  |  Item: {item_name}"
 
         header = ReportHeaderData(
-            store_name=STORE_LINE_1,
-            store_address=STORE_LINE_2,
+            store_name=_get_store_lines()[0],
+            store_address=_get_store_lines()[1],
             header_line_1=f"ITEMWISE PURCHASE SHEDULED {self.schedule_type} REPORT",
             header_line_2=f"Report Date: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
             header_line_3=sub_header,
@@ -1370,8 +1381,8 @@ class SchedulePurchaseAllItemsPage(_BaseScheduleReportPage):
         )
 
         header = ReportHeaderData(
-            store_name=STORE_LINE_1,
-            store_address=STORE_LINE_2,
+            store_name=_get_store_lines()[0],
+            store_address=_get_store_lines()[1],
             header_line_1=f"ITEMS (ALL) PURCHASE SHEDULED {self.schedule_type} REPORT",
             header_line_2=f"Report Date: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
             header_line_3=f"Purchase Sheduled {self.schedule_type} Report for {fmt_from} To {fmt_to}",

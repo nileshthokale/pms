@@ -121,13 +121,11 @@ every run inside the margins.
 ### Totals
 
 Only stored values are printed: `total_amount`, `discount`, `round_off`,
-`paid_amount`, `net_amount` and the item count, read from `sales_invoices`.
-
-**No sales GST is printed.** `sales_invoices` and `sales_invoice_items` have no
-GST, CGST, SGST, IGST or tax-amount column, so there is nothing reliable to
-print and nothing is invented. GST exists only on the purchase side
-(`purchase_invoices.gst_amount`, `purchase_invoice_items.gst_percent/gst_amount`).
-A per-line rate is also absent from sales items, so no "Rate" column exists.
+`paid_amount`, `net_amount`, the item count, and recorded GST totals. When GST
+is present, the A6 footer includes taxable amount and CGST/SGST or IGST before
+the net amount. The shop GSTIN is printed only when set in shop settings.
+Legacy sales without recorded GST continue to print without an invented tax
+breakup.
 
 ## 6. Multi-page behaviour
 
@@ -163,16 +161,14 @@ print_pharmacy_a6_bill(invoice_id, parent, "Counter Sale Bill")
 
 ## 8. Business information
 
-**There is no pharmacy/store profile in this schema.** There is no settings or
-config table, and the `companies` table is the drug-manufacturer master, not the
-store. Consequently the receipt prints **no store name, address, GSTIN or
-pharmacist name** - the old bill's "SHREE SAMARTH MEDICAL AND GEN STORE /
-GHORPADE HOSPITAL, RAHURI" header is not reproduced, because inventing it would
-put unverified business identity on a legal document.
+Shop profile fields are stored in settings; `companies` remains the
+drug-manufacturer master. The receipt reads configured shop name, address,
+jurisdiction, GSTIN and pharmacist name from those settings. Missing values
+remain blank and are never invented.
 
-`store_profile()` in `database/pharmacy_a6_receipt.py` is the single extension
-point. Return a mapping with `name`, `address`, `jurisdiction`, `gstin` and
-`pharmacist` keys and the A6 layout renders them with no other change:
+`store_profile()` in `database/pharmacy_a6_receipt.py` reads those configured
+values and returns a mapping with `name`, `address`, `jurisdiction`, `gstin`
+and `pharmacist` keys:
 
 ```python
 def store_profile() -> dict[str, str]:
@@ -185,12 +181,10 @@ def store_profile() -> dict[str, str]:
     }
 ```
 
-`E & O E.` is printed unconditionally as standard receipt boilerplate, not as
-stored business data; a configured `jurisdiction` is appended to it as
-`E & O E. Subject to <jurisdiction> Jurisdiction`. `GSTIN:` is only printed
-when a GSTIN is actually configured, so a blank or invented tax id never
-appears on the bill. `Pharmacist/Sign` is printed as a right-aligned
-signature line under the configured store name.
+`E & O E.` is printed unconditionally as standard receipt boilerplate; a
+configured `jurisdiction` is appended to it. `GSTIN:` is only printed when a
+GSTIN is configured. `Pharmacist/Sign` is printed as a right-aligned signature
+line under the configured store name.
 
 ## 9. Files
 
@@ -211,8 +205,8 @@ python -m unittest test_a6_pharmacy_printing
 ```
 
 102 tests covering page geometry, column widths, text measurement and wrapping,
-PDF media boxes, header/party/item/total/footer content, absence of invented
-GST and business identity, long item names, pagination at 1/7/15/25/30/40 items,
+PDF media boxes, header/party/item/total/footer content, stored GST and
+configured business identity, long item names, pagination at 1/7/15/25/30/40 items,
 letterboxing into smaller device rectangles, and the read-only guarantee. All
 tests use disposable temporary databases under the system temp directory;
 `data/pharmacy.db` is never opened.

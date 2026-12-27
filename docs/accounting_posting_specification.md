@@ -1,10 +1,18 @@
 # Accounting Posting Specification — Phase 2
 
 **Date:** 2026-09-15
-**Status:** DESIGN DOCUMENT ONLY — no code, schema, or behavior changes
+**Status:** Historical design baseline; the implementation has since advanced
 **Depends on:** `docs/accounting_integration_audit.md` (audit), `docs/accounting_integration_phase1.md` (party → ledger mapping)
 
 ---
+
+> **Implementation note:** This document records the design state from
+> 2026-09-15. It is not a description of current behavior. GST capture and
+> input/output GST ledger posting are now implemented for purchases, counter
+> sales, and credit/debit notes; current behavior is covered by
+> `tests/test_gst_accounting_safety.py` and documented in `docs/gst_report.md`.
+> The historical “CURRENT IMPLEMENTATION” statements below are retained as
+> context for the original design decisions.
 
 ## 0. Purpose and Scope
 

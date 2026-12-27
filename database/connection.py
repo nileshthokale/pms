@@ -454,6 +454,7 @@ def init_database():
                 mrp                 REAL    DEFAULT 0.0,
                 discount            REAL    DEFAULT 0.0,
                 gst_percent         REAL    DEFAULT 0.0,
+                taxable_amount      REAL    DEFAULT NULL,
                 cgst_amount         REAL    DEFAULT NULL,
                 sgst_amount         REAL    DEFAULT NULL,
                 igst_amount         REAL    DEFAULT NULL,
@@ -1149,6 +1150,7 @@ def init_database():
                 ("total_gst_amount", "REAL DEFAULT NULL"),
             )),
             ("purchase_invoice_items", (
+                ("taxable_amount", "REAL DEFAULT NULL"),
                 ("cgst_amount", "REAL DEFAULT NULL"),
                 ("sgst_amount", "REAL DEFAULT NULL"),
                 ("igst_amount", "REAL DEFAULT NULL"),

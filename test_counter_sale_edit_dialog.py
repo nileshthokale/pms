@@ -271,7 +271,7 @@ class TestCounterSaleEditDialog(unittest.TestCase):
         self.assertEqual(dlg._total_items_label.text(), "1")
         self.assertEqual(dlg._footer_total_amount.text(), "100.00")
         self.assertEqual(dlg._footer_net_amount.text(), "100.00")
-        self.assertEqual(dlg.remarks_edit.text(), "Initial sale remarks")
+        self.assertEqual(dlg.remarks_edit.toPlainText(), "Initial sale remarks")
 
         dlg.reject()
 

@@ -1,6 +1,5 @@
-# GST Report — Phase 5E
+# GST Report
 
-**Date:** 2026-09-16
 **Menu:** Reports → GST Report
 **Files:** `database/gst_report_dao.py`, `screens/gst_report.py`
 
@@ -8,9 +7,16 @@
 
 ## 1. Purpose
 
-The GST Report displays **Purchase GST** data stored in `purchase_invoices` + `purchase_invoice_items`. It shows the GST breakdown for each purchase line item and a GST Rate Summary grouped by tax percentage.
+The read-only report shows Purchase GST (input), Sales GST (output),
+credit/debit note reversals, rate summaries, GSTR-1-style B2B/B2C totals, and
+net GST payable. Amounts come from values stored on transactions; the report
+does not infer a split from an item master or calculate tax for historical rows.
 
-> **Important Limitation:** Sales GST data is NOT available — `sales_invoices` schema does not contain GST fields. Credit Note / Debit Note schemas also lack GST fields. This report shows **Purchase GST only**. No GST values are invented or recalculated.
+Existing sales without recorded GST remain outside GST totals and are counted
+separately as **GST not recorded (old bills)**. Purchase lines without a stored
+CGST/SGST/IGST split display as **Not recorded** and are excluded from split
+totals. An explicit, separately labelled migration is available if an owner
+chooses to derive purchase splits from stored tax percentages.
 
 ## 2. Purchase GST Detail Table
 
@@ -29,47 +35,57 @@ For each purchase line, the report displays:
 | Pay Qty | `purchase_invoice_items.pay_qty` |
 | Free Qty | `purchase_invoice_items.free_qty` |
 | GST % | `purchase_invoice_items.gst_percent` |
-| Taxable Amount | `purchase_invoice_items.amount` (stored) |
-| GST Amount | `purchase_invoice_items.gst_amount` (stored) |
+| Taxable Amount | Stored `taxable_amount` |
+| CGST / SGST / IGST | Stored split columns; legacy NULL values display as “Not recorded” |
+| Total GST | Stored `gst_amount` |
 | Amount | `purchase_invoice_items.amount` (stored) |
 
 ## 3. GST Rate Summary Table
 
-Grouped by `gst_percent` from `purchase_invoice_items`:
+Purchase and sales summaries are grouped by their stored GST percentage, with
+standard 0%, 5%, 12%, 18%, and 28% slabs shown even when a slab has no rows.
+Credit notes reduce output GST; debit notes reduce input GST. The combined
+summary shows the resulting net CGST, SGST, IGST, and total payable by rate.
 
 | Column | Source |
 |--------|--------|
 | GST % | `DISTINCT purchase_invoice_items.gst_percent` |
-| Taxable Amount | `SUM(pii.amount)` |
-| GST Amount | `SUM(pii.gst_amount)` |
+| Taxable Amount | Sum of stored taxable amounts |
+| CGST / SGST / IGST | Sum of recorded split amounts only |
+| Total GST | Sum of stored GST amounts |
 
-GST % filter is populated from actual data — no hardcoded percentages.
+The GST % filter uses matching transaction data; the rate summary always shows
+the standard slabs, including rates with zero activity.
 
 ## 4. Data Sources
 
 The report reads from:
 
-- `purchase_invoices` — header: voucher_no, voucher_date, invoice_no, invoice_date, supplier_id, bill_discount, gst_amount, net_amount
-- `purchase_invoice_items` — line: item_id, batch_no, pay_qty, free_qty, gst_percent, gst_amount, amount
-- `items` — item_name, company_id
-- `companies` — company_name
-- `suppliers` — supplier_name
+- Purchase/sales invoice headers and items, including stored tax fields.
+- Credit/debit note headers and items, including stored reversal values.
+- `items`, `companies`, `suppliers`, and `customers` for names and filter values.
+- Shop settings for the displayed shop GSTIN.
 
 Source documents are never modified. The report is purely read-only.
 
 ## 5. Stored GST Calculation
 
-The report uses the stored values from PurchaseDAO — it does NOT recalculate:
+New purchases retain the existing line formula: amount is
+`(pay_qty + free_qty) × rate`; GST is the taxable amount times GST%. The report
+uses the persisted taxable and split values. Intra-state purchases split GST
+between CGST and SGST; inter-state purchases record IGST. “GST on free qty” is
+a saved setting, defaulting to Yes to preserve the existing behavior.
 
 ```
-line.amount     = (pay_qty + free_qty) × rate
-line.gst_amount = round(line.amount × gst_percent / 100)
-header.gst_amount = Σ line.gst_amount
-header.net_amount = total_amount + gst_amount − bill_discount
-                     − debit_note_amount + other_amount + round_off
+sales taxable = round(MRP-inclusive amount / (1 + GST% / 100), 2)
+sales GST     = MRP-inclusive amount - taxable
+net payable   = (sales GST - credit-note GST) - (purchase GST - debit-note GST)
 ```
 
-Taxable Amount = `purchase_invoice_items.amount` (stored field, line-level `(pay_qty + free_qty) × rate`).
+For intra-state sales, CGST is rounded to paise and SGST is the remainder, so
+the split always equals stored total GST. Inter-state sales record the total as
+IGST. A missing item tax structure produces zero GST with a visible bill
+warning; no rate is guessed.
 
 ## 6. Date Logic
 
@@ -86,6 +102,7 @@ Date filtering uses `purchase_invoices.voucher_date` (same as the existing Purch
 | From Date | Date (checkbox-enabled) | `voucher_date >= value` |
 | To Date | Date (checkbox-enabled) | `voucher_date <= value` |
 | Supplier | Combo (All / specific) | `supplier_id = value` |
+| Customer | Combo (All / specific) | `customer_id = value` |
 | Company | Combo (All / specific) | `items.company_id = value` |
 | Item | Combo (All / specific) | `item_id = value` |
 | GST % | Combo (All / specific) | `gst_percent = value` |
@@ -105,84 +122,69 @@ All filters are optional. No filter = all data returned.
 | Discount | `SUM(purchase_invoices.bill_discount)` per invoice (once per invoice) |
 | Net | `SUM(purchase_invoices.net_amount)` per invoice (once per invoice) |
 
-## 9. Limitations
+## 9. Historical data and scope
 
-1. **Sales GST not available** — `sales_invoices` schema has no GST fields. Sales GST cannot be shown.
-2. **Credit/Debit Note GST not available** — `credit_notes` / `debit_notes` schemas have no GST fields.
-3. **No CGST/SGST/IGST breakup** — the schema stores a single `gst_percent` and `gst_amount` per line.
-4. **No GST accounting postings** — the GST amount is stored at the purchase line level and flows into the Purchase ledger posting at the net level; there are no separate GST liability/input credit postings.
-5. **No e-way bill or GSTR filing data** — this is an internal report, not a government filing format.
+- Old sales where GST was not recorded are counted separately and excluded
+  from totals; no GST is back-filled from today's item tax structure.
+- Old purchase splits remain NULL and display as “Not recorded”. The optional
+  migration reports how many rows it changes and is never run automatically.
+- GSTR-1-style B2B classification uses a customer GSTIN. Rows without GSTIN
+  appear as B2C. If the filtered data contains no B2B customer GSTIN, the UI
+  explicitly reports B2C totals only.
+- Excel and CSV exports carry the same stored-value columns, summaries,
+  legacy counts, and net GST values. This is a CA-ready internal report, not a
+  government filing submission.
 
 ## 10. UI Layout
 
 ```
 ┌─────────────────────────────────────────────────────┐
-│ GST Report                    Purchase GST only ... │
+│ GST Report                         Shop GSTIN ...   │
 ├─────────────────────────────────────────────────────┤
-│ Sales GST not available ... │ Credit/Debit Note ... │
+│ GST not recorded (old bills) │ Legacy split status │
 ├─────────────────────────────────────────────────────┤
 │ [From] [date] [To] [date]  Supplier [▼] Company [▼]│
 │ Item [▼]  GST % [▼]  Invoice No [__] Voucher No [__]│
 │                              [Search] [Clear]       │
 ├─────────────────────────────────────────────────────┤
-│ Purchase GST                                       │
+│ Purchase GST (Input)                               │
 │ ┌─────────────────────────────────────────────────┐ │
 │ │ Voucher No │ Date │ Invoice │ Supplier │ ...    │ │
 │ │ PV-0001    │ ...  │ INV-001 │ SupplierA│ 5% 480 │ │
 │ └─────────────────────────────────────────────────┘ │
 ├─────────────────────────────────────────────────────┤
-│ GST Rate Summary                                   │
-│ ┌─────────────────────────────────────────────────┐ │
-│ │ GST %   │ Taxable Amount │ GST Amount           │ │
-│ │ 5%      │ 480.00         │ 24.00                │ │
-│ │ 12%     │ 600.00         │ 72.00                │ │
-│ └─────────────────────────────────────────────────┘ │
+│ Sales GST (Output)                                 │
+│ [Rate Summary] [GSTR-1 B2B/B2C] [Credit/Debit Notes]│
 ├─────────────────────────────────────────────────────┤
 │ Bills: 1  Items: 2  Taxable: 1,080  GST: 96  Net:  │
 └─────────────────────────────────────────────────────┘
 ```
 
-## 11. DAO API
+## 11. DAO and export API
 
-### `GSTReportDAO.get_purchase_gst_report(**filters) -> dict`
+### `GSTReportDAO.get_full_gst_report(**filters) -> dict`
 
-Returns `{"rows": [...], "summary": {...}}`.
+Returns purchase, sales, credit-note, debit-note, combined rate summaries,
+GSTR-1-style summaries, old-bill counts, and net payable values.
 
-Filters: `from_date`, `to_date`, `supplier_id`, `item_id`, `company_id`, `gst_percent`, `invoice_no`, `voucher_no`.
+Filters include `from_date`, `to_date`, `supplier_id`, `customer_id`,
+`item_id`, `company_id`, `gst_percent`, `invoice_no`, and `voucher_no`.
 
-### `GSTReportDAO.get_gst_rate_summary(**filters) -> list[dict]`
-
-Returns `[{"gst_percent": float, "taxable_amount": float, "gst_amount": float}, ...]` sorted by `gst_percent`.
-
-### `GSTReportDAO.get_summary(**filters) -> dict`
-
-Returns summary dict directly.
-
-### `GSTReportDAO.get_filter_options() -> dict`
-
-Returns `{"suppliers": [...], "items": [...], "companies": [...], "gst_percents": [...]}`.
+`GSTReportDAO.export_gst_report_excel(report, path)` and
+`GSTReportDAO.export_gst_report_csv(report, path)` export the current report.
 
 ## 12. Test Coverage
 
-41 tests in `test_gst_report.py`:
-
-| Range | Category |
-|-------|----------|
-| 1-4 | Basics: empty, single purchase, multiple, multiple items |
-| 5-12 | Filters: dates, supplier, item, company, GST %, invoice, voucher |
-| 13-19 | Totals & rate summary: single/multi invoice, empty, filtered, multiple suppliers/rates |
-| 20-22 | Lifecycle: edited, deleted, persistence |
-| 23-27 | Safety: read-only, no invented data, zero-rate, posting unchanged, stock unchanged |
-| 28-41 | Regression: all modules, reports, masters still work |
+`tests/test_gst_report_upgrade.py` covers stored input/output values, return
+reversals, net payable arithmetic, old sales/purchase handling, rate slabs,
+B2B/B2C, filters, and Excel/CSV contents. `test_gst_report.py` and
+`tests/test_gst_report_search_dropdowns.py` cover existing report behavior.
 
 ## 13. Regression Safety
 
-The GST Report:
-- **Never writes** to any table
-- **Never modifies** `accounting_posting.py`, `PostingEngine`, Trial Balance, P&L, or Balance Sheet
-- **Never modifies** any source document
-- Stock quantities are unaffected
-- Accounting postings are unaffected
+The GST Report is read-only. GST capture and posting happen in transaction
+DAOs; the report reads their stored fields and does not change source documents
+or stock.
 
 ## 14. Wiring
 
@@ -198,14 +200,4 @@ screens/gst_report.py       ←── PySide6 UI page
 test_gst_report.py          ←── 41 unit tests
 ```
 
-The DAO never writes. The screen never writes. Tests use their own temp database.
-
-## 16. Related Phases
-
-| Phase | Report | Status |
-|-------|--------|--------|
-| 5A | Sales Report | Completed |
-| 5B | Purchase Report | Completed |
-| 5C | Expiry Report | Completed |
-| 5D | Party Wise Report | Completed |
-| 5E | GST Report | **This phase** |
+The report screen is read-only. Tests use their own temporary databases.

@@ -361,21 +361,33 @@ class PurchaseDAO:
             )
 
             for item, (l_cgst, l_sgst, l_igst) in zip(items, prepared_splits):
+                l_taxable = (
+                    round(
+                        float(
+                            item.get("taxable_amount")
+                            if item.get("taxable_amount") is not None
+                            else item.get("amount", 0.0) or 0.0
+                        ),
+                        2,
+                    )
+                    if record_gst_split
+                    else None
+                )
                 cur.execute(
                     """
                     INSERT INTO purchase_invoice_items (
                         purchase_invoice_id, item_id, pack_size, pay_qty,
                         free_qty, batch_no, expiry, rate, mrp, discount,
-                        gst_percent, cgst_amount, sgst_amount, igst_amount,
-                        gst_amount, amount, purchase_rate, net_rate, pp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        gst_percent, taxable_amount, cgst_amount, sgst_amount,
+                        igst_amount, gst_amount, amount, purchase_rate, net_rate, pp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item.get("pack_size", ""),
                         item["pay_qty"], item["free_qty"], item["batch_no"],
                         item["expiry"], item["rate"], item["mrp"],
                         item["discount"], item["gst_percent"],
-                        l_cgst, l_sgst, l_igst, item["gst_amount"],
+                        l_taxable, l_cgst, l_sgst, l_igst, item["gst_amount"],
                         item["amount"], item["purchase_rate"], item["net_rate"],
                         item["pp"],
                     ),
@@ -583,21 +595,33 @@ class PurchaseDAO:
 
             # Insert new items + apply stock
             for item, (l_cgst, l_sgst, l_igst) in zip(items, prepared_splits):
+                l_taxable = (
+                    round(
+                        float(
+                            item.get("taxable_amount")
+                            if item.get("taxable_amount") is not None
+                            else item.get("amount", 0.0) or 0.0
+                        ),
+                        2,
+                    )
+                    if record_gst_split
+                    else None
+                )
                 cur.execute(
                     """
                     INSERT INTO purchase_invoice_items (
                         purchase_invoice_id, item_id, pack_size, pay_qty,
                         free_qty, batch_no, expiry, rate, mrp, discount,
-                        gst_percent, cgst_amount, sgst_amount, igst_amount,
-                        gst_amount, amount, purchase_rate, net_rate, pp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        gst_percent, taxable_amount, cgst_amount, sgst_amount,
+                        igst_amount, gst_amount, amount, purchase_rate, net_rate, pp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item.get("pack_size", ""),
                         item["pay_qty"], item["free_qty"], item["batch_no"],
                         item["expiry"], item["rate"], item["mrp"],
                         item["discount"], item["gst_percent"],
-                        l_cgst, l_sgst, l_igst, item["gst_amount"],
+                        l_taxable, l_cgst, l_sgst, l_igst, item["gst_amount"],
                         item["amount"], item["purchase_rate"], item["net_rate"],
                         item["pp"],
                     ),

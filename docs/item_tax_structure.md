@@ -15,7 +15,7 @@ internal value — the bare GST rate as a string — which is also what is store
 | `ZERO GST` | `0` |
 
 The definitions live in `database/tax_structures.py` and are the single source
-of truth for both the dropdown and the Purchase screen.
+of truth for the dropdown, purchase entry, counter sale, and return notes.
 
 ## Storage
 
@@ -95,38 +95,36 @@ only the label is an interpretation. The original tax master was not present in
 the imported dump, so the true historical rate for the legacy code is not
 recoverable, and may not be assumed from the numeric coincidence.
 
-## Purchase compatibility
+## GST capture and empty-tax items
 
-`PurchaseInvoiceDialog` used to regex the first digit out of the tax string
-(`if "GST" in tax: re.search(r"(\d+)", tax)`). It now calls
-`tax_structures.rate_percent()`, which:
+Sales use the item's stored rate for MRP-inclusive GST calculation. Purchase
+lines keep the existing `(pay_qty + free_qty) × rate` formula and split GST
+between CGST/SGST or IGST based on supplier/shop state. The saved “GST on free
+qty” setting defaults to Yes, preserving the previous behavior.
 
-- returns the rate for the five supported GST values, pre-filling the per-line
-  `GST%` box as before;
-- returns `None` for a legacy code, so **no GST is invented** for an imported
-  item — identical to the previous behaviour, because a bare code never
-  contained the string `GST`.
+`database/tax_structures.py` parses both plain percentage values and display
+labels such as `GST @ 5% (CGST-2.5% & SGST-2.5%)`. Empty or unrecognized tax
+structures yield zero GST and a visible warning on transaction screens; they
+are not silently assigned a guessed rate.
 
-`ZERO GST` pre-fills an explicit `0`.
+Item Master can filter “Items with empty tax” and explicitly bulk-assign one
+of the supported rates to selected items. Only the owner/user chooses the
+rate; there is no automatic mass assignment.
 
-The `GST%` box remains per-line and fully user-overridable: a value the user
-has already typed is never overwritten. The GST arithmetic
-(`amount × gst% / 100`) is untouched, and stored
-`purchase_invoice_items.gst_percent` / `gst_amount` values are unaffected.
+## Historical transaction data
 
-## What this feature does not touch
-
-The GST Report reads `purchase_invoice_items.gst_percent` — the value recorded
-on the transaction line — and never reads `items.tax_structure`, so historical
-GST report records are unaffected. Sales have no GST fields at all. Stock,
-accounting, the posting engine, Hold Bill, permissions, the financial year and
-the legacy migration are all untouched.
+GST rates/splits are stored on invoice and return lines and header totals.
+Historical sales without GST remain unrecorded; old purchase splits remain
+NULL unless the owner explicitly runs the labelled migration. Reports show
+those old values separately and never derive values from the current item
+master.
 
 ## Tests
 
-`test_item_tax_structure.py` — 36 focused tests covering the five options and
+`test_item_tax_structure.py` covers the five options and
 their exact text, internal values, the ZERO GST default, saving and editing at
 every rate, rejection of unsupported values, legacy-code preservation, no mass
-update, Purchase pre-fill and compatibility, and data-safety checks that the
-real database is unmodified. All tests use disposable temporary databases;
-`data/pharmacy.db` is never a test target.
+update, purchase pre-fill and compatibility, and data-safety checks.
+`tests/test_item_empty_tax_bulk_assign.py` covers empty-tax filtering and
+explicit bulk assignment. GST workflow tests use disposable temporary
+databases; `data/pharmacy.db` is never a test target.
