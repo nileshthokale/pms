@@ -214,18 +214,48 @@ def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
             f"Net Amount: {_money(record.get('net_amount'))}",
         ])
     elif title in {"Credit Note", "Debit Note"}:
+        shop_gstin = ""
+        try:
+            from database.settings_dao import SettingsDAO
+            shop_gstin = (SettingsDAO.get_shop_profile().get("shop_gstin") or "").strip()
+        except Exception:
+            shop_gstin = ""
+        party_gstin = (
+            _text(record.get("customer_gstin"))
+            or _text(record.get("supplier_gstin"))
+            or _text(record.get("supplier_sales_tax_no"))
+            or _text(record.get("customer_ledger_tax_no"))
+            or _text(record.get("supplier_ledger_tax_no"))
+        ).strip()
+        has_gst_split = record.get("taxable_amount") is not None
         lines.extend([
             f"Note Date: {_text(record.get('cn_date') or record.get('dn_date'))}",
-            f"Note Type: {_text(record.get('cn_type') or record.get('dn_type'))}", "",
-            "Item | Pack | Batch | Expiry | Rate | MRP | Return Qty | Less Amount | Amount | Reason",
+            f"Note Type: {_text(record.get('cn_type') or record.get('dn_type'))}",
+            *([f"Shop GSTIN: {shop_gstin}"] if shop_gstin else []),
+            *([f"Party GSTIN: {party_gstin}"] if party_gstin else []),
+            "",
+            (
+                "Item | Pack | Batch | Expiry | Rate | MRP | Return Qty | Less Amount | GST% | Taxable | CGST | SGST | IGST | Amount | Reason"
+                if has_gst_split
+                else "Item | Pack | Batch | Expiry | Rate | MRP | Return Qty | Less Amount | Amount | Reason"
+            ),
         ])
         for item in items:
-            lines.append(" | ".join([
+            row_cols = [
                 _text(item.get("item_name")), _text(item.get("pack_size")), _text(item.get("batch_no")),
                 _text(item.get("expiry")), _money(item.get("rate")), _money(item.get("mrp")),
-                _text(item.get("return_qty")), _money(item.get("less_amount")), _money(item.get("amount")),
-                _text(item.get("return_reason")),
-            ]))
+                _text(item.get("return_qty")), _money(item.get("less_amount")),
+            ]
+            if has_gst_split:
+                row_cols.extend([
+                    _money(item.get("gst_percent")),
+                    _money(item.get("taxable_amount")),
+                    _money(item.get("cgst_amount")),
+                    _money(item.get("sgst_amount")),
+                    _money(item.get("igst_amount")),
+                ])
+            row_cols.extend([_money(item.get("amount")), _text(item.get("return_reason"))])
+            lines.append(" | ".join(row_cols))
         summary_lines = []
         if record.get("less_amount") or record.get("discount_pct"):
             disc_pct = float(record.get("discount_pct") or 0.0)
@@ -234,6 +264,18 @@ def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
                 summary_lines.append(f"Less ({disc_pct:g}%): {_money(less_amt)}")
             else:
                 summary_lines.append(f"Less: {_money(less_amt)}")
+        if has_gst_split:
+            cg = float(record.get("cgst_amount") or 0.0)
+            sg = float(record.get("sgst_amount") or 0.0)
+            ig = float(record.get("igst_amount") or 0.0)
+            tot_gst = float(record.get("total_gst_amount") or (cg + sg + ig))
+            summary_lines.append(f"Taxable Amount: {_money(record.get('taxable_amount'))}")
+            if ig > 0:
+                summary_lines.append(f"IGST Amount: {_money(ig)}    Total GST: {_money(tot_gst)}")
+            else:
+                summary_lines.append(
+                    f"CGST Amount: {_money(cg)}    SGST Amount: {_money(sg)}    Total GST: {_money(tot_gst)}"
+                )
         summary_lines.extend([f"Total Amount: {_money(record.get('total_amount'))}", f"Ledger Amount: {_money(record.get('ledger_amount'))}"])
         lines.extend([""] + summary_lines)
     elif title == "Customer Receipt":

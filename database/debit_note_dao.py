@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional, List
 
 from database.connection import get_connection
@@ -8,8 +9,155 @@ from database.accounting_posting import (
     SOURCE_DEBIT_NOTE,
     posting_engine,
 )
-from database.purchase_dao import pack_factor
-from database.sales_dao import SalesDAO
+from database.purchase_dao import _resolve_purchase_inter_state, pack_factor
+from database.sales_dao import SalesDAO, _resolve_item_gst_percent
+from database.tax_structures import compute_gst_split
+
+
+def _r2(val: Decimal) -> Decimal:
+    return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _prepare_debit_note_items_and_gst(
+    cur: sqlite3.Cursor,
+    items: list[dict],
+    *,
+    inter_state: bool,
+    total_amount: float,
+    header: dict,
+) -> tuple[list[dict], tuple[float, float, float, float, float]]:
+    """Compute inclusive GST splits for Debit Note (purchase return) lines and header."""
+    hdr_total_dec = _r2(Decimal(str(float(total_amount or 0.0))))
+
+    prepared_items: list[dict] = []
+    sum_line_amt = Decimal("0.00")
+    sum_taxable = Decimal("0.00")
+    sum_cgst = Decimal("0.00")
+    sum_sgst = Decimal("0.00")
+    sum_igst = Decimal("0.00")
+
+    for itm in items:
+        i_id = itm.get("item_id")
+        master_row = None
+        if i_id:
+            master_row = cur.execute(
+                "SELECT id, item_name, tax_structure, legacy_tax_id FROM items WHERE id = ?",
+                (i_id,),
+            ).fetchone()
+        gst_pct = _resolve_item_gst_percent(itm.get("gst_percent"), master_row)
+        amt = float(itm.get("amount") or 0.0)
+        amt_dec = _r2(Decimal(str(amt)))
+        sum_line_amt += amt_dec
+
+        has_explicit = (
+            itm.get("taxable_amount") is not None
+            and (
+                itm.get("cgst_amount") is not None
+                or itm.get("sgst_amount") is not None
+                or itm.get("igst_amount") is not None
+            )
+        )
+        if has_explicit:
+            l_taxable = float(_r2(Decimal(str(float(itm.get("taxable_amount") or 0.0)))))
+            l_cgst = float(_r2(Decimal(str(float(itm.get("cgst_amount") or 0.0)))))
+            l_sgst = float(_r2(Decimal(str(float(itm.get("sgst_amount") or 0.0)))))
+            l_igst = float(_r2(Decimal(str(float(itm.get("igst_amount") or 0.0)))))
+        else:
+            split = compute_gst_split(
+                amt, gst_pct, inclusive=True, inter_state=inter_state
+            )
+            l_taxable = split["taxable_amount"]
+            l_cgst = split["cgst_amount"]
+            l_sgst = split["sgst_amount"]
+            l_igst = split["igst_amount"]
+
+        enriched = dict(itm)
+        enriched["gst_percent"] = float(gst_pct)
+        enriched["taxable_amount"] = l_taxable
+        enriched["cgst_amount"] = l_cgst
+        enriched["sgst_amount"] = l_sgst
+        enriched["igst_amount"] = l_igst
+        prepared_items.append(enriched)
+
+        sum_taxable += _r2(Decimal(str(l_taxable)))
+        sum_cgst += _r2(Decimal(str(l_cgst)))
+        sum_sgst += _r2(Decimal(str(l_sgst)))
+        sum_igst += _r2(Decimal(str(l_igst)))
+
+    if hdr_total_dec <= Decimal("0.00"):
+        return prepared_items, (0.0, 0.0, 0.0, 0.0, 0.0)
+
+    has_hdr_explicit = (
+        header.get("taxable_amount") is not None
+        and (
+            header.get("cgst_amount") is not None
+            or header.get("sgst_amount") is not None
+            or header.get("igst_amount") is not None
+        )
+    )
+    if has_hdr_explicit:
+        hdr_taxable = _r2(Decimal(str(float(header.get("taxable_amount") or 0.0))))
+        hdr_cgst = _r2(Decimal(str(float(header.get("cgst_amount") or 0.0))))
+        hdr_sgst = _r2(Decimal(str(float(header.get("sgst_amount") or 0.0))))
+        hdr_igst = _r2(Decimal(str(float(header.get("igst_amount") or 0.0))))
+        hdr_total_gst = (
+            _r2(Decimal(str(float(header["total_gst_amount"]))))
+            if header.get("total_gst_amount") is not None
+            else _r2(hdr_cgst + hdr_sgst + hdr_igst)
+        )
+    elif not prepared_items:
+        hdr_taxable = hdr_total_dec
+        hdr_cgst = Decimal("0.00")
+        hdr_sgst = Decimal("0.00")
+        hdr_igst = Decimal("0.00")
+        hdr_total_gst = Decimal("0.00")
+    else:
+        orig_gst = _r2(sum_cgst + sum_sgst + sum_igst)
+        if sum_line_amt > Decimal("0.00") and abs(hdr_total_dec - sum_line_amt) > Decimal("0.00"):
+            if orig_gst > Decimal("0.00"):
+                scaled_gst = _r2(orig_gst * hdr_total_dec / sum_line_amt)
+                if inter_state:
+                    hdr_cgst = Decimal("0.00")
+                    hdr_sgst = Decimal("0.00")
+                    hdr_igst = scaled_gst
+                else:
+                    hdr_cgst = _r2(scaled_gst / Decimal("2"))
+                    hdr_sgst = _r2(scaled_gst - hdr_cgst)
+                    hdr_igst = Decimal("0.00")
+                hdr_total_gst = scaled_gst
+                hdr_taxable = max(Decimal("0.00"), _r2(hdr_total_dec - scaled_gst))
+            else:
+                hdr_cgst = Decimal("0.00")
+                hdr_sgst = Decimal("0.00")
+                hdr_igst = Decimal("0.00")
+                hdr_total_gst = Decimal("0.00")
+                hdr_taxable = hdr_total_dec
+        else:
+            hdr_taxable = sum_taxable
+            hdr_cgst = sum_cgst
+            hdr_sgst = sum_sgst
+            hdr_igst = sum_igst
+            hdr_total_gst = orig_gst
+
+    if hdr_total_gst > hdr_total_dec:
+        if inter_state or hdr_igst > Decimal("0.00"):
+            hdr_cgst = Decimal("0.00")
+            hdr_sgst = Decimal("0.00")
+            hdr_igst = hdr_total_dec
+        else:
+            hdr_cgst = _r2(hdr_total_dec / Decimal("2"))
+            hdr_sgst = _r2(hdr_total_dec - hdr_cgst)
+            hdr_igst = Decimal("0.00")
+        hdr_total_gst = hdr_total_dec
+        hdr_taxable = Decimal("0.00")
+
+    return prepared_items, (
+        float(hdr_taxable),
+        float(hdr_cgst),
+        float(hdr_sgst),
+        float(hdr_igst),
+        float(hdr_total_gst),
+    )
 
 
 class DebitNoteDAO:
@@ -62,7 +210,13 @@ class DebitNoteDAO:
                 SELECT d.id, d.voucher_no, d.voucher_date, d.voucher_time,
                        d.dn_date, d.dn_type, d.supplier_id,
                        s.supplier_name,
+                       COALESCE(s.gstin, '') AS supplier_gstin,
+                       COALESCE(s.sales_tax_no, '') AS supplier_sales_tax_no,
+                       COALESCE(s.state, '') AS supplier_state,
+                       COALESCE(al.tax_no, '') AS supplier_ledger_tax_no,
                        d.total_amount, d.ledger_amount, d.remarks,
+                       d.taxable_amount, d.cgst_amount, d.sgst_amount,
+                       d.igst_amount, d.total_gst_amount,
                        COALESCE(d.discount_pct, 0.0) AS discount_pct,
                        COALESCE(d.less_amount, 0.0) AS less_amount,
                        COALESCE(d.added_to_ledger, 'N') AS added_to_ledger,
@@ -70,6 +224,7 @@ class DebitNoteDAO:
                        COALESCE(d.settlement_status, 'UNSETTLED') AS settlement_status
                 FROM debit_notes d
                 LEFT JOIN suppliers s ON s.id = d.supplier_id
+                LEFT JOIN account_ledgers al ON al.id = s.ledger_id
                 ORDER BY d.id DESC
                 """
             ).fetchall()
@@ -86,7 +241,13 @@ class DebitNoteDAO:
                 SELECT d.id, d.voucher_no, d.voucher_date, d.voucher_time,
                        d.dn_date, d.dn_type, d.supplier_id,
                        s.supplier_name,
+                       COALESCE(s.gstin, '') AS supplier_gstin,
+                       COALESCE(s.sales_tax_no, '') AS supplier_sales_tax_no,
+                       COALESCE(s.state, '') AS supplier_state,
+                       COALESCE(al.tax_no, '') AS supplier_ledger_tax_no,
                        d.total_amount, d.ledger_amount, d.remarks,
+                       d.taxable_amount, d.cgst_amount, d.sgst_amount,
+                       d.igst_amount, d.total_gst_amount,
                        COALESCE(d.discount_pct, 0.0) AS discount_pct,
                        COALESCE(d.less_amount, 0.0) AS less_amount,
                        COALESCE(d.added_to_ledger, 'N') AS added_to_ledger,
@@ -94,6 +255,7 @@ class DebitNoteDAO:
                        COALESCE(d.settlement_status, 'UNSETTLED') AS settlement_status
                 FROM debit_notes d
                 LEFT JOIN suppliers s ON s.id = d.supplier_id
+                LEFT JOIN account_ledgers al ON al.id = s.ledger_id
                 WHERE d.id = ?
                 """,
                 (dn_id,),
@@ -116,7 +278,9 @@ class DebitNoteDAO:
                        di.return_qty, COALESCE(di.free_qty, 0.0) AS free_qty,
                        di.less_amount, di.amount,
                        di.return_reason, di.price_factor,
-                       COALESCE(di.is_pack_qty, 0) AS is_pack_qty
+                       COALESCE(di.is_pack_qty, 0) AS is_pack_qty,
+                       di.gst_percent, di.taxable_amount,
+                       di.cgst_amount, di.sgst_amount, di.igst_amount
                 FROM debit_note_items di
                 LEFT JOIN items i ON i.id = di.item_id
                 WHERE di.debit_note_id = ?
@@ -160,7 +324,13 @@ class DebitNoteDAO:
                 SELECT d.id, d.voucher_no, d.voucher_date, d.voucher_time,
                        d.dn_date, d.dn_type, d.supplier_id,
                        s.supplier_name,
+                       COALESCE(s.gstin, '') AS supplier_gstin,
+                       COALESCE(s.sales_tax_no, '') AS supplier_sales_tax_no,
+                       COALESCE(s.state, '') AS supplier_state,
+                       COALESCE(al.tax_no, '') AS supplier_ledger_tax_no,
                        d.total_amount, d.ledger_amount, d.remarks,
+                       d.taxable_amount, d.cgst_amount, d.sgst_amount,
+                       d.igst_amount, d.total_gst_amount,
                        COALESCE(d.discount_pct, 0.0) AS discount_pct,
                        COALESCE(d.less_amount, 0.0) AS less_amount,
                        COALESCE(d.added_to_ledger, 'N') AS added_to_ledger,
@@ -168,6 +338,7 @@ class DebitNoteDAO:
                        COALESCE(d.settlement_status, 'UNSETTLED') AS settlement_status
                 FROM debit_notes d
                 LEFT JOIN suppliers s ON s.id = d.supplier_id
+                LEFT JOIN account_ledgers al ON al.id = s.ledger_id
                 {where}
                 ORDER BY d.id DESC
             """
@@ -249,14 +420,30 @@ class DebitNoteDAO:
             discount_pct = float(header.get("discount_pct", 0.0))
             less_amount = round(float(header.get("less_amount", 0.0)), 2)
 
+            inter_state = _resolve_purchase_inter_state(cur, header.get("supplier_id"))
+            prepared_items, (
+                hdr_taxable,
+                hdr_cgst,
+                hdr_sgst,
+                hdr_igst,
+                hdr_total_gst,
+            ) = _prepare_debit_note_items_and_gst(
+                cur,
+                items,
+                inter_state=inter_state,
+                total_amount=total_amount,
+                header=header,
+            )
+
             def _do_insert(cand_vno: str) -> int:
                 cur.execute(
                     """
                     INSERT INTO debit_notes
                         (voucher_no, voucher_date, voucher_time, dn_date, dn_type,
                          supplier_id, total_amount, ledger_amount, remarks, added_to_ledger,
-                         discount_pct, less_amount)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         discount_pct, less_amount,
+                         taxable_amount, cgst_amount, sgst_amount, igst_amount, total_gst_amount)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cand_vno,
@@ -271,6 +458,11 @@ class DebitNoteDAO:
                         added_to_ledger,
                         discount_pct,
                         less_amount,
+                        hdr_taxable,
+                        hdr_cgst,
+                        hdr_sgst,
+                        hdr_igst,
+                        hdr_total_gst,
                     ),
                 )
                 return cur.lastrowid
@@ -284,7 +476,7 @@ class DebitNoteDAO:
                 column_name="voucher_no",
             )
 
-            for item in items:
+            for item in prepared_items:
                 stock_batch_id = item["stock_batch_id"]
                 cur.execute(
                     "SELECT id, stock_qty, pack_size FROM stock_batches WHERE id = ?",
@@ -321,8 +513,9 @@ class DebitNoteDAO:
                     INSERT INTO debit_note_items
                         (debit_note_id, item_id, stock_batch_id, batch_no,
                          expiry, pack_size, rate, mrp, return_qty, free_qty,
-                         less_amount, amount, return_reason, price_factor, is_pack_qty)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         less_amount, amount, return_reason, price_factor, is_pack_qty,
+                         gst_percent, taxable_amount, cgst_amount, sgst_amount, igst_amount)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         dn_id,
@@ -340,6 +533,11 @@ class DebitNoteDAO:
                         item.get("return_reason", "Purchase Return"),
                         float(item.get("price_factor", 1.0)),
                         1 if is_pack else 0,
+                        float(item.get("gst_percent", 0.0)),
+                        float(item.get("taxable_amount", 0.0)),
+                        float(item.get("cgst_amount", 0.0)),
+                        float(item.get("sgst_amount", 0.0)),
+                        float(item.get("igst_amount", 0.0)),
                     ),
                 )
 
@@ -412,13 +610,30 @@ class DebitNoteDAO:
             discount_pct = float(header.get("discount_pct", 0.0))
             less_amount = round(float(header.get("less_amount", 0.0)), 2)
 
+            inter_state = _resolve_purchase_inter_state(cur, header.get("supplier_id"))
+            prepared_items, (
+                hdr_taxable,
+                hdr_cgst,
+                hdr_sgst,
+                hdr_igst,
+                hdr_total_gst,
+            ) = _prepare_debit_note_items_and_gst(
+                cur,
+                items,
+                inter_state=inter_state,
+                total_amount=total_amount,
+                header=header,
+            )
+
             cur.execute(
                 """
                 UPDATE debit_notes SET
                     voucher_date = ?, voucher_time = ?, dn_date = ?,
                     dn_type = ?, supplier_id = ?, total_amount = ?,
                     ledger_amount = ?, remarks = ?, added_to_ledger = ?,
-                    discount_pct = ?, less_amount = ?
+                    discount_pct = ?, less_amount = ?,
+                    taxable_amount = ?, cgst_amount = ?, sgst_amount = ?,
+                    igst_amount = ?, total_gst_amount = ?
                 WHERE id = ?
                 """,
                 (
@@ -433,11 +648,16 @@ class DebitNoteDAO:
                     added_to_ledger,
                     discount_pct,
                     less_amount,
+                    hdr_taxable,
+                    hdr_cgst,
+                    hdr_sgst,
+                    hdr_igst,
+                    hdr_total_gst,
                     dn_id,
                 ),
             )
 
-            for item in items:
+            for item in prepared_items:
                 stock_batch_id = item["stock_batch_id"]
                 cur.execute(
                     "SELECT id, stock_qty, pack_size FROM stock_batches WHERE id = ?",
@@ -474,8 +694,9 @@ class DebitNoteDAO:
                     INSERT INTO debit_note_items
                         (debit_note_id, item_id, stock_batch_id, batch_no,
                          expiry, pack_size, rate, mrp, return_qty, free_qty,
-                         less_amount, amount, return_reason, price_factor, is_pack_qty)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         less_amount, amount, return_reason, price_factor, is_pack_qty,
+                         gst_percent, taxable_amount, cgst_amount, sgst_amount, igst_amount)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         dn_id,
@@ -493,6 +714,11 @@ class DebitNoteDAO:
                         item.get("return_reason", "Purchase Return"),
                         float(item.get("price_factor", 1.0)),
                         1 if is_pack else 0,
+                        float(item.get("gst_percent", 0.0)),
+                        float(item.get("taxable_amount", 0.0)),
+                        float(item.get("cgst_amount", 0.0)),
+                        float(item.get("sgst_amount", 0.0)),
+                        float(item.get("igst_amount", 0.0)),
                     ),
                 )
 

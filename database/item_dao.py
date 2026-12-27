@@ -1,6 +1,7 @@
 from database.connection import get_connection
 from database.tax_structures import (
     VALID_TAX_VALUES,
+    parse_gst_percent,
     rate_percent,
 )
 
@@ -15,12 +16,13 @@ def is_item_tax_empty(tax_structure: object, legacy_tax_id: object = None) -> bo
 
     Blank/None ``tax_structure`` values always count as empty even if an old
     ``legacy_tax_id`` is still recorded.  Unmapped legacy codes (e.g. 1, 4, 15)
-    return True because ``rate_percent(...)`` is ``None``.  ``'0'`` (ZERO GST)
-    is an explicitly assigned rate and returns False.
+    return True because ``parse_gst_percent(...)`` is ``None``.  ``'0'``
+    (ZERO GST) and GST display labels (e.g. ``'GST @ 5% (CGST-2.5% & SGST-2.5%)'``)
+    are explicitly assigned rates and return False.
     """
     if tax_structure is None or not str(tax_structure).strip():
         return True
-    return rate_percent(tax_structure, legacy_tax_id) is None
+    return parse_gst_percent(tax_structure, legacy_tax_id) is None
 
 
 def _has_legacy_id_map(conn) -> bool:
@@ -52,6 +54,18 @@ class ItemDAO:
                 """
             ).fetchall()
             return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_tax_lookup() -> dict[int, dict]:
+        """Lightweight map {item_id: {id, item_name, tax_structure, legacy_tax_id}}."""
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT id, item_name, tax_structure, legacy_tax_id FROM items"
+            ).fetchall()
+            return {int(r["id"]): dict(r) for r in rows}
         finally:
             conn.close()
 

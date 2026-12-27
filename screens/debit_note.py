@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
 
 from PySide6.QtCore import Qt, QDate, QEvent, QEvent, QTimer
 from PySide6.QtWidgets import (
@@ -29,9 +30,16 @@ from PySide6.QtWidgets import (
 from database.debit_note_dao import DebitNoteDAO
 from database import financial_year
 from database.document_printing import DocumentPrintError, generate_debit_note
-from database.item_dao import ItemDAO
+from database.item_dao import ItemDAO, is_item_tax_empty
 from database.purchase_dao import pack_factor
+from database.settings_dao import SettingsDAO
 from database.supplier_dao import SupplierDAO
+from database.tax_structures import (
+    compute_gst_split,
+    extract_gstin_state_code,
+    is_inter_state,
+    parse_gst_percent,
+)
 from core.doc_formatter import format_document_number
 
 from ui.components import ConstrainedComboBox, SearchableComboBox, TableComboBox
@@ -102,6 +110,12 @@ class _ReturnItemRow:
         return_reason: str,
         price_factor: str = "RATE",
         price_factor_num: float = 1.0,
+        gst_percent: float = 0.0,
+        taxable_amount: float = 0.0,
+        cgst_amount: float = 0.0,
+        sgst_amount: float = 0.0,
+        igst_amount: float = 0.0,
+        tax_empty: bool = False,
     ):
         self.item_id = item_id
         self.item_name = item_name
@@ -118,6 +132,12 @@ class _ReturnItemRow:
         self.return_reason = return_reason
         self.price_factor = price_factor
         self.price_factor_num = price_factor_num
+        self.gst_percent = float(gst_percent or 0.0)
+        self.taxable_amount = float(taxable_amount or 0.0)
+        self.cgst_amount = float(cgst_amount or 0.0)
+        self.sgst_amount = float(sgst_amount or 0.0)
+        self.igst_amount = float(igst_amount or 0.0)
+        self.tax_empty = bool(tax_empty)
 
     def to_dict(self) -> dict:
         return {
@@ -135,6 +155,11 @@ class _ReturnItemRow:
             "return_reason": self.return_reason,
             "price_factor": self.price_factor_num,
             "is_pack_qty": True,
+            "gst_percent": self.gst_percent,
+            "taxable_amount": self.taxable_amount,
+            "cgst_amount": self.cgst_amount,
+            "sgst_amount": self.sgst_amount,
+            "igst_amount": self.igst_amount,
         }
 
 
@@ -616,8 +641,33 @@ class _DebitNoteEntryDialog(QDialog):
         self._entry_bar.add_btn.clicked.connect(self._on_add_item)
         root.addWidget(self._entry_bar)
 
-        # 4. Items table
+        # 4. Items table + GST warning/summary strip
         self._build_items_table(root)
+
+        self._gst_info_row = QWidget()
+        self._gst_info_row.setStyleSheet("background: transparent;")
+        gst_info_layout = QHBoxLayout(self._gst_info_row)
+        gst_info_layout.setContentsMargins(2, 2, 2, 0)
+        gst_info_layout.setSpacing(12)
+
+        self._tax_warning_label = QLabel("")
+        self._tax_warning_label.setWordWrap(False)
+        self._tax_warning_label.setStyleSheet(
+            f"color: {p['warning']}; font-size: 12px; font-weight: bold;"
+            f"font-family: 'Segoe UI'; background: transparent;"
+        )
+        self._tax_warning_label.setVisible(False)
+        gst_info_layout.addWidget(self._tax_warning_label, 1)
+
+        self._gst_summary_label = QLabel("")
+        self._gst_summary_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._gst_summary_label.setStyleSheet(
+            f"color: {p['text_dim']}; font-size: 12px; font-weight: bold;"
+            f"font-family: 'Segoe UI'; background: transparent;"
+        )
+        gst_info_layout.addWidget(self._gst_summary_label, 0)
+        self._gst_info_row.setVisible(False)
+        root.addWidget(self._gst_info_row)
 
         # 5. Bottom summary bar
         self._build_bottom_bar(root)
@@ -625,6 +675,7 @@ class _DebitNoteEntryDialog(QDialog):
         # Load initial data with cascade suppression
         self._populating = True
         try:
+            self._item_tax_cache = ItemDAO.get_tax_lookup()
             self._load_suppliers()
             self._entry_bar.load_items()
 
@@ -858,6 +909,7 @@ class _DebitNoteEntryDialog(QDialog):
                 self.header_less_edit.setText("0%")
         else:
             self.header_less_edit.setText("0%")
+        self._recalc_totals()
 
     def _on_date_changed(self, qdate: QDate):
         self.banner_date_lbl.setText(qdate.toString("dd-MM-yyyy"))
@@ -885,6 +937,7 @@ class _DebitNoteEntryDialog(QDialog):
                 self.header_less_edit.setText("0%")
         else:
             self.header_less_edit.setText("0%")
+        self._recalc_totals()
 
     def _populate_dn(self, dn: dict):
         self._populating = True
@@ -1081,7 +1134,174 @@ class _DebitNoteEntryDialog(QDialog):
             self._refresh_table()
             self._recalc_totals()
 
+    def _is_inter_state_party(self) -> bool:
+        sid = self.supplier_combo.currentData()
+        if not sid:
+            return False
+        sup = getattr(self, "_supplier_cache", {}).get(int(sid)) or SupplierDAO.get_by_id(int(sid))
+        if not sup:
+            return False
+        party_gstin = ""
+        for cand in (
+            sup.get("gstin"),
+            sup.get("sales_tax_no"),
+            sup.get("vat_tin"),
+            sup.get("vat_or_tin"),
+            sup.get("ledger_tax_no"),
+        ):
+            if extract_gstin_state_code(cand):
+                party_gstin = str(cand).strip()
+                break
+        shop = SettingsDAO.get_shop_profile()
+        return is_inter_state(
+            party_state=sup.get("state") or "",
+            party_gstin=party_gstin,
+            shop_state=shop.get("shop_state", "MAHARASHTRA"),
+            shop_gstin=shop.get("shop_gstin", ""),
+        )
+
+    def _recompute_line_gsts(self) -> tuple[float, float, float, float, float, list[str]]:
+        inter_state = self._is_inter_state_party()
+        subtotal = sum(r.amount for r in self._item_rows)
+        less_amt, _ = _parse_header_less(self.header_less_edit.text(), subtotal)
+        total_amount = max(0.0, round(subtotal - less_amt, 2))
+
+        sum_taxable = Decimal("0.00")
+        sum_cgst = Decimal("0.00")
+        sum_sgst = Decimal("0.00")
+        sum_igst = Decimal("0.00")
+        missing_names: list[str] = []
+        seen_missing: set[str] = set()
+
+        for r in self._item_rows:
+            meta = getattr(self, "_item_tax_cache", {}).get(int(r.item_id))
+            if meta is None:
+                meta = ItemDAO.get_by_id(int(r.item_id)) or {}
+            tax_struct = meta.get("tax_structure")
+            leg_tax = meta.get("legacy_tax_id")
+            r.tax_empty = is_item_tax_empty(tax_struct, leg_tax)
+            if r.tax_empty:
+                gst_pct = 0.0
+                disp_name = (meta.get("item_name") or r.item_name or f"Item #{r.item_id}").strip()
+                if disp_name and disp_name not in seen_missing:
+                    seen_missing.add(disp_name)
+                    missing_names.append(disp_name)
+            else:
+                parsed = parse_gst_percent(tax_struct, leg_tax)
+                gst_pct = float(parsed or 0.0)
+
+            split = compute_gst_split(r.amount, gst_pct, inclusive=True, inter_state=inter_state)
+            r.gst_percent = float(gst_pct)
+            r.taxable_amount = split["taxable_amount"]
+            r.cgst_amount = split["cgst_amount"]
+            r.sgst_amount = split["sgst_amount"]
+            r.igst_amount = split["igst_amount"]
+
+            sum_taxable += Decimal(str(r.taxable_amount))
+            sum_cgst += Decimal(str(r.cgst_amount))
+            sum_sgst += Decimal(str(r.sgst_amount))
+            sum_igst += Decimal(str(r.igst_amount))
+
+        def _q2(d: Decimal) -> Decimal:
+            return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        hdr_total_dec = _q2(Decimal(str(total_amount)))
+        sum_line_dec = _q2(Decimal(str(subtotal)))
+        orig_gst = _q2(sum_cgst + sum_sgst + sum_igst)
+
+        if hdr_total_dec <= Decimal("0.00"):
+            hdr_taxable = Decimal("0.00")
+            hdr_cgst = Decimal("0.00")
+            hdr_sgst = Decimal("0.00")
+            hdr_igst = Decimal("0.00")
+            hdr_gst = Decimal("0.00")
+        elif sum_line_dec > Decimal("0.00") and abs(hdr_total_dec - sum_line_dec) > Decimal("0.00"):
+            if orig_gst > Decimal("0.00"):
+                scaled_gst = _q2(orig_gst * hdr_total_dec / sum_line_dec)
+                if inter_state:
+                    hdr_cgst = Decimal("0.00")
+                    hdr_sgst = Decimal("0.00")
+                    hdr_igst = scaled_gst
+                else:
+                    hdr_cgst = _q2(scaled_gst / Decimal("2"))
+                    hdr_sgst = _q2(scaled_gst - hdr_cgst)
+                    hdr_igst = Decimal("0.00")
+                hdr_gst = scaled_gst
+                hdr_taxable = max(Decimal("0.00"), _q2(hdr_total_dec - scaled_gst))
+            else:
+                hdr_taxable = hdr_total_dec
+                hdr_cgst = Decimal("0.00")
+                hdr_sgst = Decimal("0.00")
+                hdr_igst = Decimal("0.00")
+                hdr_gst = Decimal("0.00")
+        else:
+            hdr_taxable = _q2(sum_taxable)
+            hdr_cgst = _q2(sum_cgst)
+            hdr_sgst = _q2(sum_sgst)
+            hdr_igst = _q2(sum_igst)
+            hdr_gst = orig_gst
+
+        return (
+            float(hdr_taxable),
+            float(hdr_cgst),
+            float(hdr_sgst),
+            float(hdr_igst),
+            float(hdr_gst),
+            missing_names,
+        )
+
+    def _update_gst_banner(
+        self,
+        hdr_taxable: float,
+        hdr_cgst: float,
+        hdr_sgst: float,
+        hdr_igst: float,
+        hdr_gst: float,
+        missing_names: list[str],
+    ) -> None:
+        if not hasattr(self, "_gst_info_row"):
+            return
+        if not self._item_rows:
+            self._tax_warning_label.clear()
+            self._tax_warning_label.setToolTip("")
+            self._tax_warning_label.setVisible(False)
+            self._gst_summary_label.clear()
+            self._gst_info_row.setVisible(False)
+            return
+
+        if missing_names:
+            warn_parts = [f"Tax not set for {nm}" for nm in missing_names]
+            warn_text = "; ".join(warn_parts) + " (GST 0%)"
+            self._tax_warning_label.setText(warn_text)
+            self._tax_warning_label.setToolTip(warn_text)
+            self._tax_warning_label.setVisible(True)
+        else:
+            self._tax_warning_label.clear()
+            self._tax_warning_label.setToolTip("")
+            self._tax_warning_label.setVisible(False)
+
+        if hdr_igst > 0:
+            sum_text = (
+                f"Taxable: {hdr_taxable:.2f}  |  "
+                f"IGST: {hdr_igst:.2f}  |  "
+                f"Total GST: {hdr_gst:.2f}"
+            )
+        else:
+            sum_text = (
+                f"Taxable: {hdr_taxable:.2f}  |  "
+                f"CGST: {hdr_cgst:.2f}  |  "
+                f"SGST: {hdr_sgst:.2f}  |  "
+                f"Total GST: {hdr_gst:.2f}"
+            )
+        self._gst_summary_label.setText(sum_text)
+        self._gst_info_row.setVisible(True)
+
     def _recalc_totals(self):
+        hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst, missing_names = self._recompute_line_gsts()
+        self._update_gst_banner(
+            hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst, missing_names
+        )
+
         total_items = len(self._item_rows)
         subtotal = sum(r.amount for r in self._item_rows)
         less_amt, _ = _parse_header_less(self.header_less_edit.text(), subtotal)
@@ -1105,6 +1325,7 @@ class _DebitNoteEntryDialog(QDialog):
             return
 
         self._recalc_totals()
+        hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst, _ = self._recompute_line_gsts()
         subtotal = sum(r.amount for r in self._item_rows)
         less_amt, disc_pct = _parse_header_less(self.header_less_edit.text(), subtotal)
         total_amount = max(0.0, round(subtotal - less_amt, 2))
@@ -1130,6 +1351,11 @@ class _DebitNoteEntryDialog(QDialog):
             "add_to_ledger": add_to_ledger,
             "discount_pct": disc_pct,
             "less_amount": less_amt,
+            "taxable_amount": hdr_taxable,
+            "cgst_amount": hdr_cgst,
+            "sgst_amount": hdr_sgst,
+            "igst_amount": hdr_igst,
+            "total_gst_amount": hdr_gst,
             "remarks": "",
         }
         items_data = [r.to_dict() for r in self._item_rows]
