@@ -249,6 +249,20 @@ def _open_connection() -> sqlite3.Connection:
         raise
 
 
+def _ensure_columns(
+    cur: sqlite3.Cursor,
+    table: str,
+    columns: tuple[tuple[str, str], ...],
+) -> None:
+    """Add any missing columns to *table* via PRAGMA table_info + ALTER TABLE."""
+    existing = {
+        row[1] for row in cur.execute(f'PRAGMA table_info("{table}")').fetchall()
+    }
+    for col_name, col_def in columns:
+        if col_name not in existing:
+            cur.execute(f'ALTER TABLE "{table}" ADD COLUMN {col_name} {col_def}')
+
+
 def init_database():
     conn = get_connection()
     conn._suppress_sync_notify = True
@@ -300,11 +314,21 @@ def init_database():
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key         TEXT PRIMARY KEY,
+                value       TEXT DEFAULT '',
+                updated_at  TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS suppliers (
                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
                 supplier_name    TEXT    NOT NULL UNIQUE,
                 sales_tax_no     TEXT    DEFAULT '',
                 vat_or_tin       TEXT    DEFAULT '',
+                gstin            TEXT    DEFAULT '',
                 city             TEXT    DEFAULT '',
                 contact_person   TEXT    DEFAULT '',
                 contact_no       TEXT    DEFAULT '',
@@ -323,6 +347,7 @@ def init_database():
             CREATE TABLE IF NOT EXISTS customers (
                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
                 customer_name    TEXT    NOT NULL UNIQUE,
+                gstin            TEXT    DEFAULT '',
                 city             TEXT    DEFAULT '',
                 contact_person   TEXT    DEFAULT '',
                 contact_no       TEXT    DEFAULT '',
@@ -400,6 +425,10 @@ def init_database():
                 bill_discount       REAL    DEFAULT 0.0,
                 due_date            TEXT    DEFAULT '',
                 total_amount        REAL    DEFAULT 0.0,
+                taxable_amount      REAL    DEFAULT NULL,
+                cgst_amount         REAL    DEFAULT NULL,
+                sgst_amount         REAL    DEFAULT NULL,
+                igst_amount         REAL    DEFAULT NULL,
                 gst_amount          REAL    DEFAULT 0.0,
                 debit_note_amount   REAL    DEFAULT 0.0,
                 other_amount        REAL    DEFAULT 0.0,
@@ -425,6 +454,9 @@ def init_database():
                 mrp                 REAL    DEFAULT 0.0,
                 discount            REAL    DEFAULT 0.0,
                 gst_percent         REAL    DEFAULT 0.0,
+                cgst_amount         REAL    DEFAULT NULL,
+                sgst_amount         REAL    DEFAULT NULL,
+                igst_amount         REAL    DEFAULT NULL,
                 gst_amount          REAL    DEFAULT 0.0,
                 amount              REAL    DEFAULT 0.0,
                 purchase_rate       REAL    DEFAULT 0.0,
@@ -471,6 +503,11 @@ def init_database():
                 round_off       REAL    DEFAULT 0.0,
                 cn_amount       REAL    DEFAULT 0.0,
                 dr_amount       REAL    DEFAULT 0.0,
+                taxable_amount  REAL    DEFAULT NULL,
+                cgst_amount     REAL    DEFAULT NULL,
+                sgst_amount     REAL    DEFAULT NULL,
+                igst_amount     REAL    DEFAULT NULL,
+                total_gst_amount REAL   DEFAULT NULL,
                 net_amount      REAL    DEFAULT 0.0,
                 remarks         TEXT    DEFAULT ''
             )
@@ -490,6 +527,11 @@ def init_database():
                 mrp                 REAL    DEFAULT 0.0,
                 sale_qty            REAL    DEFAULT 0.0,
                 discount_amount     REAL    DEFAULT 0.0,
+                gst_percent         REAL    DEFAULT NULL,
+                taxable_amount      REAL    DEFAULT NULL,
+                cgst_amount         REAL    DEFAULT NULL,
+                sgst_amount         REAL    DEFAULT NULL,
+                igst_amount         REAL    DEFAULT NULL,
                 amount              REAL    DEFAULT 0.0
             )
             """
@@ -505,6 +547,11 @@ def init_database():
                 cn_type         TEXT    DEFAULT 'Customer',
                 customer_id     INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
                 total_amount    REAL    DEFAULT 0.0,
+                taxable_amount  REAL    DEFAULT NULL,
+                cgst_amount     REAL    DEFAULT NULL,
+                sgst_amount     REAL    DEFAULT NULL,
+                igst_amount     REAL    DEFAULT NULL,
+                total_gst_amount REAL   DEFAULT NULL,
                 ledger_amount   REAL    DEFAULT 0.0,
                 discount_pct    REAL    DEFAULT 0.0,
                 less_amount     REAL    DEFAULT 0.0,
@@ -529,6 +576,11 @@ def init_database():
                 mrp             REAL    DEFAULT 0.0,
                 return_qty      REAL    DEFAULT 0.0,
                 less_amount     REAL    DEFAULT 0.0,
+                gst_percent     REAL    DEFAULT NULL,
+                taxable_amount  REAL    DEFAULT NULL,
+                cgst_amount     REAL    DEFAULT NULL,
+                sgst_amount     REAL    DEFAULT NULL,
+                igst_amount     REAL    DEFAULT NULL,
                 amount          REAL    DEFAULT 0.0,
                 return_reason   TEXT    DEFAULT '',
                 price_factor    REAL    DEFAULT 1.0,
@@ -547,6 +599,11 @@ def init_database():
                 dn_type         TEXT    DEFAULT 'Supplier',
                 supplier_id     INTEGER NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
                 total_amount    REAL    DEFAULT 0.0,
+                taxable_amount  REAL    DEFAULT NULL,
+                cgst_amount     REAL    DEFAULT NULL,
+                sgst_amount     REAL    DEFAULT NULL,
+                igst_amount     REAL    DEFAULT NULL,
+                total_gst_amount REAL   DEFAULT NULL,
                 ledger_amount   REAL    DEFAULT 0.0,
                 discount_pct    REAL    DEFAULT 0.0,
                 less_amount     REAL    DEFAULT 0.0,
@@ -572,9 +629,15 @@ def init_database():
                 return_qty      REAL    DEFAULT 0.0,
                 free_qty        REAL    DEFAULT 0.0,
                 less_amount     REAL    DEFAULT 0.0,
+                gst_percent     REAL    DEFAULT NULL,
+                taxable_amount  REAL    DEFAULT NULL,
+                cgst_amount     REAL    DEFAULT NULL,
+                sgst_amount     REAL    DEFAULT NULL,
+                igst_amount     REAL    DEFAULT NULL,
                 amount          REAL    DEFAULT 0.0,
                 return_reason   TEXT    DEFAULT '',
-                price_factor    REAL    DEFAULT 1.0
+                price_factor    REAL    DEFAULT 1.0,
+                is_pack_qty     INTEGER DEFAULT 0
             )
             """
         )
@@ -1067,6 +1130,68 @@ def init_database():
                 "ALTER TABLE journal_entries ADD COLUMN closing_fy_id INTEGER"
             )
 
+        # ── GST & Party GSTIN schema auto-upgrade (nullable REAL = GST not recorded) ──
+        _gst_upgrade_specs: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+            ("customers", (("gstin", "TEXT DEFAULT ''"),)),
+            ("suppliers", (("gstin", "TEXT DEFAULT ''"),)),
+            ("sales_invoice_items", (
+                ("gst_percent", "REAL DEFAULT NULL"),
+                ("taxable_amount", "REAL DEFAULT NULL"),
+                ("cgst_amount", "REAL DEFAULT NULL"),
+                ("sgst_amount", "REAL DEFAULT NULL"),
+                ("igst_amount", "REAL DEFAULT NULL"),
+            )),
+            ("sales_invoices", (
+                ("taxable_amount", "REAL DEFAULT NULL"),
+                ("cgst_amount", "REAL DEFAULT NULL"),
+                ("sgst_amount", "REAL DEFAULT NULL"),
+                ("igst_amount", "REAL DEFAULT NULL"),
+                ("total_gst_amount", "REAL DEFAULT NULL"),
+            )),
+            ("purchase_invoice_items", (
+                ("cgst_amount", "REAL DEFAULT NULL"),
+                ("sgst_amount", "REAL DEFAULT NULL"),
+                ("igst_amount", "REAL DEFAULT NULL"),
+            )),
+            ("purchase_invoices", (
+                ("taxable_amount", "REAL DEFAULT NULL"),
+                ("cgst_amount", "REAL DEFAULT NULL"),
+                ("sgst_amount", "REAL DEFAULT NULL"),
+                ("igst_amount", "REAL DEFAULT NULL"),
+            )),
+            ("credit_note_items", (
+                ("is_pack_qty", "INTEGER DEFAULT 0"),
+                ("gst_percent", "REAL DEFAULT NULL"),
+                ("taxable_amount", "REAL DEFAULT NULL"),
+                ("cgst_amount", "REAL DEFAULT NULL"),
+                ("sgst_amount", "REAL DEFAULT NULL"),
+                ("igst_amount", "REAL DEFAULT NULL"),
+            )),
+            ("credit_notes", (
+                ("taxable_amount", "REAL DEFAULT NULL"),
+                ("cgst_amount", "REAL DEFAULT NULL"),
+                ("sgst_amount", "REAL DEFAULT NULL"),
+                ("igst_amount", "REAL DEFAULT NULL"),
+                ("total_gst_amount", "REAL DEFAULT NULL"),
+            )),
+            ("debit_note_items", (
+                ("gst_percent", "REAL DEFAULT NULL"),
+                ("taxable_amount", "REAL DEFAULT NULL"),
+                ("cgst_amount", "REAL DEFAULT NULL"),
+                ("sgst_amount", "REAL DEFAULT NULL"),
+                ("igst_amount", "REAL DEFAULT NULL"),
+            )),
+            ("debit_notes", (
+                ("taxable_amount", "REAL DEFAULT NULL"),
+                ("cgst_amount", "REAL DEFAULT NULL"),
+                ("sgst_amount", "REAL DEFAULT NULL"),
+                ("igst_amount", "REAL DEFAULT NULL"),
+                ("total_gst_amount", "REAL DEFAULT NULL"),
+            )),
+        )
+        for tbl, cols in _gst_upgrade_specs:
+            _ensure_columns(cur, tbl, cols)
+
         # ── Performance Optimization Indexes (Debit/Credit Notes, Invoices, Ledgers) ──
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_pii_item_batch "
@@ -1425,8 +1550,9 @@ def _migrate_sales_invoices_blank_bill_no(conn: sqlite3.Connection) -> None:
         target_columns = (
             "id", "bill_no", "sale_date", "sale_time", "sale_type",
             "customer_id", "patient_name", "doctor_id", "discount",
-            "paid_amount", "total_amount", "round_off", "net_amount",
-            "remarks",
+            "paid_amount", "total_amount", "round_off", "cn_amount",
+            "dr_amount", "taxable_amount", "cgst_amount", "sgst_amount",
+            "igst_amount", "total_gst_amount", "net_amount", "remarks",
         )
         existing = {
             row["name"] for row in conn.execute("PRAGMA table_info(sales_invoices)")
@@ -1442,20 +1568,27 @@ def _migrate_sales_invoices_blank_bill_no(conn: sqlite3.Connection) -> None:
             conn.execute(
                 """
                 CREATE TABLE sales_invoices_rebuild (
-                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                    bill_no         TEXT    NOT NULL DEFAULT '',
-                    sale_date       TEXT    NOT NULL,
-                    sale_time       TEXT    DEFAULT '',
-                    sale_type       TEXT    DEFAULT 'Cash',
-                    customer_id     INTEGER REFERENCES customers(id) ON DELETE SET NULL,
-                    patient_name    TEXT    DEFAULT '',
-                    doctor_id       INTEGER REFERENCES doctors(id) ON DELETE SET NULL,
-                    discount        REAL    DEFAULT 0.0,
-                    paid_amount     REAL    DEFAULT 0.0,
-                    total_amount    REAL    DEFAULT 0.0,
-                    round_off       REAL    DEFAULT 0.0,
-                    net_amount      REAL    DEFAULT 0.0,
-                    remarks         TEXT    DEFAULT ''
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bill_no          TEXT    NOT NULL DEFAULT '',
+                    sale_date        TEXT    NOT NULL,
+                    sale_time        TEXT    DEFAULT '',
+                    sale_type        TEXT    DEFAULT 'Cash',
+                    customer_id      INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+                    patient_name     TEXT    DEFAULT '',
+                    doctor_id        INTEGER REFERENCES doctors(id) ON DELETE SET NULL,
+                    discount         REAL    DEFAULT 0.0,
+                    paid_amount      REAL    DEFAULT 0.0,
+                    total_amount     REAL    DEFAULT 0.0,
+                    round_off        REAL    DEFAULT 0.0,
+                    cn_amount        REAL    DEFAULT 0.0,
+                    dr_amount        REAL    DEFAULT 0.0,
+                    taxable_amount   REAL    DEFAULT NULL,
+                    cgst_amount      REAL    DEFAULT NULL,
+                    sgst_amount      REAL    DEFAULT NULL,
+                    igst_amount      REAL    DEFAULT NULL,
+                    total_gst_amount REAL    DEFAULT NULL,
+                    net_amount       REAL    DEFAULT 0.0,
+                    remarks          TEXT    DEFAULT ''
                 )
                 """
             )

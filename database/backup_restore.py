@@ -40,14 +40,17 @@ from database.connection import get_db_path
 EXPECTED_TABLES = [
     "account_groups",
     "account_ledgers",
+    "app_settings",
     "categories",
     "companies",
     "credit_note_items",
+    "credit_note_settlements",
     "credit_notes",
     "customer_receipt_allocations",
     "customer_receipts",
     "customers",
     "debit_note_items",
+    "debit_note_settlements",
     "debit_notes",
     "doctors",
     "drugs",
@@ -71,6 +74,10 @@ EXPECTED_TABLES = [
     "suppliers",
     "units",
 ]
+
+# Tables added in later schema upgrades; older backups created prior to
+# their introduction remain valid on restore and are auto-created on init.
+_COMPAT_OPTIONAL_TABLES = frozenset({"app_settings"})
 
 BACKUP_NAME_FORMAT = "pharmacy_backup_%Y%m%d_%H%M%S.db"
 SAFETY_NAME_FORMAT = "pharmacy_pre_restore_%Y%m%d_%H%M%S.db"
@@ -290,7 +297,8 @@ def validate_backup(backup_path: str) -> dict:
             ]
             result["tables"] = tables
             result["missing_tables"] = [
-                t for t in EXPECTED_TABLES if t not in tables
+                t for t in EXPECTED_TABLES
+                if t not in tables and t not in _COMPAT_OPTIONAL_TABLES
             ]
             if result["missing_tables"]:
                 result["reason"] = (

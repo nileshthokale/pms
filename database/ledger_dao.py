@@ -236,44 +236,151 @@ class LedgerDAO:
 
     @staticmethod
     def _ensure_system_ledger_cur(
-        cur, role: str, name: str, account_group: str = ""
+        cur,
+        role: str,
+        name: str,
+        account_group: str = "",
+        opening_balance_type: str = "Debit",
     ) -> tuple[int, str]:
         """Ensure a system ledger exists, using an OPEN cursor/transaction.
 
-        Returns (ledger_id, outcome) where outcome is one of:
-          'already_configured' — role already assigned, nothing written
-          'reused'             — existing ledger with this exact name got the role
-          'created'            — new ledger created with name, group and role
+        Always ensures ``account_groups`` exist and populates
+        ``account_group_id`` on creation, reuse, and repair of an existing
+        system ledger whose ``account_group_id`` is ``NULL``.
 
-        Only the system_role column is written when reusing an existing
-        ledger; its other fields are never modified.
+        Returns (ledger_id, outcome) where outcome is one of:
+          'already_configured' — role already assigned
+          'reused'             — existing ledger with this exact name got the role
+          'created'            — new ledger created with name, group, group_id and role
         """
+        from database.account_roles import (
+            ensure_account_groups_cur,
+            resolve_account_group_id,
+        )
+
+        ensure_account_groups_cur(cur)
+        group_id = resolve_account_group_id(cur, account_group)
+        if group_id is None and account_group:
+            grp_row = cur.execute(
+                "SELECT id FROM account_groups WHERE group_name = ?",
+                (account_group.strip(),),
+            ).fetchone()
+            if grp_row:
+                group_id = grp_row["id"]
+
         row = cur.execute(
-            "SELECT id FROM account_ledgers WHERE system_role = ?", (role,)
+            "SELECT id, account_group_id FROM account_ledgers WHERE system_role = ?",
+            (role,),
         ).fetchone()
         if row:
+            if row["account_group_id"] is None and group_id is not None:
+                cur.execute(
+                    "UPDATE account_ledgers SET account_group_id = ? WHERE id = ?",
+                    (group_id, row["id"]),
+                )
             return row["id"], "already_configured"
 
         row = cur.execute(
-            "SELECT id FROM account_ledgers WHERE ledger_name = ?", (name,)
+            "SELECT id, account_group_id FROM account_ledgers WHERE ledger_name = ?",
+            (name,),
         ).fetchone()
         if row:
-            cur.execute(
-                "UPDATE account_ledgers SET system_role = ? WHERE id = ?",
-                (role, row["id"]),
-            )
+            if row["account_group_id"] is None and group_id is not None:
+                cur.execute(
+                    "UPDATE account_ledgers SET system_role = ?, account_group_id = ? WHERE id = ?",
+                    (role, group_id, row["id"]),
+                )
+            else:
+                cur.execute(
+                    "UPDATE account_ledgers SET system_role = ? WHERE id = ?",
+                    (role, row["id"]),
+                )
             return row["id"], "reused"
 
         cur.execute(
             """
             INSERT INTO account_ledgers
-                (ledger_name, account_group, opening_balance,
-                 opening_balance_type, system_role)
-            VALUES (?, ?, 0.0, 'Debit', ?)
+                (ledger_name, account_group, account_group_id,
+                 opening_balance, opening_balance_type, system_role)
+            VALUES (?, ?, ?, 0.0, ?, ?)
             """,
-            (name, account_group, role),
+            (name, account_group, group_id, opening_balance_type, role),
         )
         return cur.lastrowid, "created"
+
+    @staticmethod
+    def ensure_gst_ledgers(cur=None) -> dict:
+        """Ensure all 6 GST system ledgers exist with valid account_group_id.
+
+        When ``cur`` is supplied, joins the caller's open transaction.
+        """
+        from database.account_roles import GST_ACCOUNT_ROLES
+
+        def _run(c) -> dict:
+            created: list[str] = []
+            reused: list[str] = []
+            already: list[str] = []
+            for role, cfg in GST_ACCOUNT_ROLES.items():
+                _lid, outcome = LedgerDAO._ensure_system_ledger_cur(
+                    c,
+                    role,
+                    cfg["name"],
+                    cfg["account_group"],
+                    cfg.get("opening_balance_type", "Debit"),
+                )
+                if outcome == "created":
+                    created.append(role)
+                elif outcome == "reused":
+                    reused.append(role)
+                else:
+                    already.append(role)
+            return {
+                "status": "success",
+                "created": created,
+                "reused": reused,
+                "already_configured": already,
+            }
+
+        if cur is not None:
+            return _run(cur)
+
+        conn = get_connection()
+        try:
+            c = conn.cursor()
+            c.execute("BEGIN")
+            result = _run(c)
+            conn.commit()
+            return result
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def resolve_gst_ledger_id_cur(cur, role: str) -> int:
+        """Resolve a GST role to its ledger id inside an open cursor, creating if needed."""
+        from database.account_roles import GST_ACCOUNT_ROLES
+
+        cfg = GST_ACCOUNT_ROLES.get(role)
+        if cfg is None:
+            raise ValueError(f"Unsupported GST system role: {role!r}")
+
+        row = cur.execute(
+            "SELECT id, account_group_id FROM account_ledgers WHERE system_role = ?",
+            (role,),
+        ).fetchone()
+        if row and row["account_group_id"] is not None:
+            return int(row["id"])
+
+        ledger_id, _outcome = LedgerDAO._ensure_system_ledger_cur(
+            cur,
+            role,
+            cfg["name"],
+            cfg["account_group"],
+            cfg.get("opening_balance_type", "Debit"),
+        )
+        return int(ledger_id)
 
     @staticmethod
     def ensure_system_ledger(role: str, name: str, account_group: str = "") -> int:
