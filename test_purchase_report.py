@@ -549,9 +549,9 @@ class TestSafety(_BaseTest):
             lines=[self._line(pay_qty=10, free_qty=2, rate=40,
                               gst_percent=5)],
         )
-        # Credit purchase: PURCHASE debit + supplier credit, net = 504
+        # Credit purchase: Purchase ex-GST debit + Input CGST + Input SGST + supplier credit, net = 504
         rows = self.engine.get_posting_rows(SOURCE_PURCHASE_INVOICE, inv_id)
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), 4)
         self.assertEqual(sum(r["debit"] for r in rows), 504.0)
         self.assertEqual(sum(r["credit"] for r in rows), 504.0)
         self.assertTrue(self.engine.is_posted(SOURCE_PURCHASE_INVOICE, inv_id))

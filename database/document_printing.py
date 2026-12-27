@@ -130,9 +130,16 @@ def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
             f"Paid Amount: {_money(record.get('paid_amount'))}", f"Net Amount: {_money(record.get('net_amount'))}",
         ])
     elif title == "Purchase Invoice":
+        gstin = (
+            _text(record.get("supplier_gstin"))
+            or _text(record.get("supplier_sales_tax_no"))
+            or _text(record.get("supplier_ledger_tax_no"))
+        ).strip()
         lines.extend([
             f"Invoice No: {_text(record.get('invoice_no'))}", f"Invoice Date: {_text(record.get('invoice_date'))}",
-            f"Purchase Type: {_text(record.get('purchase_type'))}", "",
+            f"Purchase Type: {_text(record.get('purchase_type'))}",
+            *([f"Supplier GSTIN: {gstin}"] if gstin else []),
+            "",
             "Item | Pack | Pay Qty | Free Qty | Batch | Expiry | Rate | MRP | Discount | GST% | GST Amt | Amount",
         ])
         for item in items:
@@ -142,9 +149,28 @@ def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
                 _money(item.get("rate")), _money(item.get("mrp")), _money(item.get("discount")),
                 _money(item.get("gst_percent")), _money(item.get("gst_amount")), _money(item.get("amount")),
             ]))
+        taxable_val = (
+            record.get("taxable_amount")
+            if record.get("taxable_amount") is not None
+            else record.get("total_amount")
+        )
+        gst_split_lines: list[str] = []
+        if (
+            record.get("cgst_amount") is not None
+            or record.get("sgst_amount") is not None
+            or record.get("igst_amount") is not None
+        ):
+            cg = float(record.get("cgst_amount") or 0.0)
+            sg = float(record.get("sgst_amount") or 0.0)
+            ig = float(record.get("igst_amount") or 0.0)
+            if ig > 0:
+                gst_split_lines.append(f"IGST Amount: {_money(ig)}")
+            else:
+                gst_split_lines.append(f"CGST Amount: {_money(cg)}    SGST Amount: {_money(sg)}")
         lines.extend([
-            "", f"Total Items: {len(items)}", f"Taxable/Line Amount: {_money(record.get('total_amount'))}",
-            f"GST Amount: {_money(record.get('gst_amount'))}", f"Bill Discount: {_money(record.get('bill_discount'))}",
+            "", f"Total Items: {len(items)}", f"Taxable/Line Amount: {_money(taxable_val)}",
+            f"GST Amount: {_money(record.get('gst_amount'))}", *gst_split_lines,
+            f"Bill Discount: {_money(record.get('bill_discount'))}",
             f"Debit Note Amount: {_money(record.get('debit_note_amount'))}", f"Other Amount: {_money(record.get('other_amount'))}",
             f"Paid Amount: {_money(record.get('paid_amount'))}", f"Round Off: {_money(record.get('round_off'))}",
             f"Net Amount: {_money(record.get('net_amount'))}",

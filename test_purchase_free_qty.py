@@ -487,8 +487,8 @@ class TestDatabaseIntegration(unittest.TestCase):
                 "SELECT debit, credit, description FROM ledger_transactions WHERE reference_id = ?",
                 (inv_id,),
             ).fetchall()
-            self.assertEqual(len(rows), 2)
-            # One debit to Purchase (1567.00), one credit to Supplier (1567.00)
+            # Purchase ex-GST debit + Input CGST debit + Input SGST debit + Supplier credit
+            self.assertEqual(len(rows), 4)
             total_debits = sum(r["debit"] for r in rows)
             total_credits = sum(r["credit"] for r in rows)
             self.assertAlmostEqual(total_debits, 1567.00, places=2)

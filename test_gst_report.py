@@ -553,7 +553,7 @@ class TestSafety(_BaseTest):
                               gst_percent=5)],
         )
         rows = self.engine.get_posting_rows(SOURCE_PURCHASE_INVOICE, inv_id)
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), 4)
         self.assertEqual(sum(r["debit"] for r in rows), 504.0)
         self.assertEqual(sum(r["credit"] for r in rows), 504.0)
         self.assertTrue(self.engine.is_posted(SOURCE_PURCHASE_INVOICE, inv_id))

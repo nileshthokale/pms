@@ -37,7 +37,13 @@ from database.ledger_dao import LedgerDAO
 from database.debit_note_dao import DebitNoteDAO
 from screens.debit_note import PendingDebitNotesDialog
 from database.item_dao import ItemDAO
-from database.tax_structures import rate_percent
+from database.settings_dao import SettingsDAO
+from database.tax_structures import (
+    extract_gstin_state_code,
+    is_inter_state,
+    parse_gst_percent,
+    rate_percent,
+)
 from database.purchase_dao import PurchaseDAO
 from database import auth
 from database import financial_year
@@ -314,6 +320,18 @@ def _d(value) -> Decimal:
 def _round2(value) -> float:
     """Round to 2 decimal places using ROUND_HALF_UP."""
     return float(_d(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _split_gst(gst_amount: float, inter_state: bool) -> tuple[float, float, float]:
+    """Split GST into (cgst, sgst, igst), putting 1-paisa remainder in SGST."""
+    gst_dec = _d(gst_amount or 0.0).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if gst_dec <= Decimal("0"):
+        return (0.0, 0.0, 0.0)
+    if inter_state:
+        return (0.0, 0.0, float(gst_dec))
+    cgst = float((gst_dec / Decimal("2")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    sgst = _round2(float(gst_dec) - cgst)
+    return (cgst, sgst, 0.0)
 
 
 def parse_expiry_to_date(val: str | date | None) -> date | None:
@@ -846,7 +864,11 @@ class _InvoiceItemRow:
                  expiry: str, rate: float, mrp: float, discount: float,
                  gst_percent: float, amount: float, gst_amount: float,
                  purchase_rate: float, net_rate: float, pp: float,
-                 batch_id: int | None = None):
+                 batch_id: int | None = None,
+                 taxable_amount: float | None = None,
+                 cgst_amount: float = 0.0,
+                 sgst_amount: float = 0.0,
+                 igst_amount: float = 0.0):
         self.item_id = item_id
         self.item_name = item_name
         self.pack_size = pack_size
@@ -859,7 +881,11 @@ class _InvoiceItemRow:
         self.discount = discount
         self.gst_percent = gst_percent
         self.amount = amount
+        self.taxable_amount = float(taxable_amount) if taxable_amount is not None else float(amount)
         self.gst_amount = gst_amount
+        self.cgst_amount = float(cgst_amount or 0.0)
+        self.sgst_amount = float(sgst_amount or 0.0)
+        self.igst_amount = float(igst_amount or 0.0)
         self.purchase_rate = purchase_rate
         self.net_rate = net_rate
         self.pp = pp
@@ -878,7 +904,11 @@ class _InvoiceItemRow:
             "discount": self.discount,
             "gst_percent": self.gst_percent,
             "amount": self.amount,
+            "taxable_amount": self.taxable_amount,
             "gst_amount": self.gst_amount,
+            "cgst_amount": self.cgst_amount,
+            "sgst_amount": self.sgst_amount,
+            "igst_amount": self.igst_amount,
             "purchase_rate": self.purchase_rate,
             "net_rate": self.net_rate,
             "pp": self.pp,
@@ -1589,6 +1619,8 @@ class _InvoiceDialog(QDialog):
         self._saved = False
         self._item_rows: list[_InvoiceItemRow] = []
         self._debit_note_settlements: list[dict] = []
+        self._suppliers_by_id: dict[int, dict] = {}
+        self._loaded_legacy_unsplit: bool = False
 
         self.setWindowTitle("Edit Purchase Invoice" if invoice else "New Purchase Invoice")
         self.setMinimumWidth(1200)
@@ -1890,13 +1922,19 @@ class _InvoiceDialog(QDialog):
             return
         try:
             from screens.supplier_master import _SupplierDialog
-            dlg = _SupplierDialog(self, supplier_id=sid)
+            full_sup = SupplierDAO.get_by_id(sid)
+            dlg = _SupplierDialog(
+                self,
+                supplier=full_sup if isinstance(full_sup, dict) else None,
+                supplier_id=sid,
+            )
             if dlg.exec():
                 self._load_suppliers()
                 idx = self.supplier_combo.findData(sid)
                 if idx >= 0:
                     self.supplier_combo.setCurrentIndex(idx)
                 self._update_supplier_balance(sid)
+                self._recalculate_all_row_gst()
         except Exception as exc:
             QMessageBox.warning(self, "Edit Supplier", f"Could not edit supplier: {exc}")
 
@@ -1905,14 +1943,19 @@ class _InvoiceDialog(QDialog):
             suppliers = SupplierDAO.get_all()
         except Exception:
             suppliers = []
+        self._suppliers_by_id = {}
         list_suppliers = []
         for s in suppliers:
-            list_suppliers.append((s["supplier_name"], s["id"]))
+            if isinstance(s, dict) and s.get("id") is not None:
+                self._suppliers_by_id[s["id"]] = s
+                list_suppliers.append((s["supplier_name"], s["id"]))
         self.supplier_combo.populate(list_suppliers)
-        self.supplier_combo.currentIndexChanged.connect(self._on_supplier_changed)
-        line = self.supplier_combo.lineEdit()
-        if line is not None:
-            line.textChanged.connect(self._on_supplier_text_changed)
+        if not getattr(self, "_sup_signals_wired", False):
+            self._sup_signals_wired = True
+            self.supplier_combo.currentIndexChanged.connect(self._on_supplier_changed)
+            line = self.supplier_combo.lineEdit()
+            if line is not None:
+                line.textChanged.connect(self._on_supplier_text_changed)
 
     def _on_supplier_text_changed(self, text: str):
         self._on_supplier_changed()
@@ -1922,6 +1965,8 @@ class _InvoiceDialog(QDialog):
         self._update_supplier_balance(sid)
         if sid:
             sup = SupplierDAO.get_by_id(sid)
+            if isinstance(sup, dict) and sup.get("id") is not None:
+                self._suppliers_by_id[sup["id"]] = sup
             if sup and not self._invoice:
                 credit_days = sup.get("credit_period")
                 try:
@@ -1933,6 +1978,8 @@ class _InvoiceDialog(QDialog):
                     self.due_date.setDate(inv_date.addDays(days))
                 else:
                     self.due_date.setDate(inv_date.addDays(30))
+        if self._item_rows:
+            self._recalculate_all_row_gst()
 
     def _update_supplier_balance(self, sid: int | None):
         if not sid:
@@ -2162,21 +2209,7 @@ class _InvoiceDialog(QDialog):
         if item:
             self._entry_bar.pack_edit.setText(str(item.get("pack_size", "") or ""))
             tax = item.get("tax_structure", "")
-            percent = rate_percent(tax, item.get("legacy_tax_id"))
-            if percent is None and isinstance(tax, str):
-                m = re.search(r"GST\s*@?\s*(\d+(?:\.\d+)?)", tax, re.I) or re.search(r"(\d+(?:\.\d+)?)\s*%", tax)
-                if m:
-                    candidate = m.group(1)
-                    p = rate_percent(candidate)
-                    if p is not None:
-                        percent = p
-                    else:
-                        try:
-                            val = float(candidate)
-                            if str(int(val)) in ("0", "5", "12", "18", "28"):
-                                percent = val
-                        except ValueError:
-                            pass
+            percent = parse_gst_percent(tax, item.get("legacy_tax_id"))
             self._entry_bar.gst_edit.setText(f"{percent:g}" if percent is not None else "0")
 
             self._entry_bar._selected_batch_no = ""
@@ -2275,7 +2308,17 @@ class _InvoiceDialog(QDialog):
         gross = _d(pay_qty) * _d(rate)
         disc_amt = gross * disc_pct / _d(100) if disc_pct else _d(0)
         amount = _round2(gross - disc_amt)
-        gst_amount = _round2(amount * gst_pct / 100.0)
+
+        gst_on_free = self._is_gst_on_free_qty_enabled()
+        if gst_on_free and free_qty > 0:
+            full_gross = _d(pay_qty + free_qty) * _d(rate)
+            full_disc = full_gross * disc_pct / _d(100) if disc_pct else _d(0)
+            taxable_amount = _round2(full_gross - full_disc)
+        else:
+            taxable_amount = amount
+
+        gst_amount = _round2(taxable_amount * gst_pct / 100.0)
+        cgst_amt, sgst_amt, igst_amt = _split_gst(gst_amount, self._is_current_inter_state())
         total_for_line = _round2(_d(amount) + _d(gst_amount))
 
         qty_total = pay_qty + free_qty
@@ -2310,7 +2353,12 @@ class _InvoiceDialog(QDialog):
             net_rate=net_rate,
             pp=pp,
             batch_id=data.get("batch_id"),
+            taxable_amount=taxable_amount,
+            cgst_amount=cgst_amt,
+            sgst_amount=sgst_amt,
+            igst_amount=igst_amt,
         )
+        self._loaded_legacy_unsplit = False
         self._item_rows.append(row)
         self._refresh_table()
         self._recalc_totals()
@@ -2412,6 +2460,58 @@ class _InvoiceDialog(QDialog):
         ti_row.addWidget(self._total_items_label)
         ti_row.addStretch(1)
         left_box.addLayout(ti_row)
+
+        self.gst_split_label = QLabel("Intra-State | CGST: 0.00  SGST: 0.00")
+        self.gst_split_label.setStyleSheet(
+            f"color: {_TEXT}; font-size: 12px; font-weight: bold; background: transparent; font-family: 'Segoe UI';"
+        )
+        left_box.addWidget(self.gst_split_label)
+
+        gst_ctrl_row = QHBoxLayout()
+        gst_ctrl_row.setContentsMargins(0, 2, 0, 0)
+        gst_ctrl_row.setSpacing(6)
+
+        free_gst_enabled = False
+        try:
+            free_gst_enabled = SettingsDAO.is_gst_on_free_qty()
+        except Exception:
+            free_gst_enabled = False
+
+        self.gst_free_qty_btn = QPushButton(
+            "GST on Free Qty: Yes" if free_gst_enabled else "GST on Free Qty: No"
+        )
+        self.gst_free_qty_btn.setCheckable(True)
+        self.gst_free_qty_btn.setChecked(free_gst_enabled)
+        self.gst_free_qty_btn.setFixedHeight(26)
+        self.gst_free_qty_btn.setToolTip(
+            "Toggle whether GST is also charged on free/scheme quantity"
+        )
+        self.gst_free_qty_btn.setStyleSheet(
+            "QPushButton { "
+            "background: #ffffff; border: 1px solid #7eaadb; border-radius: 2px; color: #0a3663; "
+            "font-size: 11px; font-weight: bold; padding: 2px 8px; font-family: 'Segoe UI'; "
+            "} "
+            "QPushButton:checked { background: #dbeeff; border: 1px solid #2f6fb0; }"
+        )
+        self.gst_free_qty_btn.toggled.connect(self._on_toggle_gst_free_qty)
+        gst_ctrl_row.addWidget(self.gst_free_qty_btn)
+
+        self.shop_gst_btn = QPushButton("Shop GST Settings")
+        self.shop_gst_btn.setFixedHeight(26)
+        self.shop_gst_btn.setToolTip("Configure Shop State, GSTIN, and GST options")
+        self.shop_gst_btn.setStyleSheet(
+            "QPushButton { "
+            "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffffff, stop:1 #dbe7f5); "
+            "border: 1px solid #7eaadb; border-radius: 2px; color: #0a3663; "
+            "font-size: 11px; font-weight: bold; padding: 2px 8px; font-family: 'Segoe UI'; "
+            "} "
+            "QPushButton:hover { background: #cde2f8; }"
+        )
+        self.shop_gst_btn.clicked.connect(self._on_open_shop_settings)
+        gst_ctrl_row.addWidget(self.shop_gst_btn)
+        gst_ctrl_row.addStretch(1)
+        left_box.addLayout(gst_ctrl_row)
+
         left_box.addStretch(1)
         content_row.addLayout(left_box, 0)
 
@@ -2622,12 +2722,131 @@ class _InvoiceDialog(QDialog):
             self.dn_edit.setText(f"{total_dn:.2f}" if total_dn > 0 else "")
             self._recalc_totals()
 
+    def _current_supplier_dict(self) -> dict:
+        sid = self.supplier_combo.currentData()
+        if not sid:
+            return {}
+        cached = self._suppliers_by_id.get(sid)
+        if isinstance(cached, dict):
+            return cached
+        sup = SupplierDAO.get_by_id(sid)
+        return sup if isinstance(sup, dict) else {}
+
+    def _is_current_inter_state(self) -> bool:
+        sup = self._current_supplier_dict()
+        party_gstin = ""
+        for cand in (
+            sup.get("gstin"),
+            sup.get("sales_tax_no"),
+            sup.get("vat_tin"),
+            sup.get("vat_or_tin"),
+            sup.get("ledger_tax_no"),
+        ):
+            if extract_gstin_state_code(cand):
+                party_gstin = str(cand).strip()
+                break
+        try:
+            prof = SettingsDAO.get_shop_profile()
+        except Exception:
+            prof = {}
+        return is_inter_state(
+            party_state=sup.get("state", ""),
+            party_gstin=party_gstin,
+            shop_state=prof.get("shop_state", "MAHARASHTRA"),
+            shop_gstin=prof.get("shop_gstin", ""),
+        )
+
+    def _is_gst_on_free_qty_enabled(self) -> bool:
+        if hasattr(self, "gst_free_qty_btn"):
+            return bool(self.gst_free_qty_btn.isChecked())
+        try:
+            return bool(SettingsDAO.is_gst_on_free_qty())
+        except Exception:
+            return False
+
+    def _on_toggle_gst_free_qty(self, checked: bool):
+        self.gst_free_qty_btn.setText(
+            "GST on Free Qty: Yes" if checked else "GST on Free Qty: No"
+        )
+        try:
+            SettingsDAO.set_gst_on_free_qty(bool(checked))
+        except Exception:
+            pass
+        if self._item_rows:
+            self._recalculate_all_row_gst()
+        else:
+            self._recalc_totals()
+
+    def _on_open_shop_settings(self):
+        try:
+            from screens.shop_settings import ShopSettingsDialog
+            dlg = ShopSettingsDialog(self)
+            if dlg.exec():
+                enabled = SettingsDAO.is_gst_on_free_qty()
+                self.gst_free_qty_btn.blockSignals(True)
+                self.gst_free_qty_btn.setChecked(enabled)
+                self.gst_free_qty_btn.setText(
+                    "GST on Free Qty: Yes" if enabled else "GST on Free Qty: No"
+                )
+                self.gst_free_qty_btn.blockSignals(False)
+                if self._item_rows:
+                    self._recalculate_all_row_gst()
+                else:
+                    self._recalc_totals()
+        except Exception as exc:
+            QMessageBox.warning(self, "Shop Settings", f"Could not open settings: {exc}")
+
+    def _recalculate_all_row_gst(self):
+        inter_state = self._is_current_inter_state()
+        gst_on_free = self._is_gst_on_free_qty_enabled()
+        for r in self._item_rows:
+            disc_pct = _d(r.discount)
+            gross = _d(r.pay_qty) * _d(r.rate)
+            disc_amt = gross * disc_pct / _d(100) if disc_pct else _d(0)
+            r.amount = _round2(gross - disc_amt)
+            if gst_on_free and r.free_qty > 0:
+                full_gross = _d(r.pay_qty + r.free_qty) * _d(r.rate)
+                full_disc = full_gross * disc_pct / _d(100) if disc_pct else _d(0)
+                r.taxable_amount = _round2(full_gross - full_disc)
+            else:
+                r.taxable_amount = r.amount
+            r.gst_amount = _round2(r.taxable_amount * r.gst_percent / 100.0)
+            r.cgst_amount, r.sgst_amount, r.igst_amount = _split_gst(
+                r.gst_amount, inter_state
+            )
+            total_for_line = _round2(_d(r.amount) + _d(r.gst_amount))
+            qty_total = r.pay_qty + r.free_qty
+            r.purchase_rate = _round2(total_for_line / r.pay_qty) if r.pay_qty else 0.0
+            r.net_rate = _round2(total_for_line / qty_total) if qty_total else 0.0
+            mrp_val = float(r.mrp or 0.0)
+            if r.purchase_rate > 0 and mrp_val > r.purchase_rate:
+                calc_pp = round(((mrp_val - r.purchase_rate) / r.purchase_rate) * 100.0, 2)
+                if abs(calc_pp - 25.0) < 0.1 or abs(calc_pp - round(calc_pp)) < 0.05:
+                    r.pp = float(round(calc_pp))
+                else:
+                    r.pp = calc_pp
+        self._loaded_legacy_unsplit = False
+        self._refresh_table()
+        self._recalc_totals()
+
     def _recalc_totals(self):
         total_amount = _round2(sum(r.amount for r in self._item_rows))
         total_gst = _round2(sum(r.gst_amount for r in self._item_rows))
+        total_cgst = _round2(sum(r.cgst_amount for r in self._item_rows))
+        total_sgst = _round2(sum(r.sgst_amount for r in self._item_rows))
+        total_igst = _round2(sum(r.igst_amount for r in self._item_rows))
 
         self.total_amount_label.setText(f"{total_amount:.2f}")
         self.gst_label.setText(f"{total_gst:.2f}")
+        if hasattr(self, "gst_split_label"):
+            if getattr(self, "_loaded_legacy_unsplit", False):
+                self.gst_split_label.setText("GST Breakup: Legacy invoice (split not recorded)")
+            elif self._is_current_inter_state() or total_igst > 0:
+                self.gst_split_label.setText(f"Inter-State | IGST: {total_igst:.2f}")
+            else:
+                self.gst_split_label.setText(
+                    f"Intra-State | CGST: {total_cgst:.2f}  SGST: {total_sgst:.2f}"
+                )
 
         bill_disc = _safe_float(self.bill_disc_edit.text())
         dn = _safe_float(self.dn_edit.text())
@@ -2700,6 +2919,11 @@ class _InvoiceDialog(QDialog):
                 pass
 
         # Load items
+        self._loaded_legacy_unsplit = (
+            inv.get("cgst_amount") is None
+            and inv.get("sgst_amount") is None
+            and inv.get("igst_amount") is None
+        )
         items = PurchaseDAO.get_invoice_items(inv["id"])
         for it in items:
             row = _InvoiceItemRow(
@@ -2731,6 +2955,9 @@ class _InvoiceDialog(QDialog):
                         )
                     )
                 ),
+                cgst_amount=float(it.get("cgst_amount") or 0.0),
+                sgst_amount=float(it.get("sgst_amount") or 0.0),
+                igst_amount=float(it.get("igst_amount") or 0.0),
             )
             self._item_rows.append(row)
         self._refresh_table()
@@ -2805,7 +3032,11 @@ class _InvoiceDialog(QDialog):
         self._recalc_totals()
 
         total_amount = _round2(float(_d(sum(r.amount for r in self._item_rows))))
+        taxable_amount = _round2(float(_d(sum(r.taxable_amount for r in self._item_rows))))
         gst_amount = _round2(float(_d(sum(r.gst_amount for r in self._item_rows))))
+        cgst_amount = _round2(float(_d(sum(r.cgst_amount for r in self._item_rows))))
+        sgst_amount = _round2(float(_d(sum(r.sgst_amount for r in self._item_rows))))
+        igst_amount = _round2(float(_d(sum(r.igst_amount for r in self._item_rows))))
         bill_discount = _safe_float(self.bill_discount_edit.text())
         dn = _safe_float(self.dn_edit.text())
         other = _safe_float(self.other_edit.text())
@@ -2834,6 +3065,8 @@ class _InvoiceDialog(QDialog):
                     invoice_date=invoice_date, invoice_net_amount=inv_net_amount,
                     bill_discount=bill_discount, due_date=due_date,
                     total_amount=total_amount, gst_amount=gst_amount,
+                    taxable_amount=taxable_amount, cgst_amount=cgst_amount,
+                    sgst_amount=sgst_amount, igst_amount=igst_amount,
                     debit_note_amount=dn, other_amount=other,
                     paid_amount=paid, round_off=round_off,
                     net_amount=net_amount, remarks=remarks,
@@ -2849,6 +3082,8 @@ class _InvoiceDialog(QDialog):
                     invoice_date=invoice_date, invoice_net_amount=inv_net_amount,
                     bill_discount=bill_discount, due_date=due_date,
                     total_amount=total_amount, gst_amount=gst_amount,
+                    taxable_amount=taxable_amount, cgst_amount=cgst_amount,
+                    sgst_amount=sgst_amount, igst_amount=igst_amount,
                     debit_note_amount=dn, other_amount=other,
                     paid_amount=paid, round_off=round_off,
                     net_amount=net_amount, remarks=remarks,

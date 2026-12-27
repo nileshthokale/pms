@@ -35,7 +35,7 @@ _DEFAULTS: dict[str, str] = {
     "shop_state_code": "27",
     "shop_licence": _DEFAULT_SHOP_LICENCE,
     "shop_jurisdiction": _DEFAULT_SHOP_JURISDICTION,
-    "gst_on_free_qty": "1",
+    "gst_on_free_qty": "0",
 }
 
 _SHOP_KEY_ALIASES: dict[str, str] = {
@@ -278,8 +278,8 @@ class SettingsDAO:
 
     @staticmethod
     def is_gst_on_free_qty() -> bool:
-        val = SettingsDAO.get("gst_on_free_qty", "1").strip().lower()
-        return val not in ("0", "false", "no", "off")
+        val = SettingsDAO.get("gst_on_free_qty", "0").strip().lower()
+        return val in ("1", "true", "yes", "on")
 
     @staticmethod
     def set_gst_on_free_qty(enabled: bool) -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from database.connection import get_connection
 from database.account_roles import resolve_account_group_id
+from database.tax_structures import normalize_gstin
 
 
 class SupplierDAO:
@@ -11,7 +12,7 @@ class SupplierDAO:
         conn = get_connection()
         try:
             rows = conn.execute(
-                """SELECT s.*, al.ledger_name
+                """SELECT s.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
                    FROM suppliers s
                    LEFT JOIN account_ledgers al ON al.id = s.ledger_id
                    ORDER BY s.supplier_name"""
@@ -25,7 +26,7 @@ class SupplierDAO:
         conn = get_connection()
         try:
             row = conn.execute(
-                """SELECT s.*, al.ledger_name
+                """SELECT s.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
                    FROM suppliers s
                    LEFT JOIN account_ledgers al ON al.id = s.ledger_id
                    WHERE s.id = ?""",
@@ -96,11 +97,14 @@ class SupplierDAO:
         credit_period: int = 0,
         vat_tin: str = "",
         opening_balance: float = 0.0,
+        gstin: str = "",
     ) -> int:
         """Insert a new supplier and automatically create + link an Account Ledger.
 
         Returns the new supplier id.
         """
+        norm_gstin = normalize_gstin(gstin)
+        tax_ref = norm_gstin or sales_tax_no or vat_tin or vat_or_tin
         conn = get_connection()
         try:
             cur = conn.cursor()
@@ -109,12 +113,12 @@ class SupplierDAO:
             # 1. Create the supplier
             cur.execute(
                 """INSERT INTO suppliers (
-                    supplier_name, sales_tax_no, vat_or_tin, city,
+                    supplier_name, sales_tax_no, vat_or_tin, gstin, city,
                     contact_person, contact_no, address, state,
                     discount, credit_limit, credit_period, vat_tin, opening_balance
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    supplier_name, sales_tax_no, vat_or_tin, city,
+                    supplier_name, sales_tax_no, vat_or_tin, norm_gstin, city,
                     contact_person, contact_no, address, state,
                     discount, credit_limit, credit_period, vat_tin, opening_balance,
                 ),
@@ -148,12 +152,13 @@ class SupplierDAO:
                     """INSERT INTO account_ledgers
                         (ledger_name, account_group, account_group_id, opening_balance,
                          opening_balance_type, credit_limit, credit_period,
-                         address, city, state, contact_person, contact_no)
-                    VALUES (?, 'Sundry Creditors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                         address, city, state, contact_person, contact_no, tax_no)
+                    VALUES (?, 'Sundry Creditors', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         ledger_name, gid, ob_amount, ob_type,
                         credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
+                        tax_ref,
                     ),
                 )
                 ledger_id = cur.lastrowid
@@ -188,11 +193,14 @@ class SupplierDAO:
         credit_period: int = 0,
         vat_tin: str = "",
         opening_balance: float = 0.0,
+        gstin: str = "",
     ) -> None:
         """Update supplier and sync the linked ledger name/details.
 
         Does NOT create a second ledger. If no ledger exists yet, creates one.
         """
+        norm_gstin = normalize_gstin(gstin)
+        tax_ref = norm_gstin or sales_tax_no or vat_tin or vat_or_tin
         conn = get_connection()
         try:
             cur = conn.cursor()
@@ -204,6 +212,7 @@ class SupplierDAO:
                     supplier_name = ?,
                     sales_tax_no = ?,
                     vat_or_tin = ?,
+                    gstin = ?,
                     city = ?,
                     contact_person = ?,
                     contact_no = ?,
@@ -216,7 +225,7 @@ class SupplierDAO:
                     opening_balance = ?
                 WHERE id = ?""",
                 (
-                    supplier_name, sales_tax_no, vat_or_tin, city,
+                    supplier_name, sales_tax_no, vat_or_tin, norm_gstin, city,
                     contact_person, contact_no, address, state,
                     discount, credit_limit, credit_period, vat_tin,
                     opening_balance,
@@ -278,7 +287,7 @@ class SupplierDAO:
                         new_ledger_name, resolved_gid, ob_amount, ob_type,
                         credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
-                        sales_tax_no,
+                        tax_ref,
                         ledger_id,
                     ),
                 )
@@ -299,7 +308,7 @@ class SupplierDAO:
                         ledger_name, gid, ob_amount, ob_type,
                         credit_limit, credit_period,
                         address, city, state, contact_person, contact_no,
-                        sales_tax_no,
+                        tax_ref,
                     ),
                 )
                 ledger_id = cur.lastrowid

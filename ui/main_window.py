@@ -325,6 +325,8 @@ class PharmacyMainWindow(QMainWindow):
             page = screens.AccountGroupMasterPage()
         elif menu_name == "Master" and item_name == "Financial Year":
             page = screens.FinancialYearPage()
+        elif menu_name == "Master" and item_name == "Shop & GST Settings":
+            page = screens.ShopSettingsPage()
         elif menu_name == "Purchase" and item_name in ("New Purchase", "Purchase History"):
             page = screens.PurchaseInvoicePage()
         elif menu_name == "Purchase" and item_name in ("Stock Adjustment", "Adjusted Stock"):

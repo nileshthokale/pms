@@ -83,11 +83,18 @@ from database.connection import get_connection
 from database.account_roles import (
     ROLE_BANK,
     ROLE_CASH,
+    ROLE_INPUT_CGST,
+    ROLE_INPUT_IGST,
+    ROLE_INPUT_SGST,
+    ROLE_OUTPUT_CGST,
+    ROLE_OUTPUT_IGST,
+    ROLE_OUTPUT_SGST,
     ROLE_PURCHASE,
     ROLE_PURCHASE_RETURN,
     ROLE_SALES,
     ROLE_SALES_RETURN,
 )
+from database.ledger_dao import LedgerDAO
 
 # ── Source identity ───────────────────────────────────────────────────
 SOURCE_CUSTOMER_RECEIPT = "CUSTOMER_RECEIPT"
@@ -718,6 +725,33 @@ class PostingEngine:
         ]
         return row_ids
 
+    # ── GST split extraction helper ───────────────────────────────────
+    @staticmethod
+    def _extract_gst_split(
+        row, doc_label: str
+    ) -> tuple[float, float, float, float]:
+        """Return ``(cgst, sgst, igst, gst_total)`` from a voucher header row.
+
+        When all three split columns are missing or NULL (legacy / pre-GST
+        rows), returns all zeros so legacy posting behaviour stays untouched.
+        """
+        keys = row.keys() if hasattr(row, "keys") else ()
+        cgst_raw = row["cgst_amount"] if "cgst_amount" in keys else None
+        sgst_raw = row["sgst_amount"] if "sgst_amount" in keys else None
+        igst_raw = row["igst_amount"] if "igst_amount" in keys else None
+        if cgst_raw is None and sgst_raw is None and igst_raw is None:
+            return 0.0, 0.0, 0.0, 0.0
+        cgst = round(cgst_raw or 0.0, 2)
+        sgst = round(sgst_raw or 0.0, 2)
+        igst = round(igst_raw or 0.0, 2)
+        if cgst < -_EPSILON or sgst < -_EPSILON or igst < -_EPSILON:
+            raise PostingError(
+                f"{doc_label}: negative GST amount not allowed "
+                f"(CGST={cgst}, SGST={sgst}, IGST={igst})."
+            )
+        gst_total = round(cgst + sgst + igst, 2)
+        return cgst, sgst, igst, gst_total
+
     # ── counter sale internals ───────────────────────────────────────
     def _post_counter_sale_cur(
         self, cur: sqlite3.Cursor, sale_id: int
@@ -747,6 +781,17 @@ class PostingEngine:
                 f"Sale {sale['bill_no']}: paid_amount cannot be negative "
                 f"(got {paid})."
             )
+
+        net_r = round(net, 2)
+        cgst, sgst, igst, gst_total = self._extract_gst_split(
+            sale, f"Sale {sale['bill_no']}"
+        )
+        if gst_total > net_r + _EPSILON:
+            raise PostingError(
+                f"Sale {sale['bill_no']}: total GST ({gst_total:.2f}) "
+                f"cannot exceed net_amount ({net_r:.2f})."
+            )
+        sales_credit = round(net_r - gst_total, 2)
 
         sales_ledger = cur.execute(
             "SELECT * FROM account_ledgers WHERE system_role = ?",
@@ -792,28 +837,45 @@ class PostingEngine:
                 "reference_id": sale_id,
                 "description": description,
             }
-            return [
-                self._insert_posting_row(
-                    cur,
-                    {
-                        **common,
-                        "ledger_id": cash_ledger["id"],
-                        "debit": round(net, 2),
-                        "credit": 0.0,
-                    },
-                ),
-                self._insert_posting_row(
-                    cur,
+            rows = [
+                {
+                    **common,
+                    "ledger_id": cash_ledger["id"],
+                    "debit": net_r,
+                    "credit": 0.0,
+                }
+            ]
+            if sales_credit > _EPSILON:
+                rows.append(
                     {
                         **common,
                         "ledger_id": sales_ledger["id"],
                         "debit": 0.0,
-                        "credit": round(net, 2),
-                    },
-                ),
-            ]
+                        "credit": sales_credit,
+                    }
+                )
+            if gst_total > _EPSILON:
+                LedgerDAO.ensure_gst_ledgers(cur=cur)
+                for g_amt, role in (
+                    (cgst, ROLE_OUTPUT_CGST),
+                    (sgst, ROLE_OUTPUT_SGST),
+                    (igst, ROLE_OUTPUT_IGST),
+                ):
+                    if g_amt > _EPSILON:
+                        gst_ledger_id = LedgerDAO.resolve_gst_ledger_id_cur(
+                            cur, role
+                        )
+                        rows.append(
+                            {
+                                **common,
+                                "ledger_id": gst_ledger_id,
+                                "debit": 0.0,
+                                "credit": g_amt,
+                            }
+                        )
+            return [self._insert_posting_row(cur, r) for r in rows]
 
-        # Customer-linked sale: NET posting with tender/receivable split.
+        # Customer-linked sale: tender/receivable debit, SALES (+ Output GST) credit.
         if not sale["customer_ledger_id"]:
             raise PostingError(
                 f"Sale {sale['bill_no']}: customer "
@@ -828,8 +890,8 @@ class PostingEngine:
                 f"{', '.join(SALE_TYPE_TO_ROLE)}."
             )
 
-        tender = round(min(paid, net), 2)
-        receivable = round(net - tender, 2)
+        tender = round(min(paid, net_r), 2)
+        receivable = round(net_r - tender, 2)
 
         if self._active_nets_cur(cur, SOURCE_COUNTER_SALE, sale_id):
             raise PostingError(
@@ -877,14 +939,34 @@ class PostingEngine:
                     "credit": 0.0,
                 }
             )
-        rows.append(
-            {
-                **common,
-                "ledger_id": sales_ledger["id"],
-                "debit": 0.0,
-                "credit": round(net, 2),
-            }
-        )
+        if sales_credit > _EPSILON:
+            rows.append(
+                {
+                    **common,
+                    "ledger_id": sales_ledger["id"],
+                    "debit": 0.0,
+                    "credit": sales_credit,
+                }
+            )
+        if gst_total > _EPSILON:
+            LedgerDAO.ensure_gst_ledgers(cur=cur)
+            for g_amt, g_role in (
+                (cgst, ROLE_OUTPUT_CGST),
+                (sgst, ROLE_OUTPUT_SGST),
+                (igst, ROLE_OUTPUT_IGST),
+            ):
+                if g_amt > _EPSILON:
+                    gst_ledger_id = LedgerDAO.resolve_gst_ledger_id_cur(
+                        cur, g_role
+                    )
+                    rows.append(
+                        {
+                            **common,
+                            "ledger_id": gst_ledger_id,
+                            "debit": 0.0,
+                            "credit": g_amt,
+                        }
+                    )
         return [self._insert_posting_row(cur, r) for r in rows]
 
     # ── purchase invoice internals ───────────────────────────────────
@@ -921,6 +1003,17 @@ class PostingEngine:
                 f"Invoice {invoice['voucher_no']}: paid_amount ({paid}) "
                 f"cannot exceed net_amount ({net})."
             )
+
+        net_r = round(net, 2)
+        cgst, sgst, igst, gst_total = self._extract_gst_split(
+            invoice, f"Invoice {invoice['voucher_no']}"
+        )
+        if gst_total > net_r + _EPSILON:
+            raise PostingError(
+                f"Invoice {invoice['voucher_no']}: total GST ({gst_total:.2f}) "
+                f"cannot exceed net_amount ({net_r:.2f})."
+            )
+        purchase_debit = round(net_r - gst_total, 2)
 
         if not invoice["supplier_ledger_id"]:
             raise PostingError(
@@ -975,15 +1068,37 @@ class PostingEngine:
 
         rows: list[dict] = []
 
-        # Debit: Purchase system ledger for full net_amount
-        rows.append(
-            {
-                **common,
-                "ledger_id": purchase_ledger["id"],
-                "debit": round(net, 2),
-                "credit": 0.0,
-            }
-        )
+        # Debit: Purchase system ledger for net_amount excluding GST
+        if purchase_debit > _EPSILON:
+            rows.append(
+                {
+                    **common,
+                    "ledger_id": purchase_ledger["id"],
+                    "debit": purchase_debit,
+                    "credit": 0.0,
+                }
+            )
+
+        # Debit: Input CGST / SGST / IGST when recorded GST split exists
+        if gst_total > _EPSILON:
+            LedgerDAO.ensure_gst_ledgers(cur=cur)
+            for g_amt, g_role in (
+                (cgst, ROLE_INPUT_CGST),
+                (sgst, ROLE_INPUT_SGST),
+                (igst, ROLE_INPUT_IGST),
+            ):
+                if g_amt > _EPSILON:
+                    gst_ledger_id = LedgerDAO.resolve_gst_ledger_id_cur(
+                        cur, g_role
+                    )
+                    rows.append(
+                        {
+                            **common,
+                            "ledger_id": gst_ledger_id,
+                            "debit": g_amt,
+                            "credit": 0.0,
+                        }
+                    )
 
         # Credit: Cash/Bank for paid_amount (if paid)
         tender = round(paid, 2)
@@ -1016,7 +1131,7 @@ class PostingEngine:
             )
 
         # Credit: Supplier ledger for the remaining amount
-        supplier_credit = round(net - paid, 2)
+        supplier_credit = round(net_r - tender, 2)
         if supplier_credit > _EPSILON:
             rows.append(
                 {
@@ -1051,6 +1166,17 @@ class PostingEngine:
         # that behaviour intact). No rows → no duplicate posting risk.
         if amount <= _EPSILON:
             return []
+
+        amt = round(amount, 2)
+        cgst, sgst, igst, gst_total = self._extract_gst_split(
+            note, f"Credit Note {note['voucher_no']}"
+        )
+        if gst_total > amt + _EPSILON:
+            raise PostingError(
+                f"Credit Note {note['voucher_no']}: total GST ({gst_total:.2f}) "
+                f"cannot exceed total_amount ({amt:.2f})."
+            )
+        sales_return_debit = round(amt - gst_total, 2)
 
         if not note["customer_id"]:
             raise PostingError(
@@ -1107,27 +1233,44 @@ class PostingEngine:
             "description": description,
         }
 
-        amt = round(amount, 2)
-        return [
-            self._insert_posting_row(
-                cur,
+        rows: list[dict] = []
+        if sales_return_debit > _EPSILON:
+            rows.append(
                 {
                     **common,
                     "ledger_id": sales_return_ledger["id"],
-                    "debit": amt,
+                    "debit": sales_return_debit,
                     "credit": 0.0,
-                },
-            ),
-            self._insert_posting_row(
-                cur,
-                {
-                    **common,
-                    "ledger_id": note["customer_ledger_id"],
-                    "debit": 0.0,
-                    "credit": amt,
-                },
-            ),
-        ]
+                }
+            )
+        if gst_total > _EPSILON:
+            LedgerDAO.ensure_gst_ledgers(cur=cur)
+            for g_amt, g_role in (
+                (cgst, ROLE_OUTPUT_CGST),
+                (sgst, ROLE_OUTPUT_SGST),
+                (igst, ROLE_OUTPUT_IGST),
+            ):
+                if g_amt > _EPSILON:
+                    gst_ledger_id = LedgerDAO.resolve_gst_ledger_id_cur(
+                        cur, g_role
+                    )
+                    rows.append(
+                        {
+                            **common,
+                            "ledger_id": gst_ledger_id,
+                            "debit": g_amt,
+                            "credit": 0.0,
+                        }
+                    )
+        rows.append(
+            {
+                **common,
+                "ledger_id": note["customer_ledger_id"],
+                "debit": 0.0,
+                "credit": amt,
+            }
+        )
+        return [self._insert_posting_row(cur, r) for r in rows]
 
     # ── debit note internals ────────────────────────────────────────
     def _post_debit_note_cur(
@@ -1151,6 +1294,17 @@ class PostingEngine:
         # that behaviour intact). No rows → no duplicate posting risk.
         if amount <= _EPSILON:
             return []
+
+        amt = round(amount, 2)
+        cgst, sgst, igst, gst_total = self._extract_gst_split(
+            note, f"Debit Note {note['voucher_no']}"
+        )
+        if gst_total > amt + _EPSILON:
+            raise PostingError(
+                f"Debit Note {note['voucher_no']}: total GST ({gst_total:.2f}) "
+                f"cannot exceed total_amount ({amt:.2f})."
+            )
+        purchase_return_credit = round(amt - gst_total, 2)
 
         if not note["supplier_id"]:
             raise PostingError(
@@ -1207,27 +1361,43 @@ class PostingEngine:
             "description": description,
         }
 
-        amt = round(amount, 2)
-        return [
-            self._insert_posting_row(
-                cur,
-                {
-                    **common,
-                    "ledger_id": note["supplier_ledger_id"],
-                    "debit": amt,
-                    "credit": 0.0,
-                },
-            ),
-            self._insert_posting_row(
-                cur,
+        rows: list[dict] = [
+            {
+                **common,
+                "ledger_id": note["supplier_ledger_id"],
+                "debit": amt,
+                "credit": 0.0,
+            }
+        ]
+        if purchase_return_credit > _EPSILON:
+            rows.append(
                 {
                     **common,
                     "ledger_id": purchase_return_ledger["id"],
                     "debit": 0.0,
-                    "credit": amt,
-                },
-            ),
-        ]
+                    "credit": purchase_return_credit,
+                }
+            )
+        if gst_total > _EPSILON:
+            LedgerDAO.ensure_gst_ledgers(cur=cur)
+            for g_amt, g_role in (
+                (cgst, ROLE_INPUT_CGST),
+                (sgst, ROLE_INPUT_SGST),
+                (igst, ROLE_INPUT_IGST),
+            ):
+                if g_amt > _EPSILON:
+                    gst_ledger_id = LedgerDAO.resolve_gst_ledger_id_cur(
+                        cur, g_role
+                    )
+                    rows.append(
+                        {
+                            **common,
+                            "ledger_id": gst_ledger_id,
+                            "debit": 0.0,
+                            "credit": g_amt,
+                        }
+                    )
+        return [self._insert_posting_row(cur, r) for r in rows]
 
     # ── journal entry internals ─────────────────────────────────────
     def _post_journal_entry_cur(

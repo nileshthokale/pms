@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_HALF_UP
+
 from database.connection import get_connection
 from database.accounting_posting import (
     PostingError,
@@ -7,6 +9,58 @@ from database.accounting_posting import (
     posting_engine,
 )
 from database import auth
+from database.settings_dao import SettingsDAO
+from database.tax_structures import extract_gstin_state_code, is_inter_state
+
+
+def _resolve_purchase_inter_state(cur, supplier_id: int | None) -> bool:
+    """Determine if a purchase from *supplier_id* is inter-state (IGST)."""
+    if not supplier_id:
+        return False
+    row = cur.execute(
+        """
+        SELECT s.state, s.gstin, s.sales_tax_no, s.vat_tin, s.vat_or_tin,
+               COALESCE(al.tax_no, '') AS ledger_tax_no
+        FROM suppliers s
+        LEFT JOIN account_ledgers al ON al.id = s.ledger_id
+        WHERE s.id = ?
+        """,
+        (supplier_id,),
+    ).fetchone()
+    if not row:
+        return False
+    party_gstin = ""
+    for cand in (
+        row["gstin"],
+        row["sales_tax_no"],
+        row["vat_tin"],
+        row["vat_or_tin"],
+        row["ledger_tax_no"],
+    ):
+        if extract_gstin_state_code(cand):
+            party_gstin = str(cand).strip()
+            break
+    shop = SettingsDAO.get_shop_profile()
+    return is_inter_state(
+        party_state=row["state"] or "",
+        party_gstin=party_gstin,
+        shop_state=shop.get("shop_state", "MAHARASHTRA"),
+        shop_gstin=shop.get("shop_gstin", ""),
+    )
+
+
+def _split_purchase_gst(gst_amount: float, inter_state: bool) -> tuple[float, float, float]:
+    """Split line or header GST amount into (cgst, sgst, igst), adjusting 1 paisa in SGST."""
+    gst_dec = Decimal(str(float(gst_amount or 0.0))).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    if gst_dec <= Decimal("0"):
+        return (0.0, 0.0, 0.0)
+    if inter_state:
+        return (0.0, 0.0, float(gst_dec))
+    cgst = (gst_dec / Decimal("2")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    sgst = (gst_dec - cgst).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return (float(cgst), float(sgst), 0.0)
 
 
 def _require_delete_permission(actor: dict | None) -> None:
@@ -133,9 +187,14 @@ class PurchaseDAO:
         try:
             cur = conn.execute(
                 """
-                SELECT pi.*, s.supplier_name
+                SELECT pi.*, s.supplier_name,
+                       COALESCE(s.gstin, '') AS supplier_gstin,
+                       COALESCE(s.state, '') AS supplier_state,
+                       COALESCE(s.sales_tax_no, '') AS supplier_sales_tax_no,
+                       COALESCE(al.tax_no, '') AS supplier_ledger_tax_no
                 FROM purchase_invoices pi
                 LEFT JOIN suppliers s ON s.id = pi.supplier_id
+                LEFT JOIN account_ledgers al ON al.id = s.ledger_id
                 WHERE pi.id = ?
                 """,
                 (invoice_id,),
@@ -185,7 +244,12 @@ class PurchaseDAO:
                        debit_note_amount: float, other_amount: float,
                        paid_amount: float, round_off: float, net_amount: float,
                        remarks: str, items: list[dict],
-                       settlements: list[dict] | None = None) -> int:
+                       settlements: list[dict] | None = None,
+                       taxable_amount: float | None = None,
+                       cgst_amount: float | None = None,
+                       sgst_amount: float | None = None,
+                       igst_amount: float | None = None,
+                       record_gst_split: bool = True) -> int:
         """Insert invoice + items + stock in a single transaction.
 
         Each dict in *items* must contain at least: item_id, batch_no,
@@ -200,21 +264,87 @@ class PurchaseDAO:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
 
+            inter_state = _resolve_purchase_inter_state(cur, supplier_id) if record_gst_split else False
+
+            prepared_splits: list[tuple[float | None, float | None, float | None]] = []
+            sum_cgst = 0.0
+            sum_sgst = 0.0
+            sum_igst = 0.0
+            sum_line_taxable = 0.0
+            for item in items:
+                line_tax_base = float(
+                    item.get("taxable_amount")
+                    if item.get("taxable_amount") is not None
+                    else item.get("amount", 0.0) or 0.0
+                )
+                sum_line_taxable += line_tax_base
+                if record_gst_split:
+                    if (
+                        item.get("cgst_amount") is not None
+                        or item.get("sgst_amount") is not None
+                        or item.get("igst_amount") is not None
+                    ):
+                        l_cgst = round(float(item.get("cgst_amount") or 0.0), 2)
+                        l_sgst = round(float(item.get("sgst_amount") or 0.0), 2)
+                        l_igst = round(float(item.get("igst_amount") or 0.0), 2)
+                    else:
+                        l_cgst, l_sgst, l_igst = _split_purchase_gst(
+                            float(item.get("gst_amount") or 0.0),
+                            inter_state,
+                        )
+                    prepared_splits.append((l_cgst, l_sgst, l_igst))
+                    sum_cgst += l_cgst
+                    sum_sgst += l_sgst
+                    sum_igst += l_igst
+                else:
+                    prepared_splits.append((None, None, None))
+
+            if record_gst_split:
+                if taxable_amount is not None:
+                    hdr_taxable = round(float(taxable_amount), 2)
+                elif items:
+                    hdr_taxable = round(sum_line_taxable, 2)
+                else:
+                    hdr_taxable = round(float(total_amount or 0.0), 2)
+                if (
+                    cgst_amount is not None
+                    or sgst_amount is not None
+                    or igst_amount is not None
+                ):
+                    hdr_cgst = round(float(cgst_amount or 0.0), 2)
+                    hdr_sgst = round(float(sgst_amount or 0.0), 2)
+                    hdr_igst = round(float(igst_amount or 0.0), 2)
+                elif items:
+                    hdr_cgst = round(sum_cgst, 2)
+                    hdr_sgst = round(sum_sgst, 2)
+                    hdr_igst = round(sum_igst, 2)
+                else:
+                    hdr_cgst, hdr_sgst, hdr_igst = _split_purchase_gst(
+                        float(gst_amount or 0.0), inter_state
+                    )
+            else:
+                hdr_taxable = taxable_amount
+                hdr_cgst = cgst_amount
+                hdr_sgst = sgst_amount
+                hdr_igst = igst_amount
+
             def _do_insert(cand_vno: str) -> int:
                 cur.execute(
                     """
                     INSERT INTO purchase_invoices (
                         voucher_no, voucher_date, voucher_time, purchase_type,
                         supplier_id, invoice_no, invoice_date, invoice_net_amount,
-                        bill_discount, due_date, total_amount, gst_amount,
+                        bill_discount, due_date, total_amount, taxable_amount,
+                        cgst_amount, sgst_amount, igst_amount, gst_amount,
                         debit_note_amount, other_amount, paid_amount, round_off,
                         net_amount, remarks
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cand_vno, voucher_date, voucher_time, purchase_type,
                         supplier_id, invoice_no, invoice_date, invoice_net_amount,
-                        bill_discount, due_date, total_amount, gst_amount,
+                        bill_discount, due_date, total_amount, hdr_taxable,
+                        hdr_cgst, hdr_sgst, hdr_igst, gst_amount,
                         debit_note_amount, other_amount, paid_amount, round_off,
                         net_amount, remarks,
                     ),
@@ -230,21 +360,22 @@ class PurchaseDAO:
                 column_name="voucher_no",
             )
 
-            for item in items:
+            for item, (l_cgst, l_sgst, l_igst) in zip(items, prepared_splits):
                 cur.execute(
                     """
                     INSERT INTO purchase_invoice_items (
                         purchase_invoice_id, item_id, pack_size, pay_qty,
                         free_qty, batch_no, expiry, rate, mrp, discount,
-                        gst_percent, gst_amount, amount, purchase_rate,
-                        net_rate, pp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        gst_percent, cgst_amount, sgst_amount, igst_amount,
+                        gst_amount, amount, purchase_rate, net_rate, pp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item.get("pack_size", ""),
                         item["pay_qty"], item["free_qty"], item["batch_no"],
                         item["expiry"], item["rate"], item["mrp"],
-                        item["discount"], item["gst_percent"], item["gst_amount"],
+                        item["discount"], item["gst_percent"],
+                        l_cgst, l_sgst, l_igst, item["gst_amount"],
                         item["amount"], item["purchase_rate"], item["net_rate"],
                         item["pp"],
                     ),
@@ -312,7 +443,12 @@ class PurchaseDAO:
                        paid_amount: float, round_off: float,
                        net_amount: float, remarks: str,
                        items: list[dict],
-                       settlements: list[dict] | None = None) -> None:
+                       settlements: list[dict] | None = None,
+                       taxable_amount: float | None = None,
+                       cgst_amount: float | None = None,
+                       sgst_amount: float | None = None,
+                       igst_amount: float | None = None,
+                       record_gst_split: bool = True) -> None:
         """Update invoice + replace items + adjust stock in a single transaction.
 
         Stock from old items is reversed; stock from new items is applied.
@@ -358,6 +494,70 @@ class PurchaseDAO:
                 (invoice_id,),
             )
 
+            inter_state = _resolve_purchase_inter_state(cur, supplier_id) if record_gst_split else False
+
+            prepared_splits: list[tuple[float | None, float | None, float | None]] = []
+            sum_cgst = 0.0
+            sum_sgst = 0.0
+            sum_igst = 0.0
+            sum_line_taxable = 0.0
+            for item in items:
+                line_tax_base = float(
+                    item.get("taxable_amount")
+                    if item.get("taxable_amount") is not None
+                    else item.get("amount", 0.0) or 0.0
+                )
+                sum_line_taxable += line_tax_base
+                if record_gst_split:
+                    if (
+                        item.get("cgst_amount") is not None
+                        or item.get("sgst_amount") is not None
+                        or item.get("igst_amount") is not None
+                    ):
+                        l_cgst = round(float(item.get("cgst_amount") or 0.0), 2)
+                        l_sgst = round(float(item.get("sgst_amount") or 0.0), 2)
+                        l_igst = round(float(item.get("igst_amount") or 0.0), 2)
+                    else:
+                        l_cgst, l_sgst, l_igst = _split_purchase_gst(
+                            float(item.get("gst_amount") or 0.0),
+                            inter_state,
+                        )
+                    prepared_splits.append((l_cgst, l_sgst, l_igst))
+                    sum_cgst += l_cgst
+                    sum_sgst += l_sgst
+                    sum_igst += l_igst
+                else:
+                    prepared_splits.append((None, None, None))
+
+            if record_gst_split:
+                if taxable_amount is not None:
+                    hdr_taxable = round(float(taxable_amount), 2)
+                elif items:
+                    hdr_taxable = round(sum_line_taxable, 2)
+                else:
+                    hdr_taxable = round(float(total_amount or 0.0), 2)
+                if (
+                    cgst_amount is not None
+                    or sgst_amount is not None
+                    or igst_amount is not None
+                ):
+                    hdr_cgst = round(float(cgst_amount or 0.0), 2)
+                    hdr_sgst = round(float(sgst_amount or 0.0), 2)
+                    hdr_igst = round(float(igst_amount or 0.0), 2)
+                elif items:
+                    hdr_cgst = round(sum_cgst, 2)
+                    hdr_sgst = round(sum_sgst, 2)
+                    hdr_igst = round(sum_igst, 2)
+                else:
+                    hdr_cgst, hdr_sgst, hdr_igst = _split_purchase_gst(
+                        float(gst_amount or 0.0), inter_state
+                    )
+            else:
+                hdr_taxable = taxable_amount
+                hdr_cgst = cgst_amount
+                hdr_sgst = sgst_amount
+                hdr_igst = igst_amount
+
             # Update invoice header
             cur.execute(
                 """
@@ -366,6 +566,7 @@ class PurchaseDAO:
                     purchase_type = ?, supplier_id = ?, invoice_no = ?,
                     invoice_date = ?, invoice_net_amount = ?,
                     bill_discount = ?, due_date = ?, total_amount = ?,
+                    taxable_amount = ?, cgst_amount = ?, sgst_amount = ?, igst_amount = ?,
                     gst_amount = ?, debit_note_amount = ?, other_amount = ?,
                     paid_amount = ?, round_off = ?, net_amount = ?, remarks = ?
                 WHERE id = ?
@@ -373,28 +574,30 @@ class PurchaseDAO:
                 (
                     voucher_no, voucher_date, voucher_time, purchase_type,
                     supplier_id, invoice_no, invoice_date, invoice_net_amount,
-                    bill_discount, due_date, total_amount, gst_amount,
-                    debit_note_amount, other_amount, paid_amount, round_off,
-                    net_amount, remarks, invoice_id,
+                    bill_discount, due_date, total_amount, hdr_taxable,
+                    hdr_cgst, hdr_sgst, hdr_igst,
+                    gst_amount, debit_note_amount, other_amount, paid_amount,
+                    round_off, net_amount, remarks, invoice_id,
                 ),
             )
 
             # Insert new items + apply stock
-            for item in items:
+            for item, (l_cgst, l_sgst, l_igst) in zip(items, prepared_splits):
                 cur.execute(
                     """
                     INSERT INTO purchase_invoice_items (
                         purchase_invoice_id, item_id, pack_size, pay_qty,
                         free_qty, batch_no, expiry, rate, mrp, discount,
-                        gst_percent, gst_amount, amount, purchase_rate,
-                        net_rate, pp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        gst_percent, cgst_amount, sgst_amount, igst_amount,
+                        gst_amount, amount, purchase_rate, net_rate, pp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item.get("pack_size", ""),
                         item["pay_qty"], item["free_qty"], item["batch_no"],
                         item["expiry"], item["rate"], item["mrp"],
-                        item["discount"], item["gst_percent"], item["gst_amount"],
+                        item["discount"], item["gst_percent"],
+                        l_cgst, l_sgst, l_igst, item["gst_amount"],
                         item["amount"], item["purchase_rate"], item["net_rate"],
                         item["pp"],
                     ),

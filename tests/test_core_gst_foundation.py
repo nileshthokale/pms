@@ -192,7 +192,7 @@ class TestSchemaAndSettingsDAO(unittest.TestCase):
         self.assertEqual(prof["shop_state"], "MAHARASHTRA")
         self.assertEqual(prof["shop_state_code"], "27")
         self.assertEqual(prof["shop_gstin"], "")
-        self.assertTrue(SettingsDAO.is_gst_on_free_qty())
+        self.assertFalse(SettingsDAO.is_gst_on_free_qty())
         self.assertEqual(SettingsDAO.get_all(), {})
 
         init_database()
@@ -210,10 +210,10 @@ class TestSchemaAndSettingsDAO(unittest.TestCase):
         self.assertEqual(prof2["shop_state_code"], "27")
         self.assertEqual(prof2["shop_phone"], "9876543210")
 
-        SettingsDAO.set_gst_on_free_qty(False)
-        self.assertFalse(SettingsDAO.is_gst_on_free_qty())
         SettingsDAO.set_gst_on_free_qty(True)
         self.assertTrue(SettingsDAO.is_gst_on_free_qty())
+        SettingsDAO.set_gst_on_free_qty(False)
+        self.assertFalse(SettingsDAO.is_gst_on_free_qty())
 
     def test_schema_upgrade_from_legacy_tables_and_inline_bill_unique(self):
         # Build a minimal legacy schema without app_settings, gstin, GST cols,

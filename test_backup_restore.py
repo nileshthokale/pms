@@ -384,7 +384,11 @@ class TestBackupCreation(_BaseTest):
             "SELECT reference_type, debit, credit FROM ledger_transactions "
             "WHERE reference_type = 'PURCHASE_INVOICE'",
         )
-        self.assertEqual(len(txns), 2)
+        # Purchase of 10*40 @ 5% GST posts 4 rows: Purchase debit, Input CGST debit,
+        # Input SGST debit, and Supplier credit (Dr == Cr == 420.00).
+        self.assertEqual(len(txns), 4)
+        self.assertAlmostEqual(sum(r["debit"] for r in txns), 420.0, places=2)
+        self.assertAlmostEqual(sum(r["credit"] for r in txns), 420.0, places=2)
 
     def test_13_journal_preserved(self):
         cash = LedgerDAO.get_by_system_role("CASH")

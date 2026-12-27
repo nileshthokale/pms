@@ -134,6 +134,7 @@ MENUS = {
         "Account Group",
         "Import Data",
         "Financial Year",
+        "Shop & GST Settings",
         "Category Master",
         "User Master",
         "Backup & Restore",

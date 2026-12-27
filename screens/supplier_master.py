@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from database.tax_structures import normalize_gstin, extract_gstin_state_code, GST_STATE_CODES
 from database.supplier_dao import SupplierDAO
 
 from ui.theme import palette
@@ -35,8 +36,16 @@ _ERROR = "#c0392b"
 class _SupplierDialog(QDialog):
     """Modal dialog for adding or editing a supplier."""
 
-    def __init__(self, parent: QWidget | None = None, *, supplier: dict | None = None):
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        supplier: dict | None = None,
+        supplier_id: int | None = None,
+    ):
         super().__init__(parent)
+        if supplier is None and supplier_id is not None:
+            supplier = SupplierDAO.get_by_id(supplier_id)
         self._supplier = supplier
         self._saved = False
 
@@ -106,9 +115,16 @@ class _SupplierDialog(QDialog):
         form.addRow("City:", self._city_edit)
 
         self._state_edit = QLineEdit()
-        self._state_edit.setPlaceholderText("Enter state")
+        self._state_edit.setPlaceholderText("Enter state (e.g. MAHARASHTRA)")
         self._state_edit.setMinimumWidth(220)
         form.addRow("State:", self._state_edit)
+
+        self._gstin_edit = QLineEdit()
+        self._gstin_edit.setPlaceholderText("15-char GSTIN (optional)")
+        self._gstin_edit.setMaxLength(25)
+        self._gstin_edit.setFixedWidth(210)
+        self._gstin_edit.textChanged.connect(self._on_gstin_text_changed)
+        form.addRow("GSTIN:", self._gstin_edit)
 
         self._contact_person_edit = QLineEdit()
         self._contact_person_edit.setPlaceholderText("Enter contact person")
@@ -148,6 +164,7 @@ class _SupplierDialog(QDialog):
             self._address_edit.setText(supplier.get("address", ""))
             self._city_edit.setText(supplier.get("city", ""))
             self._state_edit.setText(supplier.get("state", ""))
+            self._gstin_edit.setText(supplier.get("gstin", ""))
             self._contact_person_edit.setText(supplier.get("contact_person", ""))
             self._contact_no_edit.setText(supplier.get("contact_no", ""))
             self._vat_tin_edit.setText(supplier.get("vat_tin", ""))
@@ -205,6 +222,7 @@ class _SupplierDialog(QDialog):
                 self._address_edit,
                 self._city_edit,
                 self._state_edit,
+                self._gstin_edit,
                 self._contact_person_edit,
                 self._contact_no_edit,
                 self._vat_tin_edit,
@@ -215,6 +233,11 @@ class _SupplierDialog(QDialog):
         )
 
         main_layout.addLayout(btn_layout)
+
+    def _on_gstin_text_changed(self, text: str):
+        code = extract_gstin_state_code(text)
+        if code and code in GST_STATE_CODES and not self._state_edit.text().strip():
+            self._state_edit.setText(GST_STATE_CODES[code])
 
     def _safe_float(self, text: str, default: float = 0.0) -> float:
         try:
@@ -247,10 +270,21 @@ class _SupplierDialog(QDialog):
             QMessageBox.warning(self, "Validation", "Discount must be between 0% and 100%.")
             return
 
+        gstin_val = normalize_gstin(self._gstin_edit.text())
+        if gstin_val:
+            if len(gstin_val) != 15 or not extract_gstin_state_code(gstin_val):
+                QMessageBox.warning(
+                    self,
+                    "Validation",
+                    "GSTIN must be 15 characters starting with a valid 2-digit state code.",
+                )
+                return
+
         kwargs = {
             "supplier_name": name,
             "sales_tax_no": self._sales_tax_no_edit.text().strip(),
             "vat_or_tin": "",
+            "gstin": gstin_val,
             "city": self._city_edit.text().strip(),
             "contact_person": self._contact_person_edit.text().strip(),
             "contact_no": self._contact_no_edit.text().strip(),
@@ -330,9 +364,10 @@ class SupplierMasterPage(QWidget):
 
         # -- Table --
         self._table = QTableWidget()
-        self._table.setColumnCount(8)
+        self._table.setColumnCount(10)
         self._table.setHorizontalHeaderLabels([
-            "ID", "Supplier Name", "Sales Tax No", "VAT/TIN", "City", "Contact Person", "Contact No", "Ledger"
+            "ID", "Supplier Name", "GSTIN", "State", "Sales Tax No",
+            "VAT/TIN", "City", "Contact Person", "Contact No", "Ledger"
         ])
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -346,11 +381,8 @@ class SupplierMasterPage(QWidget):
         header_view.setStretchLastSection(True)
         header_view.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header_view.setSectionResizeMode(1, QHeaderView.Stretch)
-        header_view.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header_view.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        header_view.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        header_view.setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        header_view.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        for col_i in range(2, 9):
+            header_view.setSectionResizeMode(col_i, QHeaderView.ResizeToContents)
         header_view.setStyleSheet(
             f"QHeaderView::section {{"
             f"  background-color: {_SURFACE}; color: {_TEXT};"
@@ -379,12 +411,14 @@ class SupplierMasterPage(QWidget):
         for row, s in enumerate(suppliers):
             self._table.setItem(row, 0, QTableWidgetItem(str(s["id"])))
             self._table.setItem(row, 1, QTableWidgetItem(s["supplier_name"]))
-            self._table.setItem(row, 2, QTableWidgetItem(s.get("sales_tax_no", "")))
-            self._table.setItem(row, 3, QTableWidgetItem(s.get("vat_tin", "")))
-            self._table.setItem(row, 4, QTableWidgetItem(s.get("city", "")))
-            self._table.setItem(row, 5, QTableWidgetItem(s.get("contact_person", "")))
-            self._table.setItem(row, 6, QTableWidgetItem(s.get("contact_no", "")))
-            self._table.setItem(row, 7, QTableWidgetItem(s.get("ledger_name", "")))
+            self._table.setItem(row, 2, QTableWidgetItem(s.get("gstin", "") or ""))
+            self._table.setItem(row, 3, QTableWidgetItem(s.get("state", "") or ""))
+            self._table.setItem(row, 4, QTableWidgetItem(s.get("sales_tax_no", "")))
+            self._table.setItem(row, 5, QTableWidgetItem(s.get("vat_tin", "")))
+            self._table.setItem(row, 6, QTableWidgetItem(s.get("city", "")))
+            self._table.setItem(row, 7, QTableWidgetItem(s.get("contact_person", "")))
+            self._table.setItem(row, 8, QTableWidgetItem(s.get("contact_no", "")))
+            self._table.setItem(row, 9, QTableWidgetItem(s.get("ledger_name", "")))
 
     def _selected_supplier(self) -> dict | None:
         rows = self._table.selectionModel().selectedRows()
