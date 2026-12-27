@@ -1067,102 +1067,106 @@ class _ItemDialog(QDialog):
 
 
 class ItemMasterPage(QWidget):
-    """Item Master screen with search bar, table list, New and Edit buttons."""
+    """Item Master screen with search bar, empty-tax filter, and bulk tax assignment."""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setStyleSheet(f"background-color: {_DARK_BG};")
+        self._checked_item_ids: set[int] = set()
+        self._populating_table = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
         # -- Header bar --
-        header = QWidget()
-        header.setFixedHeight(56)
-        header.setStyleSheet(
-            f"background-color: {_SURFACE}; border-bottom: 1px solid {_BORDER};"
-        )
-        header_layout = QHBoxLayout(header)
+        self._header = QWidget()
+        self._header.setFixedHeight(56)
+        header_layout = QHBoxLayout(self._header)
         header_layout.setContentsMargins(16, 0, 16, 0)
 
-        title = QLabel("Item Master")
-        title.setStyleSheet(
-            f"color: {_TEXT}; font-size: 22px; font-weight: bold;"
-            f"background: transparent; font-family: 'Segoe UI';"
-        )
-        header_layout.addWidget(title)
+        self._title_label = QLabel("Item Master")
+        header_layout.addWidget(self._title_label)
         header_layout.addStretch()
 
-        new_btn = QPushButton("New")
-        new_btn.setFixedWidth(90)
-        new_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {_ACCENT}; color: white;"
-            f"  border: none; border-radius: 2px; padding: 8px 16px;"
-            f"  font-weight: bold; font-size: 15px; }}"
-            f"QPushButton:hover {{ background-color: {_ACCENT_HOVER}; }}"
-        )
-        new_btn.clicked.connect(self._on_new)
-        header_layout.addWidget(new_btn)
+        self._new_btn = QPushButton("New")
+        self._new_btn.setFixedWidth(90)
+        self._new_btn.clicked.connect(self._on_new)
+        header_layout.addWidget(self._new_btn)
 
-        edit_btn = QPushButton("Edit")
-        edit_btn.setFixedWidth(90)
-        edit_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {_BORDER}; color: {_TEXT};"
-            f"  border: none; border-radius: 2px; padding: 8px 16px;"
-            f"  font-size: 15px; }}"
-            f"QPushButton:hover {{ background-color: #7d93a8; }}"
-        )
-        edit_btn.clicked.connect(self._on_edit)
-        header_layout.addWidget(edit_btn)
+        self._edit_btn = QPushButton("Edit")
+        self._edit_btn.setFixedWidth(90)
+        self._edit_btn.clicked.connect(self._on_edit)
+        header_layout.addWidget(self._edit_btn)
 
-        root.addWidget(header)
+        root.addWidget(self._header)
 
-        # -- Search bar --
-        search_bar = QWidget()
-        search_bar.setFixedHeight(48)
-        search_bar.setStyleSheet(
-            f"background-color: {_SURFACE}; border-bottom: 1px solid {_BORDER};"
-        )
-        search_layout = QHBoxLayout(search_bar)
+        # -- Search & Empty Tax Filter bar --
+        self._search_bar = QWidget()
+        self._search_bar.setFixedHeight(48)
+        search_layout = QHBoxLayout(self._search_bar)
         search_layout.setContentsMargins(16, 0, 16, 0)
+        search_layout.setSpacing(10)
 
-        search_label = QLabel("Item Name:")
-        search_label.setStyleSheet(
-            f"color: {_TEXT}; font-size: 15px;"
-            f"background: transparent; font-family: 'Segoe UI';"
-        )
-        search_layout.addWidget(search_label)
+        self._search_label = QLabel("Item Name:")
+        search_layout.addWidget(self._search_label)
 
         self._search_edit = QLineEdit()
         self._search_edit.setPlaceholderText("Enter item name to search")
-        self._search_edit.setFixedWidth(300)
-        self._search_edit.setStyleSheet(
-            f"QLineEdit {{"
-            f"  background-color: {_DARK_BG}; color: {_TEXT};"
-            f"  border: 1px solid {_BORDER}; border-radius: 2px;"
-            f"  padding: 6px 10px; font-size: 15px;"
-            f"  font-family: 'Segoe UI';"
-            f"}}"
-            f"QLineEdit:focus {{ border: 1px solid {_ACCENT}; }}"
-        )
+        self._search_edit.setFixedWidth(280)
         self._search_edit.returnPressed.connect(self._on_search)
         search_layout.addWidget(self._search_edit)
 
-        search_btn = QPushButton("Search")
-        search_btn.setFixedWidth(90)
-        search_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {_ACCENT}; color: white;"
-            f"  border: none; border-radius: 2px; padding: 6px 16px;"
-            f"  font-weight: bold; font-size: 15px; }}"
-            f"QPushButton:hover {{ background-color: {_ACCENT_HOVER}; }}"
+        self._search_btn = QPushButton("Search")
+        self._search_btn.setFixedWidth(90)
+        self._search_btn.clicked.connect(self._on_search)
+        search_layout.addWidget(self._search_btn)
+
+        self._empty_tax_btn = QPushButton("Empty Tax Items (0)")
+        self._empty_tax_btn.setCheckable(True)
+        self._empty_tax_btn.setToolTip(
+            "Show only items with empty or unmapped GST tax structures"
         )
-        search_btn.clicked.connect(self._on_search)
-        search_layout.addWidget(search_btn)
+        self._empty_tax_btn.toggled.connect(self._on_empty_tax_toggled)
+        search_layout.addWidget(self._empty_tax_btn)
 
         search_layout.addStretch()
+        root.addWidget(self._search_bar)
 
-        root.addWidget(search_bar)
+        # -- Bulk Tax Assignment bar --
+        self._bulk_bar = QWidget()
+        self._bulk_bar.setFixedHeight(48)
+        bulk_layout = QHBoxLayout(self._bulk_bar)
+        bulk_layout.setContentsMargins(16, 0, 16, 0)
+        bulk_layout.setSpacing(10)
+
+        self._select_all_btn = QPushButton("Select All")
+        self._select_all_btn.clicked.connect(self._on_select_all)
+        bulk_layout.addWidget(self._select_all_btn)
+
+        self._clear_sel_btn = QPushButton("Clear Selection")
+        self._clear_sel_btn.clicked.connect(self._on_clear_selection)
+        bulk_layout.addWidget(self._clear_sel_btn)
+
+        self._selected_count_lbl = QLabel("0 selected")
+        bulk_layout.addWidget(self._selected_count_lbl)
+
+        bulk_layout.addStretch()
+
+        self._bulk_tax_label = QLabel("Bulk Assign Tax:")
+        bulk_layout.addWidget(self._bulk_tax_label)
+
+        self._bulk_tax_combo = QComboBox()
+        self._bulk_tax_combo.setMinimumWidth(270)
+        self._bulk_tax_combo.addItem("-- Select GST Rate --", None)
+        for text, value in GST_TAX_STRUCTURES:
+            self._bulk_tax_combo.addItem(text, value)
+        bulk_layout.addWidget(self._bulk_tax_combo)
+
+        self._assign_tax_btn = QPushButton("Assign Tax")
+        self._assign_tax_btn.clicked.connect(self._on_bulk_assign_tax)
+        bulk_layout.addWidget(self._assign_tax_btn)
+
+        root.addWidget(self._bulk_bar)
 
         # -- Table --
         self._table = QTableWidget()
@@ -1172,11 +1176,12 @@ class ItemMasterPage(QWidget):
         ])
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self._table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self._table.verticalHeader().setVisible(False)
         self._table.setShowGrid(True)
         self._table.setAlternatingRowColors(False)
         self._table.setSortingEnabled(True)
+        self._table.itemChanged.connect(self._on_table_item_changed)
 
         header_view = self._table.horizontalHeader()
         header_view.setStretchLastSection(True)
@@ -1189,31 +1194,158 @@ class ItemMasterPage(QWidget):
         header_view.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         header_view.setSectionResizeMode(7, QHeaderView.ResizeToContents)
         header_view.setSectionResizeMode(8, QHeaderView.ResizeToContents)
-        header_view.setStyleSheet(
+
+        root.addWidget(self._table, 1)
+        self.refresh_theme()
+        self._refresh()
+
+    def refresh_theme(self, p: dict | None = None) -> None:
+        """Apply live Day/Night palette styles across all Item Master controls."""
+        p = p or palette()
+        bg = p["bg"]
+        surface = p["surface"]
+        surface_alt = p.get("surface_alt", bg)
+        border = p["border"]
+        accent = p["accent"]
+        accent_hover = p["accent_hover"]
+        text = p["text"]
+        selected = p.get("selected", surface)
+        grid = p.get("grid", border)
+
+        self.setStyleSheet(f"background-color: {bg};")
+        self._header.setStyleSheet(
+            f"background-color: {surface}; border-bottom: 1px solid {border};"
+        )
+        self._title_label.setStyleSheet(
+            f"color: {text}; font-size: 22px; font-weight: bold;"
+            f"background: transparent; font-family: 'Segoe UI';"
+        )
+
+        primary_btn_style = (
+            f"QPushButton {{ background-color: {accent}; color: white;"
+            f"  border: none; border-radius: 2px; padding: 7px 14px;"
+            f"  font-weight: bold; font-size: 15px; font-family: 'Segoe UI'; }}"
+            f"QPushButton:hover {{ background-color: {accent_hover}; }}"
+        )
+        secondary_btn_style = (
+            f"QPushButton {{ background-color: {surface_alt}; color: {text};"
+            f"  border: 1px solid {border}; border-radius: 2px; padding: 6px 14px;"
+            f"  font-size: 15px; font-family: 'Segoe UI'; }}"
+            f"QPushButton:hover {{ background-color: {selected}; }}"
+        )
+        toggle_btn_style = (
+            f"QPushButton {{ background-color: {bg}; color: {text};"
+            f"  border: 1px solid {border}; border-radius: 2px; padding: 6px 14px;"
+            f"  font-weight: bold; font-size: 15px; font-family: 'Segoe UI'; }}"
+            f"QPushButton:hover {{ background-color: {selected}; }}"
+            f"QPushButton:checked {{ background-color: {accent}; color: white;"
+            f"  border: 1px solid {accent_hover}; }}"
+            f"QPushButton:checked:hover {{ background-color: {accent_hover}; }}"
+        )
+        label_style = (
+            f"color: {text}; font-size: 15px;"
+            f"background: transparent; font-family: 'Segoe UI';"
+        )
+
+        self._new_btn.setStyleSheet(primary_btn_style)
+        self._edit_btn.setStyleSheet(secondary_btn_style)
+        self._search_bar.setStyleSheet(
+            f"background-color: {surface}; border-bottom: 1px solid {border};"
+        )
+        self._search_label.setStyleSheet(label_style)
+        self._search_edit.setStyleSheet(
+            f"QLineEdit {{"
+            f"  background-color: {bg}; color: {text};"
+            f"  border: 1px solid {border}; border-radius: 2px;"
+            f"  padding: 6px 10px; font-size: 15px;"
+            f"  font-family: 'Segoe UI';"
+            f"}}"
+            f"QLineEdit:focus {{ border: 1px solid {accent}; }}"
+        )
+        self._search_btn.setStyleSheet(primary_btn_style)
+        self._empty_tax_btn.setStyleSheet(toggle_btn_style)
+
+        self._bulk_bar.setStyleSheet(
+            f"background-color: {surface}; border-bottom: 1px solid {border};"
+        )
+        self._select_all_btn.setStyleSheet(secondary_btn_style)
+        self._clear_sel_btn.setStyleSheet(secondary_btn_style)
+        self._selected_count_lbl.setStyleSheet(
+            f"color: {text}; font-size: 15px; font-weight: bold;"
+            f"background: transparent; font-family: 'Segoe UI';"
+        )
+        self._bulk_tax_label.setStyleSheet(label_style)
+        self._bulk_tax_combo.setStyleSheet(
+            f"QComboBox {{"
+            f"  background-color: {bg}; color: {text};"
+            f"  border: 1px solid {border}; border-radius: 2px;"
+            f"  padding: 6px 8px; font-size: 15px; font-family: 'Segoe UI';"
+            f"}}"
+            f"QComboBox:hover {{ border: 1px solid {accent}; }}"
+            + combo_subcontrols(p, width=24)
+            + f"QComboBox QAbstractItemView {{"
+            f"  background-color: {bg}; color: {text};"
+            f"  border: 1px solid {border}; selection-background-color: {accent};"
+            f"  selection-color: white; font-size: 15px; font-family: 'Segoe UI';"
+            f"}}"
+        )
+        self._assign_tax_btn.setStyleSheet(primary_btn_style)
+
+        self._table.horizontalHeader().setStyleSheet(
             f"QHeaderView::section {{"
-            f"  background-color: {_SURFACE}; color: {_TEXT};"
-            f"  border: none; border-bottom: 2px solid {_ACCENT};"
+            f"  background-color: {surface}; color: {text};"
+            f"  border: none; border-bottom: 2px solid {accent};"
             f"  padding: 4px 8px; font-weight: bold; font-size: 15px;"
             f"  font-family: 'Segoe UI';"
             f"}}"
         )
         self._table.setStyleSheet(
             f"QTableWidget {{"
-            f"  background-color: {_DARK_BG}; color: {_TEXT};"
-            f"  border: 1px solid {_BORDER}; gridline-color: {_BORDER};"
+            f"  background-color: {bg}; color: {text};"
+            f"  border: 1px solid {border}; gridline-color: {grid};"
             f"  font-size: 15px; font-family: 'Segoe UI';"
-            f"  selection-background-color: {_ACCENT};"
+            f"  selection-background-color: {accent};"
             f"  selection-color: white;"
             f"}}"
             f"QTableWidget::item {{ padding: 2px 6px; }}"
         )
 
-        root.addWidget(self._table, 1)
-        self._refresh()
+    def _update_empty_tax_count(self) -> int:
+        count = ItemDAO.count_empty_tax_items()
+        self._empty_tax_btn.setText(f"Empty Tax Items ({count})")
+        return count
+
+    def _checked_item_ids_in_table(self) -> list[int]:
+        ids: list[int] = []
+        for row in range(self._table.rowCount()):
+            id_item = self._table.item(row, 0)
+            if id_item is not None and id_item.checkState() == Qt.Checked:
+                try:
+                    ids.append(int(id_item.text()))
+                except ValueError:
+                    pass
+        return ids
+
+    def _sync_checked_from_table(self) -> list[int]:
+        ids = self._checked_item_ids_in_table()
+        self._checked_item_ids = set(ids)
+        self._selected_count_lbl.setText(f"{len(ids)} selected")
+        return ids
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._populating_table or item is None or item.column() != 0:
+            return
+        self._sync_checked_from_table()
 
     def _refresh(self, items: list[dict] | None = None):
         if items is None:
-            items = ItemDAO.get_all()
+            if self._empty_tax_btn.isChecked():
+                items = ItemDAO.get_empty_tax_items()
+            else:
+                items = ItemDAO.get_all()
+        visible_ids = {int(it["id"]) for it in items if it.get("id") is not None}
+        self._checked_item_ids.intersection_update(visible_ids)
+
         table = self._table
         sorting_enabled = table.isSortingEnabled()
         header = table.horizontalHeader()
@@ -1229,6 +1361,7 @@ class ItemMasterPage(QWidget):
         # repainting or measuring ResizeToContents columns after every cell
         # while a full result set is populated. Restore the view settings once
         # the batch is complete.
+        self._populating_table = True
         table.setUpdatesEnabled(False)
         if sorting_enabled:
             table.setSortingEnabled(False)
@@ -1239,6 +1372,14 @@ class ItemMasterPage(QWidget):
             table.setRowCount(len(items))
             for row, item in enumerate(items):
                 id_item = QTableWidgetItem(str(item["id"]))
+                id_item.setFlags(
+                    Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable
+                )
+                id_item.setCheckState(
+                    Qt.Checked
+                    if item["id"] in self._checked_item_ids
+                    else Qt.Unchecked
+                )
                 if item.get("legacy_id"):
                     id_item.setToolTip(
                         f"Target Database ID: {item['id']}\nLegacy Source ID: {item['legacy_id']}"
@@ -1262,6 +1403,19 @@ class ItemMasterPage(QWidget):
                 if sort_column >= 0:
                     table.sortItems(sort_column, sort_order)
             table.setUpdatesEnabled(updates_enabled)
+            self._populating_table = False
+
+        self._sync_checked_from_table()
+        self._update_empty_tax_count()
+
+    def _reload_items(self) -> None:
+        search_text = self._search_edit.text().strip()
+        empty_only = self._empty_tax_btn.isChecked()
+        if not search_text and not empty_only:
+            self._refresh()
+        else:
+            items = ItemDAO.search(search_text, empty_tax_only=empty_only)
+            self._refresh(items)
 
     def _selected_item(self) -> dict | None:
         rows = self._table.selectionModel().selectedRows()
@@ -1277,7 +1431,7 @@ class ItemMasterPage(QWidget):
         dlg = _ItemDialog(self)
         dlg.exec()
         if dlg.was_saved:
-            self._refresh()
+            self._reload_items()
 
     def _on_edit(self):
         item = self._selected_item()
@@ -1295,15 +1449,80 @@ class ItemMasterPage(QWidget):
         dlg = _ItemDialog(self, item=full_item)
         dlg.exec()
         if dlg.was_saved:
-            self._refresh()
+            self._reload_items()
 
     def _on_search(self):
-        search_text = self._search_edit.text().strip()
-        if not search_text:
-            self._refresh()
-        else:
-            items = ItemDAO.search(search_text)
-            self._refresh(items)
+        self._reload_items()
+
+    def _on_empty_tax_toggled(self, _checked: bool):
+        self._reload_items()
+
+    def _set_all_visible_checked(self, checked: bool) -> None:
+        state = Qt.Checked if checked else Qt.Unchecked
+        self._populating_table = True
+        try:
+            for row in range(self._table.rowCount()):
+                id_item = self._table.item(row, 0)
+                if id_item is not None:
+                    id_item.setCheckState(state)
+        finally:
+            self._populating_table = False
+        self._sync_checked_from_table()
+
+    def _on_select_all(self):
+        self._set_all_visible_checked(True)
+
+    def _on_clear_selection(self):
+        self._set_all_visible_checked(False)
+
+    def _on_bulk_assign_tax(self):
+        checked_ids = self._checked_item_ids_in_table()
+        if not checked_ids:
+            QMessageBox.information(
+                self,
+                "Bulk Assign Tax",
+                "Please check one or more items before assigning a tax structure.",
+            )
+            return
+
+        tax_value = self._bulk_tax_combo.currentData()
+        if tax_value is None or str(tax_value).strip() not in VALID_TAX_VALUES:
+            QMessageBox.warning(
+                self,
+                "Bulk Assign Tax",
+                "Please select a GST tax structure from the dropdown first.",
+            )
+            return
+
+        tax_value_str = str(tax_value).strip()
+        tax_label = self._bulk_tax_combo.currentText()
+        reply = QMessageBox.question(
+            self,
+            "Confirm Bulk Tax Assignment",
+            f"Assign '{tax_label}' to {len(checked_ids)} selected item(s)?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        try:
+            updated = ItemDAO.bulk_update_tax_structure(checked_ids, tax_value_str)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Bulk Assign Tax",
+                f"Failed to update tax structure: {exc}",
+            )
+            return
+
+        self._checked_item_ids.difference_update(checked_ids)
+        self._reload_items()
+        QMessageBox.information(
+            self,
+            "Bulk Assign Tax",
+            f"Assigned '{tax_label}' to {updated} item(s).",
+        )
 
 
 ItemDialog = _ItemDialog
