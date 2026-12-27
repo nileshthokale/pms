@@ -4067,6 +4067,23 @@ class _ButtonEnterFilter(QObject):
         return super().eventFilter(watched, event)
 
 
+def safe_set_tab_order(first: QWidget | None, second: QWidget | None) -> bool:
+    """Call ``QWidget.setTabOrder`` only when both widgets share a window.
+
+    Avoids Qt's ``QWidget::setTabOrder: 'first' and 'second' must be in the
+    same window`` warnings during widget construction before layouts attach.
+    """
+    if first is None or second is None or first is second:
+        return False
+    try:
+        if first.window() is not second.window():
+            return False
+        QWidget.setTabOrder(first, second)
+        return True
+    except RuntimeError:
+        return False
+
+
 def setup_form_navigation(
     fields: list[QWidget],
     save_btn: QPushButton | None = None,
@@ -4093,13 +4110,26 @@ def setup_form_navigation(
     if not valid_fields:
         return
 
-    # Set explicit Tab order
-    for i in range(len(valid_fields) - 1):
-        QWidget.setTabOrder(valid_fields[i], valid_fields[i + 1])
+    # Set explicit Tab order; defer any pairs whose widgets are not yet
+    # attached to the same top-level window until after layout completes.
+    tab_pairs: list[tuple[QWidget, QWidget]] = [
+        (valid_fields[i], valid_fields[i + 1])
+        for i in range(len(valid_fields) - 1)
+    ]
     if save_btn is not None:
-        QWidget.setTabOrder(valid_fields[-1], save_btn)
+        tab_pairs.append((valid_fields[-1], save_btn))
         if cancel_btn is not None:
-            QWidget.setTabOrder(save_btn, cancel_btn)
+            tab_pairs.append((save_btn, cancel_btn))
+
+    deferred_pairs = [pair for pair in tab_pairs if not safe_set_tab_order(*pair)]
+    if deferred_pairs:
+        from PySide6.QtCore import QTimer
+
+        def _apply_deferred() -> None:
+            for a, b in deferred_pairs:
+                safe_set_tab_order(a, b)
+
+        QTimer.singleShot(0, _apply_deferred)
 
     # Wire ENTER navigation
     for i, widget in enumerate(valid_fields):
@@ -4140,7 +4170,7 @@ __all__ = [
     "FONT_FAMILY", "FONT_NAME", "CONTROL_HEIGHT", "ROW_HEIGHT", "HEADER_HEIGHT",
     "ActionButton", "PageHeader", "SummaryPanel", "StatusLabel",
     "FormSection", "FilterBar", "SearchBar", "ConstrainedComboBox",
-    "SearchableComboBox", "TableComboBox", "setup_form_navigation",
+    "SearchableComboBox", "TableComboBox", "safe_set_tab_order", "setup_form_navigation",
     "label_style", "title_style", "section_title_style", "edit_style",
     "combo_style", "date_style", "spin_style", "checkbox_style",
     "group_box_style", "btn_primary_style", "btn_secondary_style",
