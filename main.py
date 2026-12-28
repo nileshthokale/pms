@@ -142,6 +142,7 @@ def main():
     # The application starts maximized on a normal Windows desktop
     # (standard maximize: title bar and min/max/close controls stay).
     window.showMaximized()
+    window.prompt_initial_shop_settings_if_needed()
 
     sys.exit(app.exec())
 

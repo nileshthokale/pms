@@ -205,12 +205,12 @@ class A6TextTests(unittest.TestCase):
 
     def test_32_store_profile_declares_only_the_real_identity(self):
         profile = a6.store_profile()
-        # The counter's identity is configured, so every declared key carries a
-        # real value. Keys that were never supplied stay absent: an unset
-        # GSTIN or pharmacist name is never invented.
-        for key in ("name", "address", "jurisdiction", "licence"):
-            self.assertTrue(str(profile.get(key, "")).strip(), key)
-        for key in ("gstin", "pharmacist"):
+        # Without saved settings (fresh DB), store_profile falls back to the
+        # neutral placeholder name and never invents address, licence, jurisdiction,
+        # GSTIN, or pharmacist identity.
+        self.assertEqual(profile.get("name"), "YOUR MEDICAL NAME")
+        self.assertEqual(profile.get("address"), "")
+        for key in ("gstin", "pharmacist", "licence", "jurisdiction"):
             self.assertNotIn(key, profile, key)
 
     def test_33_business_identity_lives_only_in_store_profile(self):
@@ -365,8 +365,14 @@ class A6PdfTests(unittest.TestCase):
         conn.close()
 
     def test_47_configured_identity_is_printed_where_it_belongs(self):
-        data = self.bill("a6.pdf")
-        profile = a6.store_profile()
+        profile = {
+            "name": "SHREE SAMARTH MEDICAL AND GEN STORE",
+            "address": "GHORPADE HOSPITAL ,RAHURI",
+            "jurisdiction": "AHMEDNAGAR",
+            "licence": "20-MH-AHM-61069,21-MH-AHM-61070,20C-MH-AHM-61071",
+        }
+        with unittest.mock.patch.object(a6, "store_profile", lambda: profile):
+            data = self.bill("a6_configured.pdf")
         name = str(profile["name"]).encode()
         address = str(profile["address"]).encode()
         licence = str(profile["licence"]).encode()

@@ -45,6 +45,7 @@ from ui.crystal_report_viewer import BlockKind
 from screens.schedule_reports import (
     STORE_LINE_1,
     STORE_LINE_2,
+    _get_store_lines,
     ScheduleSalesDatewisePage,
     ScheduleSalesItemwisePage,
     ScheduleSalesAllItemsPage,
@@ -262,8 +263,9 @@ class TestScheduleReports(unittest.TestCase):
             page.generate_report()
             self.assertGreater(len(page._pages), 0)
             rep_page = page._pages[0]
-            self.assertEqual(rep_page.header.store_name, STORE_LINE_1)
-            self.assertEqual(rep_page.header.store_address, STORE_LINE_2)
+            exp_name, exp_addr = _get_store_lines()
+            self.assertEqual(rep_page.header.store_name, exp_name)
+            self.assertEqual(rep_page.header.store_address, exp_addr)
             self.assertIn("Sales Sheduled H1 Report for", rep_page.header.header_line_3)
 
             # Check that Grand Total row exists with qty 30

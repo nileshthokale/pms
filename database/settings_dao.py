@@ -5,12 +5,23 @@ GSTIN, state/code, and GST behavior flags travel atomically with backups and
 respect ``PHARMACY_DB`` test isolation. All reads degrade safely to defaults
 when called before ``init_database()`` or against a legacy database that lacks
 the ``app_settings`` table.
+
+Fresh databases start with blank shop identity fields and show
+``PLACEHOLDER_SHOP_NAME`` ("YOUR MEDICAL NAME") in runtime footers/prints/reports
+until configured. Pre-existing databases that already have sales records are
+seeded with their shop profile during ``init_database()``.
+
+``gst_on_free_qty`` defaults to ``"0"`` (GST calculated on Paid Qty only) to
+preserve existing shop billing history and baseline purchase GST behavior
+(4,550 of 4,570 free-qty purchase rows in historical records and commit
+006d95b calculate GST on Paid Qty only).
 """
 
 from __future__ import annotations
 
 import sqlite3
-from typing import Any
+import threading
+from typing import Any, Callable
 
 from database.connection import get_connection
 from database.tax_structures import (
@@ -21,20 +32,19 @@ from database.tax_structures import (
 
 _MISSING = object()
 
-_DEFAULT_SHOP_NAME = "SHREE SAMARTH MEDICAL AND GEN STORE"
-_DEFAULT_SHOP_ADDRESS = "GHORPADE HOSPITAL, RAHURI"
-_DEFAULT_SHOP_JURISDICTION = "AHMEDNAGAR"
-_DEFAULT_SHOP_LICENCE = "20-MH-AHM-61069,21-MH-AHM-61070,20C-MH-AHM-61071"
+PLACEHOLDER_SHOP_NAME = "YOUR MEDICAL NAME"
 
 _DEFAULTS: dict[str, str] = {
-    "shop_name": _DEFAULT_SHOP_NAME,
-    "shop_address": _DEFAULT_SHOP_ADDRESS,
+    "shop_name": "",
+    "shop_address": "",
     "shop_phone": "",
     "shop_gstin": "",
     "shop_state": "MAHARASHTRA",
     "shop_state_code": "27",
-    "shop_licence": _DEFAULT_SHOP_LICENCE,
-    "shop_jurisdiction": _DEFAULT_SHOP_JURISDICTION,
+    "shop_licence": "",
+    "shop_jurisdiction": "",
+    # Keep "0" (Paid Qty only) as default so existing shop purchase GST behavior
+    # does not change silently unless the owner explicitly switches to "1".
     "gst_on_free_qty": "0",
 }
 
@@ -59,6 +69,9 @@ _SHOP_KEY_ALIASES: dict[str, str] = {
     "jurisdiction": "shop_jurisdiction",
 }
 
+_LISTENER_LOCK = threading.RLock()
+_SHOP_PROFILE_LISTENERS: list[Callable[[], None]] = []
+
 
 def _ensure_table(conn: sqlite3.Connection) -> None:
     conn.execute(
@@ -76,8 +89,34 @@ def _is_missing_table_error(exc: sqlite3.OperationalError) -> bool:
     return "no such table" in str(exc).lower()
 
 
+def _notify_shop_profile_listeners() -> None:
+    with _LISTENER_LOCK:
+        listeners = list(_SHOP_PROFILE_LISTENERS)
+    for cb in listeners:
+        try:
+            cb()
+        except Exception:
+            pass
+
+
 class SettingsDAO:
     """Data access for ``app_settings`` key/value pairs and shop profile."""
+
+    @staticmethod
+    def register_shop_profile_listener(callback: Callable[[], None]) -> None:
+        """Register an in-process callback invoked when shop settings change."""
+        with _LISTENER_LOCK:
+            if callback not in _SHOP_PROFILE_LISTENERS:
+                _SHOP_PROFILE_LISTENERS.append(callback)
+
+    @staticmethod
+    def unregister_shop_profile_listener(callback: Callable[[], None]) -> None:
+        """Remove a previously registered shop settings change callback."""
+        with _LISTENER_LOCK:
+            try:
+                _SHOP_PROFILE_LISTENERS.remove(callback)
+            except ValueError:
+                pass
 
     @staticmethod
     def get(key: str, default: object = _MISSING) -> str:
@@ -112,34 +151,24 @@ class SettingsDAO:
         clean_val = "" if value is None else str(value)
         conn = get_connection()
         try:
+            sql = """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = CURRENT_TIMESTAMP
+            """
             try:
-                conn.execute(
-                    """
-                    INSERT INTO app_settings (key, value, updated_at)
-                    VALUES (?, ?, CURRENT_TIMESTAMP)
-                    ON CONFLICT(key) DO UPDATE SET
-                        value = excluded.value,
-                        updated_at = CURRENT_TIMESTAMP
-                    """,
-                    (clean_key, clean_val),
-                )
+                conn.execute(sql, (clean_key, clean_val))
             except sqlite3.OperationalError as exc:
                 if not _is_missing_table_error(exc):
                     raise
                 _ensure_table(conn)
-                conn.execute(
-                    """
-                    INSERT INTO app_settings (key, value, updated_at)
-                    VALUES (?, ?, CURRENT_TIMESTAMP)
-                    ON CONFLICT(key) DO UPDATE SET
-                        value = excluded.value,
-                        updated_at = CURRENT_TIMESTAMP
-                    """,
-                    (clean_key, clean_val),
-                )
+                conn.execute(sql, (clean_key, clean_val))
             conn.commit()
         finally:
             conn.close()
+        _notify_shop_profile_listeners()
 
     @staticmethod
     def get_all() -> dict[str, str]:
@@ -190,17 +219,19 @@ class SettingsDAO:
             conn.commit()
         finally:
             conn.close()
+        _notify_shop_profile_listeners()
 
     @staticmethod
     def get_shop_profile() -> dict[str, str]:
+        """Return stored shop profile (blank strings when unconfigured)."""
         stored = SettingsDAO.get_all()
-        name = (stored.get("shop_name") or "").strip() or _DEFAULTS["shop_name"]
-        address = (stored.get("shop_address") or "").strip() or _DEFAULTS["shop_address"]
+        name = (stored.get("shop_name") or "").strip()
+        address = (stored.get("shop_address") or "").strip()
         phone = (stored.get("shop_phone") or "").strip()
         gstin = normalize_gstin(stored.get("shop_gstin") or "")
         state = (
             stored["shop_state"].strip().upper()
-            if "shop_state" in stored
+            if "shop_state" in stored and stored["shop_state"].strip()
             else _DEFAULTS["shop_state"]
         )
         explicit_code = (stored.get("shop_state_code") or "").strip()
@@ -210,16 +241,8 @@ class SettingsDAO:
             or state_to_code(state)
             or (_DEFAULTS["shop_state_code"] if state == _DEFAULTS["shop_state"] else "")
         )
-        licence = (
-            stored["shop_licence"].strip()
-            if "shop_licence" in stored
-            else _DEFAULTS["shop_licence"]
-        )
-        jurisdiction = (
-            stored["shop_jurisdiction"].strip()
-            if "shop_jurisdiction" in stored
-            else _DEFAULTS["shop_jurisdiction"]
-        )
+        licence = (stored.get("shop_licence") or "").strip()
+        jurisdiction = (stored.get("shop_jurisdiction") or "").strip()
         return {
             "shop_name": name,
             "shop_address": address,
@@ -239,6 +262,35 @@ class SettingsDAO:
             "licence": licence,
             "jurisdiction": jurisdiction,
         }
+
+    @staticmethod
+    def get_display_shop_profile() -> dict[str, str]:
+        """Return display-ready shop profile using PLACEHOLDER_SHOP_NAME if blank."""
+        prof = SettingsDAO.get_shop_profile()
+        display_name = prof["shop_name"] or PLACEHOLDER_SHOP_NAME
+        prof["shop_name"] = display_name
+        prof["name"] = display_name
+        return prof
+
+    @staticmethod
+    def needs_initial_shop_setup() -> bool:
+        """True only on a fresh DB (no sales yet and no saved shop_name)."""
+        conn = get_connection()
+        try:
+            try:
+                name_row = conn.execute(
+                    "SELECT value FROM app_settings WHERE key = 'shop_name' LIMIT 1"
+                ).fetchone()
+                if name_row is not None and str(name_row["value"] or "").strip():
+                    return False
+                sales_row = conn.execute(
+                    "SELECT 1 FROM sales_invoices LIMIT 1"
+                ).fetchone()
+                return sales_row is None
+            except sqlite3.OperationalError:
+                return False
+        finally:
+            conn.close()
 
     @staticmethod
     def save_shop_profile(
@@ -278,7 +330,7 @@ class SettingsDAO:
 
     @staticmethod
     def is_gst_on_free_qty() -> bool:
-        val = SettingsDAO.get("gst_on_free_qty", "0").strip().lower()
+        val = SettingsDAO.get("gst_on_free_qty", _DEFAULTS["gst_on_free_qty"]).strip().lower()
         return val in ("1", "true", "yes", "on")
 
     @staticmethod

@@ -7614,6 +7614,7 @@ class CounterSalePage(QWidget):
         self._editing_invoice_id: int | None = None
         self._refresh_history()
         self._refresh_status_bar()
+        self._bind_shop_profile_listener()
         from PySide6.QtGui import QShortcut, QKeySequence
         QShortcut(QKeySequence("Alt+S"), self).activated.connect(self._on_alt_s_pressed)
         QShortcut(QKeySequence("Ctrl+B"), self).activated.connect(self._on_ctrl_b_pressed)
@@ -8505,12 +8506,47 @@ class CounterSalePage(QWidget):
                 f"font-family: {FONT_FAMILY};"
             )
 
-        self._license_badge = QLabel("Software Licenced to :SHREE SAMARTH MEDICAL AND GEN STORE,RAHURI")
+        self._license_badge = QLabel(self._format_license_badge_text())
         self._license_badge.setObjectName("SoftwareLicenseBadge")
         self._license_badge.setStyleSheet(badge_style)
         layout.addWidget(self._license_badge)
 
         return bar
+
+    @staticmethod
+    def _format_license_badge_text() -> str:
+        try:
+            from database.settings_dao import PLACEHOLDER_SHOP_NAME, SettingsDAO
+            prof = SettingsDAO.get_display_shop_profile()
+            name = str(prof.get("name") or PLACEHOLDER_SHOP_NAME).strip() or PLACEHOLDER_SHOP_NAME
+            addr = str(prof.get("address") or "").strip()
+        except Exception:
+            name = "YOUR MEDICAL NAME"
+            addr = ""
+        return f"Software Licenced to: {name}, {addr}" if addr else f"Software Licenced to: {name}"
+
+    def _bind_shop_profile_listener(self) -> None:
+        import weakref
+        from database.settings_dao import SettingsDAO
+
+        self_ref = weakref.ref(self)
+
+        def _on_profile_changed() -> None:
+            page = self_ref()
+            if page is not None:
+                page._refresh_license_badge()
+
+        self._shop_profile_cb = _on_profile_changed
+        SettingsDAO.register_shop_profile_listener(_on_profile_changed)
+
+        def _cleanup(*_args) -> None:
+            SettingsDAO.unregister_shop_profile_listener(_on_profile_changed)
+
+        self.destroyed.connect(_cleanup)
+
+    def _refresh_license_badge(self, *_args) -> None:
+        if hasattr(self, "_license_badge") and self._license_badge is not None:
+            self._license_badge.setText(self._format_license_badge_text())
 
     def _refresh_status_bar(self, *_args) -> None:
         if not hasattr(self, "_status_cnt_label"):
@@ -8929,6 +8965,7 @@ class CounterSalePage(QWidget):
                     f"background: transparent; font-family: {FONT_FAMILY};"
                 )
             if hasattr(self, "_license_badge") and self._license_badge is not None:
+                self._refresh_license_badge()
                 is_night = p.get("bg") == "#1a2530" or p.get("bg") != "#ffffff"
                 if is_night:
                     self._license_badge.setStyleSheet(

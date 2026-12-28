@@ -319,8 +319,8 @@ class ItemsAllStockPage(_BaseStockReportPage):
         store_name, store_addr = get_default_store_identity()
         today_str = date.today().strftime("%d/%m/%Y")
         header = ReportHeaderData(
-            store_name=store_name or "SHREE SAMARTH MEDICAL AND GEN STORE",
-            store_address=store_addr or "GHORPADE HOSPITAL, RAHURI",
+            store_name=store_name or "YOUR MEDICAL NAME",
+            store_address=store_addr or "",
             header_line_1=f"ITEM STOCK REPORT ON {today_str}",
             header_line_2="",
         )
@@ -487,8 +487,8 @@ class CompanywiseItemStockPage(_BaseStockReportPage):
 
         store_name, store_addr = get_default_store_identity()
         header = ReportHeaderData(
-            store_name=store_name or "SHREE SAMARTH MEDICAL AND GEN STORE",
-            store_address=store_addr or "GHORPADE HOSPITAL, RAHURI",
+            store_name=store_name or "YOUR MEDICAL NAME",
+            store_address=store_addr or "",
             header_line_1="Companywise Item Stock Report",
             header_line_2=f"Company : {company_name}",
         )
@@ -666,8 +666,8 @@ class ExpiredItemListPage(_BaseStockReportPage):
         store_name, store_addr = get_default_store_identity()
         today_str = date.today().strftime("%d/%m/%Y")
         header = ReportHeaderData(
-            store_name=store_name or "SHREE SAMARTH MEDICAL AND GEN STORE",
-            store_address=store_addr or "GHORPADE HOSPITAL, RAHURI",
+            store_name=store_name or "YOUR MEDICAL NAME",
+            store_address=store_addr or "",
             header_line_1=f"EXPIRED ITEM STOCK REPORT ON {today_str}",
             header_line_2="",
         )
@@ -825,8 +825,8 @@ class ItemListPage(_BaseStockReportPage):
         today_str = date.today().strftime("%d/%m/%Y")
         comp_text = f" | {self.cbo_company.currentText()}" if comp_id else ""
         header = ReportHeaderData(
-            store_name=store_name or "SHREE SAMARTH MEDICAL AND GEN STORE",
-            store_address=store_addr or "GHORPADE HOSPITAL, RAHURI",
+            store_name=store_name or "YOUR MEDICAL NAME",
+            store_address=store_addr or "",
             header_line_1=f"ITEM LIST REPORT ON {today_str}{comp_text}",
             header_line_2="",
         )

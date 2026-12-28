@@ -12,7 +12,7 @@ Features:
 - Item Area: Exactly 10 fixed rows of 4.0 mm (ITEM_ROWS = 10, 40 mm height), padded with blanks so footer never shifts.
 - BATCH: Shrink-to-fit down to 6 pt, never cut characters, never '...'.
 - DESCRIPTION: Cut at column width without dots, single line.
-- Footer fixed at bottom: E & O E. Subject to AHMEDNAGAR Jurisdiction, licence wrapped on 2 lines, GSTIN, Net Amt as whole integer on last page only ('Continued...' on earlier pages).
+- Footer fixed at bottom: E & O E. Subject to configured Jurisdiction, licence wrapped on 2 lines, GSTIN, Net Amt as whole integer on last page only ('Continued...' on earlier pages).
 - Multi-page indicator: 'Page X of Y' only when total_pages > 1.
 - Canon LBP2900 feed rotation and integer 300 DPI rendering (shares calibration with duplicate bill).
 """

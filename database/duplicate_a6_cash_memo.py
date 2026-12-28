@@ -27,7 +27,7 @@ Features:
 - Divider rules: 0.35 mm solid lines (~4 px at 300 DPI) for deep black, crisp lines.
 - Item Area: Exactly 10 fixed rows of 5.0 mm (ITEM_ROWS = 10, 50 mm total).
 - Footer: Pinned at bottom, never shifts.
-  - Left: E & O E. Subject to AHMEDNAGAR Jurisdiction, licence wrapped on 2 lines, GSTIN.
+  - Left: E & O E. Subject to configured Jurisdiction, licence wrapped on 2 lines, GSTIN.
   - Right: Net Amt (12 pt bold), Shop name (9.5 pt), Pharmacist/Sign (9.5 pt).
 - Canon LBP2900 feed rotation:
   - ROTATE_FOR_FEED = True (rotates 90 degrees for short-edge feed).
@@ -212,23 +212,23 @@ def log_loaded_report_path(report_file: str | None = None) -> str:
 
 
 def get_store_identity() -> dict[str, str]:
-    """Retrieve pharmacy identity from database or fall back to store default."""
+    """Retrieve pharmacy identity from database or fall back to neutral placeholder."""
     try:
         from database.pharmacy_a6_receipt import store_profile
         prof = store_profile()
         return {
-            "name": str(prof.get("name") or "SHREE SAMARTH MEDICAL AND GEN STORE").strip(),
-            "address": str(prof.get("address") or "GHORPADE HOSPITAL, RAHURI").strip(),
-            "jurisdiction": str(prof.get("jurisdiction") or "AHMEDNAGAR").strip(),
-            "licence": str(prof.get("licence") or "20-MH-AHM-61069,21-MH-AHM-61070,20C-MH-AHM-61071").strip(),
+            "name": str(prof.get("name") or "YOUR MEDICAL NAME").strip(),
+            "address": str(prof.get("address") or "").strip(),
+            "jurisdiction": str(prof.get("jurisdiction") or "").strip(),
+            "licence": str(prof.get("licence") or "").strip(),
             "gstin": str(prof.get("gstin") or "").strip(),
         }
     except Exception:
         return {
-            "name": "SHREE SAMARTH MEDICAL AND GEN STORE",
-            "address": "GHORPADE HOSPITAL, RAHURI",
-            "jurisdiction": "AHMEDNAGAR",
-            "licence": "20-MH-AHM-61069,21-MH-AHM-61070,20C-MH-AHM-61071",
+            "name": "YOUR MEDICAL NAME",
+            "address": "",
+            "jurisdiction": "",
+            "licence": "",
             "gstin": "",
         }
 
@@ -631,7 +631,7 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
     # ══════════════════════════════════════════════════════════════════
     # 1. HEADER (Fixed at top, centered, balanced)
     # ══════════════════════════════════════════════════════════════════
-    shop_name = store.get("name", "SHREE SAMARTH MEDICAL AND GEN STORE")
+    shop_name = store.get("name") or "YOUR MEDICAL NAME"
     h_y_start = prof["header_y_start_mm"]
 
     # Line 1: Shop Name (centered, 12.0 pt on A6 / 15.0 pt on A5)
@@ -663,7 +663,7 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
         )
 
     # Line 2: Shop Address (centered, 8.0 pt on A6 / 8.5 pt on A5)
-    shop_addr = store.get("address", "GHORPADE HOSPITAL, RAHURI")
+    shop_addr = store.get("address") or ""
     addr_y = h_y_start + (6.5 if paper_size == "A5" else 5.2)
     _draw_bold_text(
         painter,
@@ -947,8 +947,8 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
     # ══════════════════════════════════════════════════════════════════
     # 3. FOOTER (Fixed at Bottom, balanced margins)
     # ══════════════════════════════════════════════════════════════════
-    jur = store.get("jurisdiction", "AHMEDNAGAR")
-    jur_line = f"E & O E. Subject to {jur} Jurisdiction"
+    jur = str(store.get("jurisdiction") or "").strip()
+    jur_line = f"E & O E. Subject to {jur} Jurisdiction" if jur else "E & O E."
     licence_raw = store.get("licence", "")
     gstin_raw = store.get("gstin", "")
 

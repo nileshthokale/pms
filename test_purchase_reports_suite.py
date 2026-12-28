@@ -299,8 +299,8 @@ class TestPurchaseReportsSuite(unittest.TestCase):
     def test_06_store_header_identity_not_hardcoded(self):
         """Header reads store name and address from store_profile()."""
         name, address = get_default_store_identity()
-        self.assertEqual(name, "SHREE SAMARTH MEDICAL AND GEN STORE")
-        self.assertIn("GHORPADE HOSPITAL", address)
+        self.assertEqual(name, "YOUR MEDICAL NAME")
+        self.assertEqual(address, "")
 
     # ── REPORT 1 Tests ─────────────────────────────────────────────────
 
@@ -600,7 +600,7 @@ class TestPurchaseReportsSuite(unittest.TestCase):
         # Copy puts text onto clipboard
         viewer._on_copy()
         cb_text = QApplication.clipboard().text()
-        self.assertIn("SHREE SAMARTH MEDICAL AND GEN STORE", cb_text)
+        self.assertIn("YOUR MEDICAL NAME", cb_text)
         self.assertIn("CIPLOX 500", cb_text)
 
     def test_15_set_history_financial_year_none_resets(self):

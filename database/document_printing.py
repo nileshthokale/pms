@@ -1108,8 +1108,8 @@ def _companywise_itemwise_pdf_bytes(
         profile = a6.store_profile()
     except Exception:
         profile = {}
-    store_name = str((profile or {}).get("name") or "").strip() or "SHREE SAMARTH MEDICAL AND GEN STORE"
-    store_address = str((profile or {}).get("address") or "").strip() or "GHORPADE HOSPITAL, RAHURI"
+    store_name = str((profile or {}).get("name") or "").strip() or "YOUR MEDICAL NAME"
+    store_address = str((profile or {}).get("address") or "").strip()
 
     def _fnum(value: Any) -> float:
         try:

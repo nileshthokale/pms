@@ -58,13 +58,13 @@ from ui.crystal_report_viewer import (
 from ui.components import SearchableComboBox
 from ui.theme import combo_subcontrols, date_subcontrols, palette
 
-STORE_LINE_1 = "SHREE SAMARTH MEDICAL AND GEN STORE"
-STORE_LINE_2 = "GHORPADE HOSPITAL, RAHURI"
+STORE_LINE_1 = "YOUR MEDICAL NAME"
+STORE_LINE_2 = ""
 
 
 def _get_store_lines() -> tuple[str, str]:
     try:
-        prof = SettingsDAO.get_shop_profile()
+        prof = SettingsDAO.get_display_shop_profile()
         line1 = (prof.get("shop_name") or "").strip() or STORE_LINE_1
         line2 = (prof.get("shop_address") or "").strip() or STORE_LINE_2
         return line1, line2

@@ -317,7 +317,7 @@ class GSTReportPage(QWidget):
 
         splitter.setSizes([320, 320])
         io_layout.addWidget(splitter, 1)
-        self._tabs.addTab(tab_io, "Purchase & Sales GST")
+        self._tabs.addTab(tab_io, "Purchase && Sales GST")
 
         # Tab 1: Rate-wise Summary (0/5/12/18/28)
         tab_rates = QWidget()

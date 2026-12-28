@@ -249,6 +249,37 @@ def _open_connection() -> sqlite3.Connection:
         raise
 
 
+def _seed_legacy_shop_settings_if_existing(conn: sqlite3.Connection) -> None:
+    """Seed legacy shop identity only when upgrading an existing DB that has sales.
+
+    Fresh databases (no sales rows and no saved shop_name) are left unseeded so
+    new medical stores start blank and are prompted to fill their own details.
+    """
+    try:
+        existing_name = conn.execute(
+            "SELECT value FROM app_settings WHERE key = 'shop_name' LIMIT 1"
+        ).fetchone()
+        if existing_name is not None:
+            return
+        has_sales = conn.execute("SELECT 1 FROM sales_invoices LIMIT 1").fetchone()
+        if has_sales is None:
+            return
+        conn.executemany(
+            "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+            (
+                ("shop_name", "SHREE SAMARTH MEDICAL AND GEN STORE"),
+                ("shop_address", "GHORPADE HOSPITAL, RAHURI"),
+                ("shop_jurisdiction", "AHMEDNAGAR"),
+                ("shop_licence", "20-MH-AHM-61069,21-MH-AHM-61070,20C-MH-AHM-61071"),
+                ("shop_state", "MAHARASHTRA"),
+                ("shop_state_code", "27"),
+                ("gst_on_free_qty", "0"),
+            ),
+        )
+    except sqlite3.Error:
+        pass
+
+
 def _ensure_columns(
     cur: sqlite3.Cursor,
     table: str,
@@ -1193,6 +1224,8 @@ def init_database():
         )
         for tbl, cols in _gst_upgrade_specs:
             _ensure_columns(cur, tbl, cols)
+
+        _seed_legacy_shop_settings_if_existing(conn)
 
         # ── Performance Optimization Indexes (Debit/Credit Notes, Invoices, Ledgers) ──
         conn.execute(

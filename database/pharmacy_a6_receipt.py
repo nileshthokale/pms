@@ -234,43 +234,34 @@ def wrap_text(text: str, size_pt: float, max_mm: float, max_lines: int, *, bold:
 def store_profile() -> dict[str, str]:
     """Configured pharmacy identity for the receipt header and footer.
 
-    Reads persisted shop profile values from ``app_settings`` when available
-    while preserving default counter identity and never inventing an unconfigured
-    GSTIN.
+    Reads persisted shop profile values from ``app_settings`` via
+    ``SettingsDAO.get_display_shop_profile()`` and falls back to the neutral
+    placeholder when a fresh store has not saved its profile yet.
     """
     profile: dict[str, str] = {
-        "name": "SHREE SAMARTH MEDICAL AND GEN STORE",
-        "address": "GHORPADE HOSPITAL ,RAHURI",
-        "jurisdiction": "AHMEDNAGAR",
-        "licence": "20-MH-AHM-61069,21-MH-AHM-61070,20C-MH-AHM-61071",
+        "name": "YOUR MEDICAL NAME",
+        "address": "",
     }
     try:
-        from database.settings_dao import SettingsDAO, _DEFAULTS
-        stored = SettingsDAO.get_all()
-        raw_name = (stored.get("shop_name") or "").strip()
+        from database.settings_dao import SettingsDAO
+
+        disp = SettingsDAO.get_display_shop_profile()
+        raw_name = (disp.get("shop_name") or "").strip()
         if raw_name:
             profile["name"] = raw_name
-        raw_addr = (stored.get("shop_address") or "").strip()
-        if raw_addr and raw_addr != _DEFAULTS["shop_address"]:
-            profile["address"] = raw_addr
-        if "shop_jurisdiction" in stored:
-            jur = stored["shop_jurisdiction"].strip()
-            if jur:
-                profile["jurisdiction"] = jur
-            else:
-                profile.pop("jurisdiction", None)
-        if "shop_licence" in stored:
-            lic = stored["shop_licence"].strip()
-            if lic:
-                profile["licence"] = lic
-            else:
-                profile.pop("licence", None)
-        raw_gstin = (stored.get("shop_gstin") or "").strip()
-        if raw_gstin:
-            from database.tax_structures import normalize_gstin
-            norm = normalize_gstin(raw_gstin)
-            if norm:
-                profile["gstin"] = norm
+        profile["address"] = (disp.get("shop_address") or "").strip()
+        jur = (disp.get("shop_jurisdiction") or "").strip()
+        if jur:
+            profile["jurisdiction"] = jur
+        lic = (disp.get("shop_licence") or "").strip()
+        if lic:
+            profile["licence"] = lic
+        gstin = (disp.get("shop_gstin") or "").strip()
+        if gstin:
+            profile["gstin"] = gstin
+        phone = (disp.get("shop_phone") or "").strip()
+        if phone:
+            profile["phone"] = phone
     except Exception:
         pass
     return profile

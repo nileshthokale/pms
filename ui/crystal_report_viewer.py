@@ -115,8 +115,8 @@ def get_default_store_identity() -> Tuple[str, str]:
         profile = a6.store_profile()
     except Exception:
         profile = {}
-    name = str((profile or {}).get("name") or "").strip() or "SHREE SAMARTH MEDICAL AND GEN STORE"
-    address = str((profile or {}).get("address") or "").strip() or "GHORPADE HOSPITAL, RAHURI"
+    name = str((profile or {}).get("name") or "").strip() or "YOUR MEDICAL NAME"
+    address = str((profile or {}).get("address") or "").strip()
     return name, address
 
 

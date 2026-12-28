@@ -62,12 +62,12 @@ class ShopSettingsPage(QWidget):
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         self.shop_name_edit = ui.style_edit(QLineEdit())
-        self.shop_name_edit.setPlaceholderText("Enter legal/trade shop name")
+        self.shop_name_edit.setPlaceholderText("Enter your medical store name")
         self.shop_name_edit.setMinimumWidth(360)
         form.addRow(ui.style_label(QLabel("Shop Name *:")), self.shop_name_edit)
 
         self.shop_address_edit = ui.style_edit(QLineEdit())
-        self.shop_address_edit.setPlaceholderText("Enter shop address (printed on bills)")
+        self.shop_address_edit.setPlaceholderText("Enter medical address / city (printed on bills & footer)")
         self.shop_address_edit.setMinimumWidth(360)
         form.addRow(ui.style_label(QLabel("Address:")), self.shop_address_edit)
 
@@ -104,7 +104,7 @@ class ShopSettingsPage(QWidget):
         form.addRow(ui.style_label(QLabel("Drug Licence:")), self.shop_licence_edit)
 
         self.shop_jurisdiction_edit = ui.style_edit(QLineEdit())
-        self.shop_jurisdiction_edit.setPlaceholderText("Jurisdiction city for bills (e.g. AHMEDNAGAR)")
+        self.shop_jurisdiction_edit.setPlaceholderText("Jurisdiction city for bills (optional)")
         self.shop_jurisdiction_edit.setFixedWidth(240)
         form.addRow(ui.style_label(QLabel("Jurisdiction:")), self.shop_jurisdiction_edit)
 
@@ -118,18 +118,19 @@ class ShopSettingsPage(QWidget):
         rules_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         self.gst_on_free_qty_combo = ui.style_combo(QComboBox())
-        self.gst_on_free_qty_combo.setFixedWidth(340)
+        self.gst_on_free_qty_combo.setFixedWidth(360)
         self.gst_on_free_qty_combo.addItem("No - GST on Paid Qty only (Default)", False)
         self.gst_on_free_qty_combo.addItem("Yes - Charge GST on (Paid + Free Qty)", True)
         rules_form.addRow(
-            ui.style_label(QLabel("GST on Free Qty:")),
+            ui.style_label(QLabel("GST on free quantity:")),
             self.gst_on_free_qty_combo,
         )
 
         self._free_qty_hint = ui.style_label(
             QLabel(
-                "Note: Default 'No' matches standard billing (Amount = Paid Qty x Rate). "
-                "Choose 'Yes' when your supplier charges GST on scheme/free strips as well."
+                "Note: Default 'No' calculates GST on Paid Qty only (Amount = Paid Qty x Rate), "
+                "matching existing shop billing. Choose 'Yes' when a supplier charges GST on "
+                "scheme/free strips as well."
             ),
             dim=True,
             bold=False,
@@ -269,11 +270,14 @@ class ShopSettingsPage(QWidget):
 class ShopSettingsDialog(QDialog):
     """Modal dialog wrapper for editing Shop & GST Settings from transaction screens."""
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(self, parent: QWidget | None = None, *, welcome_mode: bool = False):
         super().__init__(parent)
-        self.setWindowTitle("Shop & GST Settings")
+        self._welcome_mode = bool(welcome_mode)
+        self.setWindowTitle(
+            "Welcome — fill your medical details" if self._welcome_mode else "Shop & GST Settings"
+        )
         self.setMinimumWidth(680)
-        self.setMinimumHeight(560)
+        self.setMinimumHeight(600 if self._welcome_mode else 560)
         self.setModal(True)
 
         self._saved = False
@@ -281,18 +285,38 @@ class ShopSettingsDialog(QDialog):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
+        self._welcome_banner: QLabel | None = None
+        if self._welcome_mode:
+            p = palette()
+            banner = QLabel(
+                "Welcome! Please fill in your medical store details below. "
+                "They appear immediately on bills, reports, and the software licence footer."
+            )
+            banner.setWordWrap(True)
+            banner.setStyleSheet(
+                f"background-color: {p['surface']}; color: {p['accent']};"
+                f"border-bottom: 1px solid {p['border']}; padding: 10px 18px;"
+                f"font-size: 14px; font-weight: bold; font-family: {FONT_FAMILY};"
+            )
+            self._welcome_banner = banner
+            layout.addWidget(banner)
+
         self.page = ShopSettingsPage(self)
         # Re-purpose bottom Save button to accept modal on valid save
         self.page.save_btn.clicked.disconnect()
         self.page.save_btn.clicked.connect(self._on_save_and_close)
 
-        cancel_btn = ui.ActionButton("Close", "secondary")
+        cancel_btn = ui.ActionButton(
+            "Skip for now" if self._welcome_mode else "Close", "secondary"
+        )
         cancel_btn.clicked.connect(self.reject)
         btn_bar = self.page.save_btn.parentWidget().layout()
         if btn_bar is not None:
             btn_bar.addWidget(cancel_btn)
 
         layout.addWidget(self.page, 1)
+        if self._welcome_mode:
+            self.page.shop_name_edit.setFocus()
 
     def _on_save_and_close(self) -> None:
         if self.page._on_save():

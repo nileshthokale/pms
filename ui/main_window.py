@@ -327,6 +327,7 @@ class PharmacyMainWindow(QMainWindow):
             page = screens.FinancialYearPage()
         elif menu_name == "Master" and item_name == "Shop & GST Settings":
             page = screens.ShopSettingsPage()
+            page.settings_saved.connect(self._on_shop_settings_saved)
         elif menu_name == "Purchase" and item_name in ("New Purchase", "Purchase History"):
             page = screens.PurchaseInvoicePage()
         elif menu_name == "Purchase" and item_name in ("Stock Adjustment", "Adjusted Stock"):
@@ -650,6 +651,30 @@ class PharmacyMainWindow(QMainWindow):
                 apply_view(None)
         self.active_financial_year_changed.emit(dict(fy) if fy else {})
 
+    # ── shop settings / welcome ──────────────────────────────────
+    def _on_shop_settings_saved(self, _profile: dict | None = None):
+        for page in getattr(self, "_page_instances", {}).values():
+            refresher = getattr(page, "_refresh_license_badge", None)
+            if callable(refresher):
+                try:
+                    refresher()
+                except Exception:
+                    pass
+
+    def prompt_initial_shop_settings_if_needed(self) -> bool:
+        """Open Shop Settings welcome dialog once on a fresh empty database."""
+        from database.settings_dao import SettingsDAO
+
+        if not SettingsDAO.needs_initial_shop_setup():
+            return False
+        from screens.shop_settings import ShopSettingsDialog
+
+        dlg = ShopSettingsDialog(self, welcome_mode=True)
+        dlg.exec()
+        if dlg.was_saved:
+            self._on_shop_settings_saved()
+        return bool(dlg.was_saved)
+
     # ── logout ───────────────────────────────────────────────────────
     def _on_logout(self):
         from PySide6.QtWidgets import QMessageBox
@@ -666,6 +691,7 @@ class PharmacyMainWindow(QMainWindow):
             return
         self._nav.refresh_user()
         self.setWindowTitle(_get_window_title())
+        self.prompt_initial_shop_settings_if_needed()
 
     # ── theme ────────────────────────────────────────────────────────
     def _apply_theme(self):

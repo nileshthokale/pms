@@ -207,8 +207,14 @@ class SalesBillPrintFormatTests(unittest.TestCase):
             self.assertNotIn(marker, remainder, marker)
 
     def test_07_only_the_configured_identity_is_printed(self):
-        data = self.pdf()
-        profile = a6.store_profile()
+        profile = {
+            "name": "SHREE SAMARTH MEDICAL AND GEN STORE",
+            "address": "GHORPADE HOSPITAL, RAHURI",
+            "licence": "20-MH-AHM-61069,21-MH-AHM-61070,20C-MH-AHM-61071",
+            "jurisdiction": "AHMEDNAGAR",
+        }
+        with unittest.mock.patch.object(a6, "store_profile", lambda: profile):
+            data = self.pdf("configured_only.pdf")
         # The shop name is printed at the top and again in the footer; the
         # location line is a header element only.
         self.assertEqual(data.count(str(profile["name"]).encode()), 2)
@@ -359,7 +365,9 @@ class SalesBillPrintFormatTests(unittest.TestCase):
                           self.pdf("juris.pdf"))
 
     def test_34_only_the_configured_jurisdiction_is_printed(self):
-        data = self.pdf()
+        profile = {"jurisdiction": "AHMEDNAGAR"}
+        with unittest.mock.patch.object(a6, "store_profile", lambda: profile):
+            data = self.pdf("configured_juris.pdf")
         # The jurisdiction is configured, so it prints; a different place name
         # is never substituted for it.
         self.assertEqual(data.count(b"Jurisdiction"), 1)
