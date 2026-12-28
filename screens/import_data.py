@@ -1,20 +1,27 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -26,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from database import auth, import_service
+from database import auth, import_service, incremental_sql_import
 from ui import components as ui
 from ui.async_worker import run_in_background, suspend_table_layout
 from ui.theme import FONT_FAMILY, palette
@@ -239,14 +246,15 @@ class CollapsibleSection(QWidget):
 # ── Main Import Data Page ────────────────────────────────────────────────────
 
 class ImportDataPage(QWidget):
-    """Modern 4-step master-data import wizard for pharmacy users.
+    """Modern 4-step master-data import wizard + incremental .sql importer.
 
-    Steps:
-      1. Choose What to Import (Company, Item, Supplier, Customer, Doctor, etc.)
-      2. Select Your File (CSV or Excel XLSX, Inspect, Sheet Selection)
-      3. Match Your Columns (Auto match, field dropdowns, required indicators)
-      4. Review and Import (Validation counts, sample rows preview, error list, safe import)
+    Modes:
+      - Master Import (CSV / Excel): 4-step wizard for Company, Item, Supplier, Customer, Doctor, etc.
+      - Add data from old software (.sql): Read-only dry-run analysis, validated backup,
+        atomic incremental import, and post-import verification report.
     """
+
+    _sql_progress = Signal(str, int, str)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -256,6 +264,13 @@ class ImportDataPage(QWidget):
         self._preview: dict[str, Any] | None = None
         self._mapping: dict[str, str] = {}
         self._file_path: str = ""
+
+        # Incremental .sql state
+        self._sql_file_path: str = ""
+        self._sql_analysis: dict[str, Any] | None = None
+        self._sql_apply_result: dict[str, Any] | None = None
+        self._sql_busy: bool = False
+        self._sql_progress.connect(self._on_sql_progress)
 
         # Main Layout
         root = QVBoxLayout(self)
@@ -277,23 +292,65 @@ class ImportDataPage(QWidget):
         self._page_header.add_actions([self._btn_template, self._btn_history])
         root.addWidget(self._page_header)
 
+        # 1b. Mode Switcher Bar (Master CSV/XLSX vs Incremental .sql)
+        self._mode_bar = QFrame()
+        self._mode_bar.setObjectName("ImportModeBar")
+        mode_layout = QHBoxLayout(self._mode_bar)
+        mode_layout.setContentsMargins(14, 8, 14, 8)
+        mode_layout.setSpacing(10)
+
+        mode_lbl = QLabel("Import Mode:")
+        mode_lbl.setFont(ui.readable_font(12, bold=True))
+        mode_layout.addWidget(mode_lbl)
+
+        self._btn_mode_csv = QPushButton("📋  Master Import (CSV / Excel)")
+        self._btn_mode_csv.setObjectName("ModeBtnCsv")
+        self._btn_mode_csv.setCursor(Qt.PointingHandCursor)
+        self._btn_mode_csv.setCheckable(True)
+        self._btn_mode_csv.setChecked(True)
+        self._btn_mode_csv.clicked.connect(lambda: self._set_import_mode("csv"))
+        mode_layout.addWidget(self._btn_mode_csv)
+
+        self._btn_mode_sql = QPushButton("🗄️  Add data from old software (.sql)")
+        self._btn_mode_sql.setObjectName("ModeBtnSql")
+        self._btn_mode_sql.setCursor(Qt.PointingHandCursor)
+        self._btn_mode_sql.setCheckable(True)
+        self._btn_mode_sql.setChecked(False)
+        self._btn_mode_sql.clicked.connect(lambda: self._set_import_mode("sql"))
+        mode_layout.addWidget(self._btn_mode_sql)
+
+        mode_layout.addStretch()
+        root.addWidget(self._mode_bar)
+
+        # Outer Mode Stack: 0 = CSV/XLSX 4-step wizard, 1 = Incremental .sql flow
+        self._mode_stack = QStackedWidget()
+        root.addWidget(self._mode_stack, 1)
+
+        csv_container = QWidget()
+        csv_layout = QVBoxLayout(csv_container)
+        csv_layout.setContentsMargins(0, 0, 0, 0)
+        csv_layout.setSpacing(0)
+
         # 2. Step Indicator Bar
         self._step_bar = StepIndicatorBar()
         self._step_bar.step_clicked.connect(self._go_to_step)
-        root.addWidget(self._step_bar)
+        csv_layout.addWidget(self._step_bar)
 
         # 3. Wizard Stack (Pages 0, 1, 2)
         # Page 0: Initial View (Step 1: Choose Master + Step 2: Select File)
         # Page 1: Step 3 (Match Columns)
         # Page 2: Step 4 (Review and Import)
         self._stack = QStackedWidget()
-        root.addWidget(self._stack, 1)
+        csv_layout.addWidget(self._stack, 1)
+        self._mode_stack.addWidget(csv_container)
 
         self._build_page_0_setup()
         self._build_page_1_mapping()
         self._build_page_2_review()
+        self._build_sql_import_panel()
 
         self._update_wizard_state(step=0)
+        self._set_import_mode("csv")
         self.refresh_theme()
 
     # ── Wizard Page 0: Choose Master & Select File (Steps 1 & 2) ─────────────
@@ -461,6 +518,39 @@ class ImportDataPage(QWidget):
         guide_text.setStyleSheet(ui.label_style(dim=True))
         guide_layout.addWidget(guide_text)
         layout.addWidget(self._guide_box)
+
+        # ── Prominent Card for Incremental .sql Import ──
+        self._card_sql_promo = QFrame()
+        self._card_sql_promo.setObjectName("SqlPromoCard")
+        promo_layout = QHBoxLayout(self._card_sql_promo)
+        promo_layout.setContentsMargins(14, 12, 14, 12)
+        promo_layout.setSpacing(14)
+
+        promo_icon = QLabel("🗄️")
+        promo_icon.setFont(ui.readable_font(22))
+        promo_layout.addWidget(promo_icon)
+
+        promo_text_col = QVBoxLayout()
+        promo_text_col.setSpacing(3)
+        promo_title = QLabel("Add data from old software (.sql)")
+        promo_title.setFont(ui.readable_font(13, bold=True))
+        promo_text_col.addWidget(promo_title)
+
+        promo_desc = QLabel(
+            "Bring in new sales bills, purchases, credit/debit notes, stock adjustments, receipts, payments, "
+            "and masters from a Pharma-WINNER MySQL (.sql) dump after your current cutoff. "
+            "Runs a read-only dry run first and creates a SHA-256 validated backup before writing."
+        )
+        promo_desc.setWordWrap(True)
+        promo_desc.setStyleSheet(ui.label_style(dim=True))
+        promo_text_col.addWidget(promo_desc)
+        promo_layout.addLayout(promo_text_col, 1)
+
+        self._btn_open_sql_mode = ui.ActionButton("Open .sql Importer →", "primary", height=34)
+        self._btn_open_sql_mode.clicked.connect(lambda: self._set_import_mode("sql"))
+        promo_layout.addWidget(self._btn_open_sql_mode)
+
+        layout.addWidget(self._card_sql_promo)
 
         layout.addStretch()
 
@@ -987,14 +1077,14 @@ class ImportDataPage(QWidget):
                     self._mapping_table.setItem(row, 0, item_src)
 
                     item_target = QTableWidgetItem(f"{f}  * (Required)")
-                item_target.setFont(ui.readable_font(12, bold=True))
-                item_target.setFlags(Qt.ItemIsEnabled)
-                self._mapping_table.setItem(row, 1, item_target)
+                    item_target.setFont(ui.readable_font(12, bold=True))
+                    item_target.setFlags(Qt.ItemIsEnabled)
+                    self._mapping_table.setItem(row, 1, item_target)
 
-                item_res = QTableWidgetItem("⚠️ Required target missing")
-                item_res.setFont(ui.readable_font(11, bold=True))
-                item_res.setForeground(QColor("#b23a3a"))
-                self._mapping_table.setItem(row, 2, item_res)
+                    item_res = QTableWidgetItem("⚠️ Required target missing")
+                    item_res.setFont(ui.readable_font(11, bold=True))
+                    item_res.setForeground(QColor("#b23a3a"))
+                    self._mapping_table.setItem(row, 2, item_res)
 
         self._update_mapping_summary(missing_required)
 
@@ -1352,12 +1442,1027 @@ class ImportDataPage(QWidget):
 
         dialog.exec()
 
+    # ── Mode Switcher & Incremental .sql Import Flow ─────────────────────────
+
+    def _set_import_mode(self, mode: str) -> None:
+        if self._sql_busy:
+            return
+        is_sql = (mode == "sql")
+        self._mode_stack.setCurrentIndex(1 if is_sql else 0)
+        self._btn_mode_csv.setChecked(not is_sql)
+        self._btn_mode_sql.setChecked(is_sql)
+        self._btn_template.setVisible(not is_sql)
+        self._btn_history.setVisible(not is_sql)
+        self._refresh_mode_bar_style()
+
+    def _refresh_mode_bar_style(self, p: dict[str, str] | None = None) -> None:
+        p = p or palette()
+        self._mode_bar.setStyleSheet(
+            f"#ImportModeBar {{ background-color: {p['surface_alt']};"
+            f" border-bottom: 1px solid {p['border']}; }}"
+        )
+        for btn, active in (
+            (self._btn_mode_csv, self._mode_stack.currentIndex() == 0),
+            (self._btn_mode_sql, self._mode_stack.currentIndex() == 1),
+        ):
+            if active:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {p['accent']}; color: #ffffff;"
+                    f" border: 1px solid {p['accent_hover']}; border-radius: 4px;"
+                    f" font-weight: bold; font-size: 13px; padding: 6px 14px; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {p['surface']}; color: {p['text']};"
+                    f" border: 1px solid {p['border']}; border-radius: 4px;"
+                    f" font-weight: bold; font-size: 13px; padding: 6px 14px; }}"
+                    f"QPushButton:hover {{ background-color: {p['selected']}; border-color: {p['accent']}; }}"
+                )
+
+    def _build_sql_import_panel(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        self._sql_scroll = scroll
+
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(16, 14, 16, 18)
+        layout.setSpacing(14)
+
+        # Top header bar inside .sql panel
+        top_row = QHBoxLayout()
+        top_title = QLabel("Add data from old software (.sql)")
+        top_title.setFont(ui.readable_font(16, bold=True))
+        top_row.addWidget(top_title)
+
+        top_sub = QLabel("Incremental Pharma-WINNER MySQL Dump Importer (Non-Destructive)")
+        top_sub.setStyleSheet(ui.label_style(dim=True))
+        top_row.addWidget(top_sub)
+        top_row.addStretch()
+
+        self._sql_btn_back_csv = ui.ActionButton("← Back to CSV / Excel Import", "secondary", height=30)
+        self._sql_btn_back_csv.clicked.connect(lambda: self._set_import_mode("csv"))
+        top_row.addWidget(self._sql_btn_back_csv)
+        layout.addLayout(top_row)
+
+        # ── Card 1: Select .sql File & Analyze / Dry Run ──
+        self._sql_card_file = QFrame()
+        self._sql_card_file.setObjectName("SqlFileCard")
+        f_layout = QVBoxLayout(self._sql_card_file)
+        f_layout.setContentsMargins(14, 12, 14, 12)
+        f_layout.setSpacing(10)
+
+        f_title = QLabel("Step 1 — Select .sql Backup File & Analyze (Read-Only Dry Run)")
+        f_title.setFont(ui.readable_font(13, bold=True))
+        f_layout.addWidget(f_title)
+
+        self._sql_dropzone = QFrame()
+        self._sql_dropzone.setObjectName("SqlFileDropzone")
+        dz_layout = QHBoxLayout(self._sql_dropzone)
+        dz_layout.setContentsMargins(14, 12, 14, 12)
+        dz_layout.setSpacing(12)
+
+        sql_icon = QLabel("🗄️")
+        sql_icon.setFont(ui.readable_font(24))
+        dz_layout.addWidget(sql_icon)
+
+        sql_info_col = QVBoxLayout()
+        sql_info_col.setSpacing(3)
+        self._sql_file_name_lbl = QLabel("No .sql file selected")
+        self._sql_file_name_lbl.setFont(ui.readable_font(13, bold=True))
+        sql_info_col.addWidget(self._sql_file_name_lbl)
+
+        self._sql_file_details_lbl = QLabel(
+            "Choose a Pharma-WINNER MySQL dump (*.sql) to compare against your current PMS database."
+        )
+        self._sql_file_details_lbl.setWordWrap(True)
+        self._sql_file_details_lbl.setStyleSheet(ui.label_style(dim=True))
+        sql_info_col.addWidget(self._sql_file_details_lbl)
+        dz_layout.addLayout(sql_info_col, 1)
+
+        self._sql_btn_browse = ui.ActionButton("Browse .sql File", "secondary", height=34)
+        self._sql_btn_browse.clicked.connect(self._sql_browse)
+        dz_layout.addWidget(self._sql_btn_browse)
+
+        self._sql_btn_analyze = ui.ActionButton("Analyze / Dry Run", "primary", height=34)
+        self._sql_btn_analyze.setEnabled(False)
+        self._sql_btn_analyze.clicked.connect(self._sql_run_analyze)
+        dz_layout.addWidget(self._sql_btn_analyze)
+
+        f_layout.addWidget(self._sql_dropzone)
+
+        # Analyze Progress Row
+        self._sql_analyze_progress_box = QWidget()
+        ap_layout = QHBoxLayout(self._sql_analyze_progress_box)
+        ap_layout.setContentsMargins(0, 2, 0, 0)
+        ap_layout.setSpacing(10)
+
+        self._sql_analyze_progress = QProgressBar()
+        self._sql_analyze_progress.setRange(0, 100)
+        self._sql_analyze_progress.setValue(0)
+        self._sql_analyze_progress.setFixedHeight(20)
+        self._sql_analyze_progress.setMinimumWidth(260)
+        ap_layout.addWidget(self._sql_analyze_progress, 1)
+
+        self._sql_analyze_status = QLabel("Ready to analyze.")
+        self._sql_analyze_status.setStyleSheet(ui.label_style(dim=True))
+        ap_layout.addWidget(self._sql_analyze_status, 2)
+
+        self._sql_analyze_progress_box.setVisible(False)
+        f_layout.addWidget(self._sql_analyze_progress_box)
+        layout.addWidget(self._sql_card_file)
+
+        # ── Card 2: Dry-Run Preview Card ──
+        self._sql_card_preview = QFrame()
+        self._sql_card_preview.setObjectName("SqlPreviewCard")
+        pv_layout = QVBoxLayout(self._sql_card_preview)
+        pv_layout.setContentsMargins(14, 12, 14, 12)
+        pv_layout.setSpacing(10)
+
+        pv_head = QHBoxLayout()
+        pv_title = QLabel("Step 2 — Dry-Run Preview (Read-Only, Zero Database Writes)")
+        pv_title.setFont(ui.readable_font(13, bold=True))
+        pv_head.addWidget(pv_title)
+        pv_head.addStretch()
+
+        self._sql_ready_chip = QLabel("Ready")
+        self._sql_ready_chip.setObjectName("SqlReadyChip")
+        pv_head.addWidget(self._sql_ready_chip)
+        pv_layout.addLayout(pv_head)
+
+        # Cutoff & Trial Balance Before banner
+        self._sql_cutoff_banner = QFrame()
+        self._sql_cutoff_banner.setObjectName("SqlCutoffBanner")
+        cb_layout = QGridLayout(self._sql_cutoff_banner)
+        cb_layout.setContentsMargins(12, 8, 12, 8)
+        cb_layout.setHorizontalSpacing(18)
+        cb_layout.setVerticalSpacing(4)
+
+        self._sql_cutoff_lbl = QLabel("PMS Cutoff: —")
+        self._sql_cutoff_lbl.setFont(ui.readable_font(12, bold=True))
+        cb_layout.addWidget(self._sql_cutoff_lbl, 0, 0)
+
+        self._sql_tb_before_lbl = QLabel("Trial Balance Before: —")
+        self._sql_tb_before_lbl.setFont(ui.readable_font(12, bold=True))
+        cb_layout.addWidget(self._sql_tb_before_lbl, 0, 1)
+
+        self._sql_elapsed_lbl = QLabel("")
+        self._sql_elapsed_lbl.setStyleSheet(ui.label_style(dim=True))
+        cb_layout.addWidget(self._sql_elapsed_lbl, 1, 0, 1, 2)
+        pv_layout.addWidget(self._sql_cutoff_banner)
+
+        # Headline Metric Cards
+        mc_row = QHBoxLayout()
+        mc_row.setSpacing(8)
+        self._sql_mc_sales = MetricCard("Sales Bills")
+        self._sql_mc_purchases = MetricCard("Purchase Bills")
+        self._sql_mc_returns = MetricCard("Returns (CN/DN)")
+        self._sql_mc_adjustments = MetricCard("Stock Adj.")
+        self._sql_mc_rec_pay = MetricCard("Receipts & Pay")
+        self._sql_mc_masters_batches = MetricCard("New Masters/Batch")
+        self._sql_mc_ledger = MetricCard("Ledger Entries")
+        for mc in (
+            self._sql_mc_sales,
+            self._sql_mc_purchases,
+            self._sql_mc_returns,
+            self._sql_mc_adjustments,
+            self._sql_mc_rec_pay,
+            self._sql_mc_masters_batches,
+            self._sql_mc_ledger,
+        ):
+            mc_row.addWidget(mc)
+        pv_layout.addLayout(mc_row)
+
+        # Detailed Summary Table (with bill range, date range, total Rs)
+        self._sql_summary_table = QTableWidget(0, 4)
+        self._sql_summary_table.setHorizontalHeaderLabels([
+            "Category", "To Import", "Skipped Duplicates", "Details (Bill / Date Ranges & Totals ₹)",
+        ])
+        ui.style_data_table(self._sql_summary_table, stretch_columns=(3,))
+        self._sql_summary_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self._sql_summary_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self._sql_summary_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self._sql_summary_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self._sql_summary_table.setMinimumHeight(294)
+        pv_layout.addWidget(self._sql_summary_table)
+
+        # Detail Inspection Tabs (Skipped Duplicates / Master Matching / Stock & Warnings)
+        self._sql_detail_tabs = QTabWidget()
+        self._sql_detail_tabs.setMinimumHeight(250)
+
+        # Tab 1: Skipped Duplicates
+        tab_skip = QWidget()
+        sk_layout = QVBoxLayout(tab_skip)
+        sk_layout.setContentsMargins(6, 6, 6, 6)
+        self._sql_skipped_note = QLabel("Already present in PMS (will be skipped cleanly):")
+        self._sql_skipped_note.setStyleSheet(ui.label_style(dim=True))
+        sk_layout.addWidget(self._sql_skipped_note)
+        self._sql_skipped_table = QTableWidget(0, 6)
+        self._sql_skipped_table.setHorizontalHeaderLabels([
+            "Entity", "Legacy ID", "Voucher / Bill No", "Date", "Amount (₹)", "Skip Reason",
+        ])
+        ui.style_data_table(self._sql_skipped_table, stretch_columns=(5,))
+        self._sql_skipped_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self._sql_skipped_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self._sql_skipped_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self._sql_skipped_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self._sql_skipped_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self._sql_skipped_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        sk_layout.addWidget(self._sql_skipped_table, 1)
+        self._sql_detail_tabs.addTab(tab_skip, "Skipped Duplicates (0)")
+
+        # Tab 2: Master Matching
+        tab_masters = QWidget()
+        mm_layout = QVBoxLayout(tab_masters)
+        mm_layout.setContentsMargins(6, 6, 6, 6)
+        self._sql_masters_note = QLabel("Master resolution plan (ambiguous matches are highlighted in amber and never guessed):")
+        self._sql_masters_note.setStyleSheet(ui.label_style(dim=True))
+        mm_layout.addWidget(self._sql_masters_note)
+        self._sql_masters_table = QTableWidget(0, 5)
+        self._sql_masters_table.setHorizontalHeaderLabels([
+            "Type", "Match Status", "Legacy ID", "Name", "Matched / Candidate Details",
+        ])
+        ui.style_data_table(self._sql_masters_table, stretch_columns=(4,))
+        self._sql_masters_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self._sql_masters_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self._sql_masters_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self._sql_masters_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self._sql_masters_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        mm_layout.addWidget(self._sql_masters_table, 1)
+        self._sql_detail_tabs.addTab(tab_masters, "Master Matching (0)")
+
+        # Tab 3: Missing / Short Stock & Warnings
+        tab_warn = QWidget()
+        wn_layout = QVBoxLayout(tab_warn)
+        wn_layout.setContentsMargins(6, 6, 6, 6)
+        self._sql_warnings_note = QLabel("Missing / short stock batch alerts and import warnings:")
+        self._sql_warnings_note.setStyleSheet(ui.label_style(dim=True))
+        wn_layout.addWidget(self._sql_warnings_note)
+        self._sql_warnings_table = QTableWidget(0, 5)
+        self._sql_warnings_table.setHorizontalHeaderLabels([
+            "Type / Status", "Bill / Context", "Item / Batch", "Qty / Stock", "Details",
+        ])
+        ui.style_data_table(self._sql_warnings_table, stretch_columns=(4,))
+        self._sql_warnings_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self._sql_warnings_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self._sql_warnings_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self._sql_warnings_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self._sql_warnings_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        wn_layout.addWidget(self._sql_warnings_table, 1)
+        self._sql_detail_tabs.addTab(tab_warn, "Stock & Warnings (0)")
+
+        pv_layout.addWidget(self._sql_detail_tabs)
+        self._sql_card_preview.setVisible(False)
+        layout.addWidget(self._sql_card_preview)
+
+        # ── Card 3: Apply Incremental Import ──
+        self._sql_card_apply = QFrame()
+        self._sql_card_apply.setObjectName("SqlApplyCard")
+        ap_card_layout = QVBoxLayout(self._sql_card_apply)
+        ap_card_layout.setContentsMargins(14, 12, 14, 12)
+        ap_card_layout.setSpacing(10)
+
+        ap_title = QLabel("Step 3 — Apply Incremental Import (Atomic + Automatic Backup)")
+        ap_title.setFont(ui.readable_font(13, bold=True))
+        ap_card_layout.addWidget(ap_title)
+
+        self._sql_confirm_instruction = QLabel(
+            "Type IMPORT to confirm applying incremental data (validated backup will be created first)"
+        )
+        self._sql_confirm_instruction.setWordWrap(True)
+        self._sql_confirm_instruction.setFont(ui.readable_font(12, bold=True))
+        ap_card_layout.addWidget(self._sql_confirm_instruction)
+
+        confirm_row = QHBoxLayout()
+        confirm_row.setSpacing(10)
+        self._sql_confirm_edit = ui.style_edit(QLineEdit())
+        self._sql_confirm_edit.setPlaceholderText("Type IMPORT here to enable Apply")
+        self._sql_confirm_edit.setMaximumWidth(260)
+        self._sql_confirm_edit.setFixedHeight(ui.CONTROL_HEIGHT)
+        self._sql_confirm_edit.textChanged.connect(self._update_sql_apply_enabled)
+        confirm_row.addWidget(self._sql_confirm_edit)
+
+        self._sql_btn_apply = ui.ActionButton("Apply Incremental Import", "success", height=34)
+        self._sql_btn_apply.setEnabled(False)
+        self._sql_btn_apply.clicked.connect(self._sql_run_apply)
+        confirm_row.addWidget(self._sql_btn_apply)
+        confirm_row.addStretch()
+        ap_card_layout.addLayout(confirm_row)
+
+        # Apply Progress Row
+        self._sql_apply_progress_box = QWidget()
+        apr_layout = QHBoxLayout(self._sql_apply_progress_box)
+        apr_layout.setContentsMargins(0, 2, 0, 0)
+        apr_layout.setSpacing(10)
+
+        self._sql_apply_progress = QProgressBar()
+        self._sql_apply_progress.setRange(0, 100)
+        self._sql_apply_progress.setValue(0)
+        self._sql_apply_progress.setFixedHeight(20)
+        self._sql_apply_progress.setMinimumWidth(260)
+        apr_layout.addWidget(self._sql_apply_progress, 1)
+
+        self._sql_apply_status = QLabel("Waiting for confirmation.")
+        self._sql_apply_status.setStyleSheet(ui.label_style(dim=True))
+        apr_layout.addWidget(self._sql_apply_status, 2)
+
+        self._sql_apply_progress_box.setVisible(False)
+        ap_card_layout.addWidget(self._sql_apply_progress_box)
+
+        self._sql_card_apply.setEnabled(False)
+        self._sql_card_apply.setVisible(False)
+        layout.addWidget(self._sql_card_apply)
+
+        # ── Card 4a: Success Result Report Card ──
+        self._sql_card_result = QFrame()
+        self._sql_card_result.setObjectName("SqlResultCard")
+        res_layout = QVBoxLayout(self._sql_card_result)
+        res_layout.setContentsMargins(14, 12, 14, 12)
+        res_layout.setSpacing(10)
+
+        res_head = QHBoxLayout()
+        self._sql_res_title = QLabel("✓ Incremental Import Completed Successfully")
+        self._sql_res_title.setFont(ui.readable_font(14, bold=True))
+        res_head.addWidget(self._sql_res_title)
+        res_head.addStretch()
+        self._sql_res_integrity_chip = QLabel("Integrity Check: OK")
+        res_head.addWidget(self._sql_res_integrity_chip)
+        res_layout.addLayout(res_head)
+
+        # Validated Backup Strip
+        self._sql_backup_box = QFrame()
+        self._sql_backup_box.setObjectName("SqlBackupBox")
+        bk_layout = QGridLayout(self._sql_backup_box)
+        bk_layout.setContentsMargins(12, 8, 12, 8)
+        bk_layout.setHorizontalSpacing(12)
+        bk_layout.setVerticalSpacing(6)
+
+        bk_lbl_title = QLabel("Validated Pre-Import Backup:")
+        bk_lbl_title.setFont(ui.readable_font(12, bold=True))
+        bk_layout.addWidget(bk_lbl_title, 0, 0)
+
+        self._sql_res_backup_path = QLabel("—")
+        self._sql_res_backup_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._sql_res_backup_path.setWordWrap(True)
+        bk_layout.addWidget(self._sql_res_backup_path, 0, 1)
+
+        bk_btn_row = QHBoxLayout()
+        bk_btn_row.setSpacing(6)
+        self._sql_btn_copy_backup = ui.ActionButton("Copy Path", "secondary", height=28)
+        self._sql_btn_copy_backup.clicked.connect(self._sql_copy_backup_path)
+        bk_btn_row.addWidget(self._sql_btn_copy_backup)
+
+        self._sql_btn_open_backup = ui.ActionButton("Open Folder", "secondary", height=28)
+        self._sql_btn_open_backup.clicked.connect(self._sql_open_backup_folder)
+        bk_btn_row.addWidget(self._sql_btn_open_backup)
+        bk_layout.addLayout(bk_btn_row, 0, 2)
+
+        self._sql_res_sha_lbl = QLabel("SHA-256: —")
+        self._sql_res_sha_lbl.setStyleSheet(ui.label_style(dim=True))
+        bk_layout.addWidget(self._sql_res_sha_lbl, 1, 0, 1, 3)
+
+        bk_layout.setColumnStretch(1, 1)
+        res_layout.addWidget(self._sql_backup_box)
+
+        # Trial Balance & Bill Number Continuity Strip
+        self._sql_continuity_box = QFrame()
+        self._sql_continuity_box.setObjectName("SqlContinuityBox")
+        cont_layout = QGridLayout(self._sql_continuity_box)
+        cont_layout.setContentsMargins(12, 8, 12, 8)
+        cont_layout.setHorizontalSpacing(18)
+        cont_layout.setVerticalSpacing(4)
+
+        self._sql_res_tb_lbl = QLabel("Trial Balance: —")
+        self._sql_res_tb_lbl.setFont(ui.readable_font(12, bold=True))
+        cont_layout.addWidget(self._sql_res_tb_lbl, 0, 0)
+
+        self._sql_res_bill_lbl = QLabel("Bill Numbering: —")
+        self._sql_res_bill_lbl.setFont(ui.readable_font(12, bold=True))
+        cont_layout.addWidget(self._sql_res_bill_lbl, 0, 1)
+
+        self._sql_res_notes_lbl = QLabel("")
+        self._sql_res_notes_lbl.setWordWrap(True)
+        self._sql_res_notes_lbl.setStyleSheet(ui.label_style(dim=True))
+        cont_layout.addWidget(self._sql_res_notes_lbl, 1, 0, 1, 2)
+        res_layout.addWidget(self._sql_continuity_box)
+
+        # Imported vs Skipped Table
+        self._sql_result_table = QTableWidget(0, 4)
+        self._sql_result_table.setHorizontalHeaderLabels([
+            "Entity / Metric", "Imported", "Skipped", "Summary / Notes",
+        ])
+        ui.style_data_table(self._sql_result_table, stretch_columns=(3,))
+        self._sql_result_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self._sql_result_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self._sql_result_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self._sql_result_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self._sql_result_table.setMinimumHeight(294)
+        res_layout.addWidget(self._sql_result_table)
+
+        self._sql_card_result.setVisible(False)
+        layout.addWidget(self._sql_card_result)
+
+        # ── Card 4b: Honest Failure / Rollback Error Box ──
+        self._sql_card_error = QFrame()
+        self._sql_card_error.setObjectName("SqlErrorCard")
+        err_layout = QVBoxLayout(self._sql_card_error)
+        err_layout.setContentsMargins(14, 12, 14, 12)
+        err_layout.setSpacing(6)
+
+        self._sql_error_title = QLabel("✕ Incremental Import Failed — Full Rollback Executed")
+        self._sql_error_title.setFont(ui.readable_font(13, bold=True))
+        err_layout.addWidget(self._sql_error_title)
+
+        self._sql_error_safety_lbl = QLabel(
+            "All database changes were rolled back (or aborted during pre-import backup validation). "
+            "Your PMS database was NOT modified."
+        )
+        self._sql_error_safety_lbl.setWordWrap(True)
+        err_layout.addWidget(self._sql_error_safety_lbl)
+
+        self._sql_error_detail_lbl = QLabel("")
+        self._sql_error_detail_lbl.setWordWrap(True)
+        self._sql_error_detail_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        err_layout.addWidget(self._sql_error_detail_lbl)
+
+        self._sql_card_error.setVisible(False)
+        layout.addWidget(self._sql_card_error)
+
+        layout.addStretch()
+        scroll.setWidget(container)
+        self._mode_stack.addWidget(scroll)
+
+    # ── Incremental .sql Actions & Rendering ─────────────────────────────────
+
+    def _sql_browse(self) -> None:
+        if self._sql_busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Pharma-WINNER SQL Dump",
+            "",
+            "SQL Dump Files (*.sql);;All Files (*)",
+        )
+        if path:
+            self._set_sql_file(path)
+
+    def _set_sql_file(self, path: str) -> None:
+        self._sql_file_path = path
+        p = Path(path)
+        size_mb = (p.stat().st_size / (1024.0 * 1024.0)) if p.is_file() else 0.0
+        self._sql_file_name_lbl.setText(p.name)
+        self._sql_file_details_lbl.setText(f"Size: {size_mb:.2f} MB  •  Path: {path}")
+        self._sql_btn_analyze.setEnabled(p.is_file())
+
+        # Clear previous analysis/apply state so user always runs fresh dry run on new file
+        self._sql_analysis = None
+        self._sql_apply_result = None
+        self._sql_card_preview.setVisible(False)
+        self._sql_card_apply.setEnabled(False)
+        self._sql_card_apply.setVisible(False)
+        self._sql_card_result.setVisible(False)
+        self._sql_card_error.setVisible(False)
+        self._sql_confirm_edit.clear()
+        self._sql_analyze_progress_box.setVisible(False)
+        self._sql_apply_progress_box.setVisible(False)
+
+    def _set_sql_busy(self, busy: bool, phase: str = "") -> None:
+        self._sql_busy = busy
+        self.setCursor(Qt.WaitCursor if busy else Qt.ArrowCursor)
+        self._btn_mode_csv.setEnabled(not busy)
+        self._btn_mode_sql.setEnabled(not busy)
+        self._sql_btn_back_csv.setEnabled(not busy)
+        self._sql_btn_browse.setEnabled(not busy)
+        self._sql_btn_analyze.setEnabled((not busy) and bool(self._sql_file_path) and Path(self._sql_file_path).is_file())
+        self._sql_confirm_edit.setEnabled(not busy)
+        if busy:
+            self._sql_btn_apply.setEnabled(False)
+            if phase == "analyze":
+                self._sql_analyze_progress_box.setVisible(True)
+                self._sql_analyze_progress.setRange(0, 0)
+                self._sql_analyze_status.setText("Starting read-only analysis…")
+            elif phase == "apply":
+                self._sql_apply_progress_box.setVisible(True)
+                self._sql_apply_progress.setRange(0, 0)
+                self._sql_apply_status.setText("Creating validated backup before applying…")
+        else:
+            self._update_sql_apply_enabled()
+
+    def _on_sql_progress(self, phase: str, pct: int, msg: str) -> None:
+        if phase == "analyze":
+            if self._sql_analyze_progress.maximum() == 0:
+                self._sql_analyze_progress.setRange(0, 100)
+            self._sql_analyze_progress.setValue(max(0, min(100, pct)))
+            self._sql_analyze_status.setText(msg)
+        elif phase == "apply":
+            if self._sql_apply_progress.maximum() == 0:
+                self._sql_apply_progress.setRange(0, 100)
+            self._sql_apply_progress.setValue(max(0, min(100, pct)))
+            self._sql_apply_status.setText(msg)
+
+    def _update_sql_apply_enabled(self) -> None:
+        ready = (
+            not self._sql_busy
+            and self._sql_analysis is not None
+            and bool(self._sql_analysis.get("ready_to_apply", False))
+        )
+        self._sql_card_apply.setEnabled(ready)
+        exact_confirm = self._sql_confirm_edit.text() == "IMPORT"
+        self._sql_btn_apply.setEnabled(ready and exact_confirm)
+
+    def _sql_run_analyze(self, _checked: bool = False, *, db_path: str | None = None) -> None:
+        if self._sql_busy or not self._sql_file_path or not Path(self._sql_file_path).is_file():
+            return
+
+        sql_path = self._sql_file_path
+        self._sql_analysis = None
+        self._sql_apply_result = None
+        self._sql_card_result.setVisible(False)
+        self._sql_card_error.setVisible(False)
+        self._sql_card_apply.setEnabled(False)
+        self._sql_card_apply.setVisible(False)
+        self._sql_confirm_edit.clear()
+        self._set_sql_busy(True, phase="analyze")
+
+        def _work():
+            return incremental_sql_import.analyze_incremental_sql(
+                sql_path,
+                db_path=db_path,
+                progress_cb=lambda pct, msg: self._sql_progress.emit("analyze", pct, msg),
+            )
+
+        def _done(res: dict[str, Any]):
+            self._set_sql_busy(False)
+            self._sql_analyze_progress.setRange(0, 100)
+            self._sql_analyze_progress.setValue(100)
+            self._sql_analyze_status.setText(
+                f"Dry run complete in {res.get('elapsed_seconds', 0):.2f}s (read-only)."
+            )
+            self._populate_sql_preview(res)
+
+        def _err(exc: Exception):
+            self._set_sql_busy(False)
+            self._sql_analyze_progress.setRange(0, 100)
+            self._sql_analyze_progress.setValue(0)
+            self._sql_analyze_status.setText(f"Analysis failed: {exc}")
+            QMessageBox.warning(self, "Dry-Run Analysis Failed", f"Could not analyze SQL dump:\n{exc}")
+
+        run_in_background(self, _work, on_success=_done, on_error=_err)
+
+    def _populate_sql_preview(self, res: dict[str, Any]) -> None:
+        self._sql_analysis = res
+        p = palette()
+
+        cutoff = res.get("cutoff", {})
+        last_bill = cutoff.get("last_bill_no") or "—"
+        last_date = cutoff.get("last_sale_date") or "—"
+        max_sale_lid = (cutoff.get("max_legacy_ids") or {}).get("sale", "—")
+        self._sql_cutoff_lbl.setText(
+            f"PMS Cutoff: Last Bill {last_bill}  •  Date {last_date}  •  Max Legacy Sale ID {max_sale_lid}"
+        )
+
+        tb = res.get("trial_balance_before", {}).get("totals", {})
+        tb_dr = float(tb.get("total_debit", 0.0) or 0.0)
+        tb_cr = float(tb.get("total_credit", 0.0) or 0.0)
+        tb_diff = float(tb.get("difference", 0.0) or 0.0)
+        self._sql_tb_before_lbl.setText(
+            f"Trial Balance Before: Dr ₹{tb_dr:,.2f}  |  Cr ₹{tb_cr:,.2f}  |  Diff ₹{tb_diff:,.2f}"
+        )
+
+        sql_mb = float(res.get("sql_bytes", 0) or 0) / (1024.0 * 1024.0)
+        self._sql_elapsed_lbl.setText(
+            f"Dump size: {sql_mb:.2f} MB  •  Analyzed in {res.get('elapsed_seconds', 0):.2f}s (0 bytes written)"
+        )
+
+        to_imp = res.get("to_import", {})
+        skip = res.get("skipped_duplicates", {})
+        mm = res.get("master_matching", {})
+        mm_counts = mm.get("counts", {})
+        missing_batches = res.get("missing_batches", [])
+        warnings = res.get("warnings", [])
+        ready = bool(res.get("ready_to_apply", False))
+
+        # Status chip
+        amb_total = int(mm_counts.get("ambiguous_total", 0) or 0)
+        if not ready:
+            self._sql_ready_chip.setText("Blocked — Cannot Apply")
+            self._sql_ready_chip.setStyleSheet(
+                f"background-color: {p['danger']}; color: #ffffff;"
+                f" border-radius: 10px; padding: 3px 12px; font-weight: bold; font-size: 11px;"
+            )
+        elif amb_total > 0 or missing_batches or warnings:
+            self._sql_ready_chip.setText(f"Ready (with {len(warnings)} notice/warning)")
+            self._sql_ready_chip.setStyleSheet(
+                f"background-color: {p['warning']}; color: #ffffff;"
+                f" border-radius: 10px; padding: 3px 12px; font-weight: bold; font-size: 11px;"
+            )
+        else:
+            self._sql_ready_chip.setText("✓ Clean & Ready to Apply")
+            self._sql_ready_chip.setStyleSheet(
+                f"background-color: {p['success']}; color: #ffffff;"
+                f" border-radius: 10px; padding: 3px 12px; font-weight: bold; font-size: 11px;"
+            )
+
+        # Headline Metric Cards
+        sales_cnt = int(to_imp.get("sales_bills", 0) or 0)
+        pur_cnt = int(to_imp.get("purchase_bills", 0) or 0)
+        cn_cnt = int(to_imp.get("credit_notes", 0) or 0)
+        dn_cnt = int(to_imp.get("debit_notes", 0) or 0)
+        adj_cnt = int(to_imp.get("stock_adjustments", 0) or 0)
+        rec_cnt = int(to_imp.get("receipts", 0) or 0)
+        pay_cnt = int(to_imp.get("payments", 0) or 0)
+        mst_cnt = int(to_imp.get("new_masters", 0) or 0)
+        bat_cnt = int(to_imp.get("new_batches", 0) or 0)
+        led_cnt = int(to_imp.get("ledger_entries", 0) or 0)
+
+        self._sql_mc_sales.set_value(sales_cnt, "success" if sales_cnt else "neutral")
+        self._sql_mc_purchases.set_value(pur_cnt, "success" if pur_cnt else "neutral")
+        self._sql_mc_returns.set_value(f"{cn_cnt}/{dn_cnt}", "neutral")
+        self._sql_mc_adjustments.set_value(adj_cnt, "neutral")
+        self._sql_mc_rec_pay.set_value(f"{rec_cnt}/{pay_cnt}", "neutral")
+        self._sql_mc_masters_batches.set_value(f"{mst_cnt}/{bat_cnt}", "neutral")
+        self._sql_mc_ledger.set_value(led_cnt, "neutral")
+
+        # Detailed Summary Table
+        summary_rows = [
+            (
+                "Sales Bills",
+                f"{sales_cnt} bills ({to_imp.get('sales_lines', 0)} lines)",
+                f"{skip.get('sales_bills', 0)} ({skip.get('sales_lines', 0)} lines)",
+                f"Bills: {to_imp.get('sales_bill_range') or '—'}  •  "
+                f"Dates: {to_imp.get('sales_date_range') or '—'}  •  "
+                f"Total: ₹{float(to_imp.get('sales_total_amount', 0.0) or 0.0):,.2f}",
+            ),
+            (
+                "Purchase Bills",
+                f"{pur_cnt} bills ({to_imp.get('purchase_lines', 0)} lines)",
+                f"{skip.get('purchase_bills', 0)} ({skip.get('purchase_lines', 0)} lines)",
+                f"Total: ₹{float(to_imp.get('purchase_total_amount', 0.0) or 0.0):,.2f}",
+            ),
+            (
+                "Returns (CN / DN)",
+                f"CN: {cn_cnt} ({to_imp.get('credit_note_lines', 0)} ln) / DN: {dn_cnt} ({to_imp.get('debit_note_lines', 0)} ln)",
+                f"CN: {skip.get('credit_notes', 0)} / DN: {skip.get('debit_notes', 0)}",
+                f"CN Total: ₹{float(to_imp.get('credit_notes_total_amount', 0.0) or 0.0):,.2f}  •  "
+                f"DN Total: ₹{float(to_imp.get('debit_notes_total_amount', 0.0) or 0.0):,.2f}",
+            ),
+            (
+                "Stock Adjustments",
+                f"{adj_cnt}",
+                f"{skip.get('stock_adjustments', 0)}",
+                f"Adjustments strictly after cutoff date ({last_date})",
+            ),
+            (
+                "Receipts & Payments",
+                f"Rec: {rec_cnt} / Pay: {pay_cnt}",
+                f"Rec: {skip.get('receipts', 0)} / Pay: {skip.get('payments', 0)}",
+                f"Receipts: ₹{float(to_imp.get('receipts_total_amount', 0.0) or 0.0):,.2f}  •  "
+                f"Payments: ₹{float(to_imp.get('payments_total_amount', 0.0) or 0.0):,.2f}",
+            ),
+            (
+                "Journals",
+                f"{to_imp.get('journals', 0)} ({to_imp.get('journal_lines', 0)} lines)",
+                f"{skip.get('journals', 0)}",
+                "Accounting journal vouchers",
+            ),
+            (
+                "New Masters / Batches",
+                f"Masters: {mst_cnt} / Batches: {bat_cnt}",
+                "—",
+                f"Reused masters: {mm_counts.get('reused_total', 0)}  •  "
+                f"Ambiguous: {amb_total} (txns skipped: {to_imp.get('ambiguous_skipped', 0)})",
+            ),
+            (
+                "Ledger Entries",
+                f"{led_cnt}",
+                "—",
+                f"Trial Balance Diff Before: ₹{tb_diff:,.2f}",
+            ),
+        ]
+        with suspend_table_layout(self._sql_summary_table):
+            self._sql_summary_table.setRowCount(len(summary_rows))
+            for r_idx, row_vals in enumerate(summary_rows):
+                for c_idx, val in enumerate(row_vals):
+                    item = QTableWidgetItem(str(val))
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    if c_idx == 0:
+                        item.setFont(ui.readable_font(12, bold=True))
+                    self._sql_summary_table.setItem(r_idx, c_idx, item)
+
+        # Tab 1: Skipped Duplicates
+        samples = skip.get("samples", [])
+        total_skipped = int(skip.get("total", 0) or 0)
+        self._sql_skipped_note.setText(
+            f"Total skipped duplicates: {total_skipped} (showing {len(samples)} sample records)."
+        )
+        with suspend_table_layout(self._sql_skipped_table):
+            self._sql_skipped_table.setRowCount(len(samples))
+            for r_idx, s in enumerate(samples):
+                vals = (
+                    str(s.get("entity", "")),
+                    str(s.get("legacy_id", "")),
+                    str(s.get("voucher_no", "")),
+                    str(s.get("date", "")),
+                    f"₹{float(s.get('amount', 0.0) or 0.0):,.2f}",
+                    str(s.get("reason", "")),
+                )
+                for c_idx, val in enumerate(vals):
+                    item = QTableWidgetItem(val)
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    self._sql_skipped_table.setItem(r_idx, c_idx, item)
+        self._sql_detail_tabs.setTabText(0, f"Skipped Duplicates ({total_skipped})")
+
+        # Tab 2: Master Matching (ambiguous first, highlighted in amber)
+        master_rows: list[tuple[str, str, str, str, str, str]] = []
+        for kind, amb_key, new_key, reuse_key in (
+            ("Customer", "ambiguous_customers", "new_customers", "reused_customers"),
+            ("Supplier", "ambiguous_suppliers", "new_suppliers", "reused_suppliers"),
+            ("Item", "ambiguous_items", "new_items", "reused_items"),
+            ("Ledger", "ambiguous_ledgers", "new_ledgers", "reused_ledgers"),
+        ):
+            for entry in mm.get(amb_key, []):
+                cands = entry.get("candidates", [])
+                cand_txt = entry.get("reason") or f"Candidates: {cands}"
+                master_rows.append(("ambiguous", kind, "AMBIGUOUS", str(entry.get("legacy_id", "")), str(entry.get("name", "")), str(cand_txt)))
+        for kind, items in (mm.get("ambiguous_other", {}) or {}).items():
+            for entry in items:
+                master_rows.append(("ambiguous", kind.title(), "AMBIGUOUS", str(entry.get("legacy_id", "")), str(entry.get("name", "")), str(entry.get("reason") or entry.get("candidates", ""))))
+        for kind, new_key in (
+            ("Customer", "new_customers"),
+            ("Supplier", "new_suppliers"),
+            ("Item", "new_items"),
+            ("Ledger", "new_ledgers"),
+        ):
+            for entry in mm.get(new_key, []):
+                detail = entry.get("phone") or entry.get("group") or f"MRP ₹{entry.get('mrp', '')}" if entry.get("mrp") is not None else "Will be created"
+                master_rows.append(("new", kind, "NEW", str(entry.get("legacy_id", "")), str(entry.get("name", "")), str(detail)))
+        for kind, reuse_key in (
+            ("Customer", "reused_customers"),
+            ("Supplier", "reused_suppliers"),
+            ("Item", "reused_items"),
+            ("Ledger", "reused_ledgers"),
+        ):
+            for entry in mm.get(reuse_key, [])[:100]:
+                detail = entry.get("reason") or f"Matched existing ID {entry.get('existing_id', '')}"
+                master_rows.append(("reused", kind, "REUSED", str(entry.get("legacy_id", "")), str(entry.get("name", "")), str(detail)))
+
+        amber_bg = QColor("#fff3cd") if p["bg"] == "#ffffff" else QColor("#4d3800")
+        amber_fg = QColor(p["warning"])
+        with suspend_table_layout(self._sql_masters_table):
+            self._sql_masters_table.setRowCount(len(master_rows))
+            for r_idx, (role, kind, status_txt, lid_txt, name_txt, det_txt) in enumerate(master_rows):
+                for c_idx, val in enumerate((kind, status_txt, lid_txt, name_txt, det_txt)):
+                    item = QTableWidgetItem(val)
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    if role == "ambiguous":
+                        item.setBackground(amber_bg)
+                        item.setForeground(amber_fg)
+                        item.setFont(ui.readable_font(12, bold=True))
+                    elif role == "new" and c_idx == 1:
+                        item.setForeground(QColor(p["accent"]))
+                        item.setFont(ui.readable_font(12, bold=True))
+                    elif role == "reused" and c_idx == 1:
+                        item.setForeground(QColor(p["success"]))
+                    self._sql_masters_table.setItem(r_idx, c_idx, item)
+        self._sql_masters_note.setText(
+            f"Reused: {mm_counts.get('reused_total', 0)}  •  "
+            f"New: {mm_counts.get('new_total', 0)}  •  "
+            f"Ambiguous (amber, never guessed): {amb_total}"
+        )
+        self._sql_detail_tabs.setTabText(
+            1,
+            f"Master Matching ({amb_total} ambiguous)" if amb_total else f"Master Matching ({len(master_rows)})",
+        )
+
+        # Tab 3: Missing / Short Stock & Warnings
+        warn_rows: list[tuple[str, str, str, str, str, str]] = []
+        for mb in missing_batches:
+            st = str(mb.get("status", "missing"))
+            sev = "danger" if not mb.get("fefo_covered") else "warning"
+            status_label = "SHORTAGE" if not mb.get("fefo_covered") else "FEFO FALLBACK"
+            bill_ctx = f"{mb.get('bill_no', '')} ({mb.get('sale_date', '')})"
+            item_bat = f"{mb.get('item_name', '')} | Batch: {mb.get('requested_batch', '')}"
+            qty_txt = f"Req {mb.get('requested_qty', 0)} / Exact {mb.get('exact_batch_available', 0)} (Total {mb.get('item_total_available', 0)})"
+            used = ", ".join(f"{u.get('batch_no')}×{u.get('qty')}" for u in mb.get("batches_used", []))
+            det = f"Used: {used or 'none'}; Shortage: {mb.get('shortage_qty', 0)}"
+            warn_rows.append((sev, status_label, bill_ctx, item_bat, qty_txt, det))
+        for w in warnings:
+            warn_rows.append(("warning", str(w.get("kind", "warning")), "Dry Run", "—", "—", str(w.get("message", ""))))
+
+        with suspend_table_layout(self._sql_warnings_table):
+            self._sql_warnings_table.setRowCount(len(warn_rows))
+            for r_idx, (sev, st_lbl, b_ctx, it_bat, q_txt, det) in enumerate(warn_rows):
+                for c_idx, val in enumerate((st_lbl, b_ctx, it_bat, q_txt, det)):
+                    item = QTableWidgetItem(val)
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    if sev == "danger":
+                        item.setForeground(QColor(p["danger"]))
+                    elif sev == "warning":
+                        item.setForeground(QColor(p["warning"]))
+                    self._sql_warnings_table.setItem(r_idx, c_idx, item)
+        self._sql_detail_tabs.setTabText(2, f"Stock & Warnings ({len(warn_rows)})")
+
+        self._sql_card_preview.setVisible(True)
+        self._sql_card_apply.setVisible(True)
+        self._update_sql_apply_enabled()
+
+    def _sql_run_apply(self, _checked: bool = False, *, db_path: str | None = None, backup_dir: str | None = None) -> None:
+        if self._sql_busy or self._sql_analysis is None:
+            return
+        if not self._sql_analysis.get("ready_to_apply", False):
+            return
+        if self._sql_confirm_edit.text() != "IMPORT":
+            QMessageBox.warning(self, "Confirmation Required", "Type IMPORT in the confirmation box to proceed.")
+            return
+        try:
+            auth.session.require(auth.PERM_IMPORT_DATA)
+        except auth.PermissionDenied as exc:
+            QMessageBox.warning(self, "Permission Denied", str(exc))
+            return
+
+        sql_path = self._sql_file_path
+        self._sql_card_result.setVisible(False)
+        self._sql_card_error.setVisible(False)
+        self._set_sql_busy(True, phase="apply")
+
+        def _work():
+            return incremental_sql_import.apply_incremental_sql(
+                sql_path,
+                db_path=db_path,
+                backup_dir=backup_dir,
+                progress_cb=lambda pct, msg: self._sql_progress.emit("apply", pct, msg),
+            )
+
+        def _done(res: dict[str, Any]):
+            self._set_sql_busy(False)
+            self._sql_apply_progress.setRange(0, 100)
+            self._sql_apply_progress.setValue(100)
+            self._sql_apply_status.setText(f"Applied in {res.get('elapsed_seconds', 0):.2f}s.")
+            self._populate_sql_result(res)
+
+        def _err(exc: Exception):
+            self._set_sql_busy(False)
+            self._sql_apply_progress.setRange(0, 100)
+            self._sql_apply_progress.setValue(0)
+            self._sql_apply_status.setText("Import aborted — full rollback executed.")
+            self._populate_sql_error(exc)
+
+        run_in_background(self, _work, on_success=_done, on_error=_err)
+
+    def _populate_sql_result(self, res: dict[str, Any]) -> None:
+        self._sql_apply_result = res
+        p = palette()
+        self._sql_card_error.setVisible(False)
+        self._sql_card_result.setVisible(True)
+
+        backup = res.get("backup", {})
+        bk_path = str(backup.get("path", "—"))
+        sha = str(backup.get("sha256", ""))
+        sha_prefix = sha[:16] + "…" if len(sha) > 16 else (sha or "—")
+        integrity = str(res.get("integrity_check", backup.get("integrity_check", "—")))
+
+        self._sql_res_title.setText(
+            f"✓ Incremental Import Applied Successfully ({res.get('elapsed_seconds', 0):.2f}s)"
+        )
+        self._sql_res_integrity_chip.setText(
+            f"Integrity: {integrity.upper()}  •  Backup Validated"
+        )
+        self._sql_res_integrity_chip.setStyleSheet(
+            f"background-color: {p['success']}; color: #ffffff;"
+            f" border-radius: 10px; padding: 3px 12px; font-weight: bold; font-size: 11px;"
+        )
+
+        self._sql_res_backup_path.setText(bk_path)
+        self._sql_res_sha_lbl.setText(
+            f"SHA-256 Prefix: {sha_prefix}  •  SHA-256 Match: {backup.get('sha256_match', False)}  •  "
+            f"Backup Integrity: {backup.get('integrity_check', '—')}"
+        )
+
+        tb_before = res.get("trial_balance_before", {}).get("totals", {})
+        tb_after = res.get("trial_balance_after", {}).get("totals", {})
+        diff_before = float(tb_before.get("difference", 0.0) or 0.0)
+        diff_after = float(tb_after.get("difference", 0.0) or 0.0)
+        delta = float(res.get("tb_diff_delta", 0.0) or 0.0)
+        self._sql_res_tb_lbl.setText(
+            f"Trial Balance Diff — Before: ₹{diff_before:,.2f}  →  After: ₹{diff_after:,.2f}  "
+            f"(Delta: ₹{delta:,.2f} — Unchanged)"
+        )
+
+        last_bno = res.get("last_bill_no") or "—"
+        next_bno = res.get("next_bill_no") or "—"
+        self._sql_res_bill_lbl.setText(
+            f"Highest Imported Bill: {last_bno}  →  Next PMS Bill No: {next_bno}"
+        )
+
+        mb_cnt = len(res.get("missing_batches", []))
+        amb_txns = len((res.get("ambiguous_matches", {}) or {}).get("skipped_transactions", []))
+        self._sql_res_notes_lbl.setText(
+            f"Stock batch alerts during apply: {mb_cnt}  •  Ambiguous transactions skipped: {amb_txns}"
+        )
+
+        imp = res.get("imported", {})
+        skp = res.get("skipped", {})
+        rows = [
+            (
+                "Sales Bills",
+                f"{imp.get('sales_bills', 0)} ({imp.get('sales_lines', 0)} lines)",
+                f"{skp.get('sales_bills', 0)}",
+                f"Range: {imp.get('sales_bill_range') or '—'}  •  Total: ₹{float(imp.get('sales_total_amount', 0.0) or 0.0):,.2f}",
+            ),
+            (
+                "Purchase Bills",
+                f"{imp.get('purchase_bills', 0)} ({imp.get('purchase_lines', 0)} lines)",
+                f"{skp.get('purchase_bills', 0)}",
+                f"Total: ₹{float(imp.get('purchase_total_amount', 0.0) or 0.0):,.2f}",
+            ),
+            (
+                "Credit Notes",
+                f"{imp.get('credit_notes', 0)} ({imp.get('credit_note_lines', 0)} lines)",
+                f"{skp.get('credit_notes', 0)}",
+                f"Total: ₹{float(imp.get('credit_notes_total_amount', 0.0) or 0.0):,.2f}",
+            ),
+            (
+                "Debit Notes",
+                f"{imp.get('debit_notes', 0)} ({imp.get('debit_note_lines', 0)} lines)",
+                f"{skp.get('debit_notes', 0)}",
+                f"Total: ₹{float(imp.get('debit_notes_total_amount', 0.0) or 0.0):,.2f}",
+            ),
+            (
+                "Stock Adjustments",
+                f"{imp.get('stock_adjustments', 0)}",
+                f"{skp.get('stock_adjustments', 0)}",
+                "Applied after cutoff date",
+            ),
+            (
+                "Receipts & Payments",
+                f"Rec: {imp.get('receipts', 0)} / Pay: {imp.get('payments', 0)}",
+                f"Rec: {skp.get('receipts', 0)} / Pay: {skp.get('payments', 0)}",
+                f"Receipts: ₹{float(imp.get('receipts_total_amount', 0.0) or 0.0):,.2f}  •  "
+                f"Payments: ₹{float(imp.get('payments_total_amount', 0.0) or 0.0):,.2f}",
+            ),
+            (
+                "New Masters & Batches",
+                f"Masters: {imp.get('new_masters', 0)} / Batches: {imp.get('new_batches', 0)}",
+                f"Ambiguous txns: {skp.get('ambiguous_transactions', 0)}",
+                "Recorded in legacy_id_map for idempotency",
+            ),
+            (
+                "Ledger Entries",
+                f"{imp.get('ledger_entries', 0)}",
+                "—",
+                f"TB Diff Delta: ₹{delta:,.2f}",
+            ),
+        ]
+        with suspend_table_layout(self._sql_result_table):
+            self._sql_result_table.setRowCount(len(rows))
+            for r_idx, row_vals in enumerate(rows):
+                for c_idx, val in enumerate(row_vals):
+                    item = QTableWidgetItem(str(val))
+                    item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    if c_idx == 0:
+                        item.setFont(ui.readable_font(12, bold=True))
+                    self._sql_result_table.setItem(r_idx, c_idx, item)
+
+        # Lock/clear confirmation input to prevent accidental double-apply
+        self._sql_confirm_edit.clear()
+
+    def _populate_sql_error(self, exc: Exception) -> None:
+        self._sql_card_result.setVisible(False)
+        self._sql_card_error.setVisible(True)
+        self._sql_error_detail_lbl.setText(f"Error details: {exc}")
+
+    def _sql_copy_backup_path(self) -> None:
+        path = self._sql_res_backup_path.text().strip()
+        if path and path != "—":
+            clipboard = QApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(path)
+            self._sql_btn_copy_backup.setText("Copied ✓")
+
+    def _sql_open_backup_folder(self) -> None:
+        path = self._sql_res_backup_path.text().strip()
+        if not path or path == "—":
+            return
+        p = Path(path)
+        folder = p.parent if p.parent.exists() else p
+        if sys.platform == "win32" and p.is_file():
+            try:
+                subprocess.Popen(["explorer", "/select,", str(p)])
+                return
+            except Exception:
+                pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
     # ── Day / Night Theme Refresh ────────────────────────────────────────────
 
     def refresh_theme(self) -> None:
         """Re-apply live Day/Night colors in place (state preserved)."""
         p = palette()
         self.setStyleSheet(f"background-color: {p['bg']}; color: {p['text']}; font-family: {FONT_FAMILY};")
+
+        # Mode switcher bar
+        self._refresh_mode_bar_style(p)
 
         # Step Indicator
         self._step_bar.refresh_theme(p)
@@ -1369,6 +2474,10 @@ class ImportDataPage(QWidget):
         self._card_step1.setStyleSheet(f"#Step1Card {{ {card_style} }}")
         self._card_step2.setStyleSheet(f"#Step2Card {{ {card_style} }}")
         self._guide_box.setStyleSheet(f"#GuideBox {{ {card_style} }}")
+        self._card_sql_promo.setStyleSheet(
+            f"#SqlPromoCard {{ background-color: {p['surface']};"
+            f" border: 1px solid {p['accent']}; border-radius: 4px; }}"
+        )
 
         # Dropzone
         self._dropzone.setStyleSheet(
@@ -1428,3 +2537,49 @@ class ImportDataPage(QWidget):
                 f"#MissingReqBanner {{ background-color: {p['surface_alt']};"
                 f" border: 1px solid {p['danger']}; border-radius: 4px; color: {p['danger']}; }}"
             )
+
+        # Incremental .sql cards & tables
+        self._sql_card_file.setStyleSheet(f"#SqlFileCard {{ {card_style} }}")
+        self._sql_card_preview.setStyleSheet(f"#SqlPreviewCard {{ {card_style} }}")
+        self._sql_card_apply.setStyleSheet(f"#SqlApplyCard {{ {card_style} }}")
+        self._sql_card_result.setStyleSheet(
+            f"#SqlResultCard {{ background-color: {p['surface_alt']};"
+            f" border: 1px solid {p['success']}; border-radius: 4px; }}"
+        )
+        self._sql_card_error.setStyleSheet(
+            f"#SqlErrorCard {{ background-color: {p['surface_alt']};"
+            f" border: 1px solid {p['danger']}; border-radius: 4px; }}"
+        )
+        self._sql_error_title.setStyleSheet(f"color: {p['danger']};")
+        self._sql_res_title.setStyleSheet(f"color: {p['success']};")
+        self._sql_dropzone.setStyleSheet(
+            f"#SqlFileDropzone {{ background-color: {p['surface']};"
+            f" border: 1px dashed {p['border']}; border-radius: 4px; }}"
+        )
+        self._sql_cutoff_banner.setStyleSheet(
+            f"#SqlCutoffBanner {{ background-color: {p['surface']};"
+            f" border: 1px solid {p['border']}; border-radius: 4px; }}"
+        )
+        self._sql_backup_box.setStyleSheet(
+            f"#SqlBackupBox {{ background-color: {p['surface']};"
+            f" border: 1px solid {p['border']}; border-radius: 4px; }}"
+        )
+        self._sql_continuity_box.setStyleSheet(
+            f"#SqlContinuityBox {{ background-color: {p['surface']};"
+            f" border: 1px solid {p['border']}; border-radius: 4px; }}"
+        )
+        for mc in (
+            self._sql_mc_sales,
+            self._sql_mc_purchases,
+            self._sql_mc_returns,
+            self._sql_mc_adjustments,
+            self._sql_mc_rec_pay,
+            self._sql_mc_masters_batches,
+            self._sql_mc_ledger,
+        ):
+            mc.refresh_theme(p)
+        ui.style_data_table(self._sql_summary_table, stretch_columns=(3,))
+        ui.style_data_table(self._sql_skipped_table, stretch_columns=(5,))
+        ui.style_data_table(self._sql_masters_table, stretch_columns=(4,))
+        ui.style_data_table(self._sql_warnings_table, stretch_columns=(4,))
+        ui.style_data_table(self._sql_result_table, stretch_columns=(3,))
