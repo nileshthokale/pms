@@ -384,7 +384,7 @@ def _load_db_snapshot(conn_or_cur: sqlite3.Connection | sqlite3.Cursor) -> dict[
             last_sale_date = str(max_dt_row[0])
 
         for r in conn_or_cur.execute(
-            "SELECT id, bill_no, sale_date, sale_time, net_amount, remarks FROM sales_invoices"
+            "SELECT id, bill_no, sale_date, sale_time, patient_name, net_amount, remarks FROM sales_invoices"
         ).fetchall():
             bno = str(r["bill_no"] or "").strip()
             if bno:
@@ -401,6 +401,7 @@ def _load_db_snapshot(conn_or_cur: sqlite3.Connection | sqlite3.Cursor) -> dict[
                 str(r["sale_date"] or ""),
                 str(r["sale_time"] or "").strip(),
                 round(float(r["net_amount"] or 0.0), 2),
+                _norm_text(r["patient_name"]) or "WALKIN",
             ))
 
     snap["cutoff"] = {
@@ -1311,11 +1312,20 @@ def _classify_delta(
         bill_num = int(bill_str) if bill_str.isdigit() else None
         lines = sale_items_by_vh.get(lid, [])
 
+        pat_norm = _norm_text(row[10])
+        is_walkin = (not bill_str) and pat_norm in ("", "WALKIN", "WALK-IN", "WALK IN")
+        voucher_ref = f"{fy_name}-{vh_type}-{vh_no}-S{lid}" if fy_name else f"{vh_type}-{vh_no}-S{lid}"
+
         if bill_str:
             base_bno = f"{fy_name}-{bill_str}" if fy_name else bill_str
             coll_bno = f"{base_bno}#{lid}"
+        elif is_walkin:
+            # Walk-in bills without a BillNo (BillNo=0/blank) must remain unnumbered
+            # (bill_no = ''), matching sales_invoices schema and earlier PMS walk-in bills.
+            base_bno = ""
+            coll_bno = ""
         else:
-            base_bno = f"{fy_name}-{vh_type}-{vh_no}-S{lid}" if fy_name else f"{vh_type}-{vh_no}-S{lid}"
+            base_bno = voucher_ref
             coll_bno = base_bno
 
         dup_reason = None
@@ -1325,10 +1335,12 @@ def _classify_delta(
             dup_reason = f"Legacy sale ID <= cutoff max ({max_sale_id})"
         elif lid in snap["existing_sale_remark_ids"]:
             dup_reason = "Matched in remarks"
-        elif coll_bno in snap["existing_bill_nos"]:
+        elif coll_bno and coll_bno in snap["existing_bill_nos"]:
             dup_reason = f"Bill {coll_bno} already exists"
-        elif not bill_str and base_bno in snap["existing_bill_nos"]:
+        elif not bill_str and not is_walkin and base_bno in snap["existing_bill_nos"]:
             dup_reason = f"Counter bill {base_bno} already exists"
+        elif not bill_str and voucher_ref in snap["existing_bill_nos"]:
+            dup_reason = f"Counter bill {voucher_ref} already exists"
         elif bill_str and (base_bno in snap["existing_bill_nos"] or bill_str in snap["existing_bill_nos"]):
             existing_b = snap["existing_bill_nos"].get(base_bno) or snap["existing_bill_nos"].get(bill_str)
             if max_sale_id == 0:
@@ -1342,14 +1354,14 @@ def _classify_delta(
                 dup_reason = f"Bill {bill_str} <= cutoff bill {last_bill_num}"
             elif not bill_str and last_sale_date and (
                 sdate < last_sale_date
-                or (sdate == last_sale_date and (sdate, stime, round(net_amt, 2)) in snap["existing_sale_sigs"])
+                or (sdate == last_sale_date and (sdate, stime, round(net_amt, 2), pat_norm or "WALKIN") in snap["existing_sale_sigs"])
             ):
                 dup_reason = "Pre-cutoff / existing counter sale"
 
         if dup_reason:
             skip_sale_bills += 1
             skip_sale_lines += len(lines)
-            _add_skip_sample("sale", lid, base_bno, sdate, net_amt, dup_reason)
+            _add_skip_sample("sale", lid, base_bno or voucher_ref, sdate, net_amt, dup_reason)
             continue
 
         # Check ambiguous master
@@ -1370,17 +1382,22 @@ def _classify_delta(
         if amb_reasons:
             skip_sale_bills += 1
             skip_sale_lines += len(lines)
-            ambiguous_txns.append({"entity": "sale", "legacy_id": lid, "bill_no": base_bno, "reasons": amb_reasons})
-            warnings.append({"kind": "ambiguous_transaction_skipped", "message": f"Skipped sale {base_bno} (ID {lid}): {'; '.join(amb_reasons)}"})
+            ambiguous_txns.append({"entity": "sale", "legacy_id": lid, "bill_no": base_bno or voucher_ref, "reasons": amb_reasons})
+            warnings.append({"kind": "ambiguous_transaction_skipped", "message": f"Skipped sale {base_bno or voucher_ref} (ID {lid}): {'; '.join(amb_reasons)}"})
             continue
 
-        final_bno = base_bno if base_bno not in sale_bnos_seen else f"{base_bno}#{lid}"
-        sale_bnos_seen.add(final_bno)
+        if is_walkin:
+            final_bno = ""
+        else:
+            final_bno = base_bno if base_bno not in sale_bnos_seen else f"{base_bno}#{lid}"
+            sale_bnos_seen.add(final_bno)
         delta_sales.append({
             "legacy_id": lid,
             "date": sdate,
             "bill_no": final_bno,
+            "voucher_ref": voucher_ref,
             "bill_num": bill_num,
+            "is_walkin": is_walkin,
             "row": row,
             "lines": lines,
             "vhdetails": vhdetails["salesvhdetail"].get(lid, []),
@@ -1814,10 +1831,17 @@ def _classify_delta(
     sale_dates = [s["date"] for s in delta_sales if s["date"]]
     sales_bill_range = f"{min(sale_nums)} .. {max(sale_nums)}" if sale_nums else ""
     sales_date_range = f"{min(sale_dates)} .. {max(sale_dates)}" if sale_dates else ""
+    walkin_bills_no_number = sum(1 for s in delta_sales if s.get("is_walkin"))
+    if walkin_bills_no_number > 0:
+        warnings.append({
+            "kind": "walkin_bills_no_number",
+            "message": f"walkin bills (no number): {walkin_bills_no_number}",
+        })
 
     to_import = {
         "sales_bills": len(delta_sales),
         "sales_lines": sum(len(s["lines"]) for s in delta_sales),
+        "walkin_bills_no_number": walkin_bills_no_number,
         "sales_bill_range": sales_bill_range,
         "sales_date_range": sales_date_range,
         "sales_total_amount": round(sum(_number(s["row"][7]) for s in delta_sales), 2),
@@ -2537,6 +2561,7 @@ def apply_incremental_sql(
         imported_counts = {
             "sales_bills": 0,
             "sales_lines": 0,
+            "walkin_bills_no_number": 0,
             "sales_total_amount": 0.0,
             "purchase_bills": 0,
             "purchase_lines": 0,
@@ -2761,6 +2786,7 @@ def apply_incremental_sql(
                 _check_inject("sales")
                 r = obj["row"]
                 bno = obj["bill_no"]
+                acct_voucher_no = bno or obj.get("voucher_ref") or f"SALE-{leg_id}"
                 cust_leg = int(r[9]) if r[9] is not None else 7
                 cust_id = maps["customer_by_ledger"].get(cust_leg) or maps["customer_by_ledger"].get(7)
                 doc_id = maps["doctor"].get(r[13]) if r[13] is not None else None
@@ -2941,12 +2967,14 @@ def apply_incremental_sql(
                 _check_inject("accounting")
                 imported_counts["ledger_entries"] += _post_voucher_accounting_cur(
                     cur, source_table="salesvhdetail", vh_rows=obj["vhdetails"],
-                    reference_id=new_sale_id, voucher_no=bno, tx_date=ev_date, tx_time=_text(r[5]),
+                    reference_id=new_sale_id, voucher_no=acct_voucher_no, tx_date=ev_date, tx_time=_text(r[5]),
                     ledger_map=maps["ledger"],
                     posting_fallback_fn=(lambda sid=new_sale_id: posting_engine.post_counter_sale(sid, cur=cur)) if _number(r[7]) > 0 else None,
                     warnings=warnings,
                 )
                 imported_counts["sales_bills"] += 1
+                if obj.get("is_walkin"):
+                    imported_counts["walkin_bills_no_number"] += 1
                 imported_counts["sales_total_amount"] += _number(r[7])
 
             elif kind == "cn":
@@ -3288,4 +3316,199 @@ def apply_incremental_sql(
         "integrity_check": integrity,
         "elapsed_seconds": round(time.time() - started, 3),
         "warnings": warnings,
+    }
+
+
+# ── Cleanup Helper for Incrementally Imported Walk-In Bill Numbers ───────────
+
+_WALKIN_FIX_WHERE = """
+    UPPER(TRIM(COALESCE(patient_name, ''))) IN ('WALKIN', 'WALK-IN', 'WALK IN')
+    AND TRIM(COALESCE(bill_no, '')) != ''
+    AND bill_no LIKE '%-%-S%'
+    AND remarks LIKE 'Legacy salesvhheader ID %; Vh %; BillNo 0%'
+"""
+
+
+def _collect_wrong_walkin_rows_cur(
+    cur: sqlite3.Cursor,
+) -> list[dict[str, Any]]:
+    """Return incrementally imported walk-in bills that wrongly received a bill_no."""
+    rows = cur.execute(
+        f"""
+        SELECT id, bill_no, sale_date, sale_time, patient_name, net_amount, remarks
+        FROM sales_invoices
+        WHERE {_WALKIN_FIX_WHERE}
+        ORDER BY id
+        """
+    ).fetchall()
+
+    existing_lmap: dict[int, str] = {}
+    if _table_exists(cur, "legacy_id_map"):
+        for mr in cur.execute(
+            "SELECT new_id, legacy_id FROM legacy_id_map WHERE entity = 'sale'"
+        ).fetchall():
+            existing_lmap[int(mr["new_id"])] = str(mr["legacy_id"])
+
+    affected: list[dict[str, Any]] = []
+    for r in rows:
+        bno = str(r["bill_no"] or "").strip()
+        if not re.search(r"-S\d+$", bno):
+            continue
+        rem = str(r["remarks"] or "")
+        leg_id: int | None = None
+        for m in _REMARK_ID_RE.finditer(rem):
+            if m.group(1).lower() in ("salesvhheader", "sale"):
+                leg_id = int(m.group(2))
+                break
+        affected.append({
+            "id": int(r["id"]),
+            "legacy_id": leg_id,
+            "old_bill_no": bno,
+            "new_bill_no": "",
+            "sale_date": str(r["sale_date"] or ""),
+            "sale_time": str(r["sale_time"] or ""),
+            "patient_name": str(r["patient_name"] or ""),
+            "net_amount": float(r["net_amount"] or 0.0),
+            "remarks": rem,
+            "in_legacy_id_map": int(r["id"]) in existing_lmap,
+        })
+    return affected
+
+
+def fix_imported_walkin_bill_numbers(
+    *,
+    db_path: str | os.PathLike[str] | None = None,
+    backup_dir: str | os.PathLike[str] | None = None,
+    dry_run: bool = False,
+    trigger_mobile_sync: bool = True,
+) -> dict[str, Any]:
+    """Clear erroneously assigned bill numbers on incrementally imported walk-in bills.
+
+    Targets exclusively incrementally imported walk-in bills (``BillNo 0`` in
+    ``remarks`` with ``; Vh ...;``, ``WALKIN`` patient name, and synthetic
+    ``*-S<legacy_id>`` ``bill_no``), leaving named bills, ledger transactions,
+    stock batches, amounts, dates, and earlier pre-cutoff legacy rows untouched.
+    """
+    resolved_db = _resolve_db_path(db_path)
+
+    if dry_run:
+        ro_conn = _open_readonly_conn(resolved_db)
+        try:
+            cur = ro_conn.cursor()
+            affected = _collect_wrong_walkin_rows_cur(cur)
+            tb_before = _compute_trial_balance_cur(cur)
+            next_bill_no = SalesDAO.generate_next_bill_no(cur=cur)
+        finally:
+            ro_conn.close()
+        return {
+            "dry_run": True,
+            "db_path": resolved_db,
+            "before_count": len(affected),
+            "after_count": len(affected),
+            "updated_count": 0,
+            "affected_rows": affected,
+            "tb_before": tb_before,
+            "trial_balance_before": tb_before,
+            "next_bill_no": next_bill_no,
+        }
+
+    backup_info = _create_validated_backup(resolved_db, backup_dir)
+
+    conn = sqlite3.connect(resolved_db, timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+
+    try:
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+
+        tb_before = _compute_trial_balance_cur(cur)
+        affected = _collect_wrong_walkin_rows_cur(cur)
+
+        cur.execute(
+            """CREATE TABLE IF NOT EXISTS legacy_id_map (
+                   entity TEXT NOT NULL,
+                   legacy_id TEXT NOT NULL,
+                   new_id INTEGER NOT NULL,
+                   PRIMARY KEY (entity, legacy_id)
+               )"""
+        )
+
+        legacy_id_map_inserted = 0
+        updated_count = 0
+        for item in affected:
+            if not item["in_legacy_id_map"] and item["legacy_id"] is not None:
+                cur.execute(
+                    "INSERT OR IGNORE INTO legacy_id_map (entity, legacy_id, new_id) "
+                    "VALUES ('sale', ?, ?)",
+                    (str(item["legacy_id"]), item["id"]),
+                )
+                if cur.rowcount > 0:
+                    legacy_id_map_inserted += 1
+                    item["in_legacy_id_map"] = True
+
+            cur.execute(
+                "UPDATE sales_invoices SET bill_no = '' WHERE id = ?",
+                (item["id"],),
+            )
+            updated_count += cur.rowcount
+
+        after_rows = _collect_wrong_walkin_rows_cur(cur)
+        after_count = len(after_rows)
+        if after_count != 0:
+            raise IncrementalImportError(
+                f"Expected 0 remaining wrong walk-in bill numbers after fix, found {after_count}."
+            )
+
+        tb_after = _compute_trial_balance_cur(cur)
+        tb_diff_delta = round(
+            tb_after["totals"]["difference"] - tb_before["totals"]["difference"],
+            2,
+        )
+        if abs(tb_diff_delta) > 0.01:
+            raise IncrementalImportError(
+                f"Trial Balance difference changed by {tb_diff_delta:+.2f} during walk-in fix. Rolling back."
+            )
+
+        integrity = cur.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise IncrementalImportError(
+                f"Database failed PRAGMA integrity_check after walk-in fix: {integrity}"
+            )
+
+        next_bill_no = SalesDAO.generate_next_bill_no(cur=cur)
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+    if trigger_mobile_sync and updated_count > 0:
+        threading.Thread(
+            target=notify_data_changed,
+            args=("fix_imported_walkin_bill_numbers",),
+            daemon=True,
+        ).start()
+
+    return {
+        "dry_run": False,
+        "db_path": resolved_db,
+        "backup": backup_info,
+        "before_count": len(affected),
+        "after_count": after_count,
+        "updated_count": updated_count,
+        "legacy_id_map_inserted": legacy_id_map_inserted,
+        "affected_rows": affected,
+        "tb_before": tb_before,
+        "tb_after": tb_after,
+        "trial_balance_before": tb_before,
+        "trial_balance_after": tb_after,
+        "tb_diff_delta": tb_diff_delta,
+        "integrity_check": integrity,
+        "next_bill_no": next_bill_no,
     }

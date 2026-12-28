@@ -26,6 +26,7 @@ from database.incremental_sql_import import (
     IncrementalImportError,
     analyze_incremental_sql,
     apply_incremental_sql,
+    fix_imported_walkin_bill_numbers,
 )
 from database.item_dao import ItemDAO
 from database.ledger_dao import LedgerDAO
@@ -956,4 +957,225 @@ def test_import_data_page_sql_ui_flow(tmp_path: Path, monkeypatch: pytest.Monkey
         page.close()
         page.deleteLater()
         app.processEvents()
+
+
+def test_walkin_billno_zero_imports_blank_and_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Walk-in (BillNo=0) sales import with bill_no='', report dry-run count, and stay idempotent."""
+    db_path = tmp_path / "walkin_pms.db"
+    ids = _seed_synthetic_pms_db(db_path, monkeypatch)
+    backup_dir = tmp_path / "backups"
+
+    sql_text = _build_synthetic_sql(tmp_path / "base.sql").read_text(encoding="utf-8")
+    # Append two same-day walk-in bills (BillNo=0, one empty PatientName, one 'WALKIN')
+    extra_walkins = """
+INSERT INTO `salesvhheader` VALUES (1007,13,'Cash',240,'2026-12-01','01:10 PM','',60,0,7,'','','',1,60,'N',0,0,0,0,0,60),(1008,13,'Cash',240,'2026-12-01','04:45 PM','',90,0,7,'WALKIN','','',1,90,'N',0,0,0,0,0,90);
+INSERT INTO `salesitemdetail` VALUES (507,1007,1,'10','B-EXIST-LATE','2028-01-31',30,2,30,30,'N',0,0,60,NULL,NULL,NULL,NULL,NULL),(508,1008,1,'10','B-PUR-NEW','2028-06-30',30,3,30,30,'N',0,0,90,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO `salesvhdetail` VALUES (22,13,'2026-12-01',1007,'DR',1,60,'Cash'),(23,13,'2026-12-01',1007,'CR',2,60,'Sale'),(24,13,'2026-12-01',1008,'DR',1,90,'Cash'),(25,13,'2026-12-01',1008,'CR',2,90,'Sale');
+"""
+    sql_path = tmp_path / "walkin_synthetic.sql"
+    sql_path.write_text(sql_text + extra_walkins, encoding="utf-8")
+
+    dry = analyze_incremental_sql(sql_path, db_path=db_path)
+    assert dry["to_import"]["sales_bills"] == 5  # 2345, 2346, 2347 + 2 walk-in bills
+    assert dry["to_import"]["walkin_bills_no_number"] == 2
+    assert any(
+        w["kind"] == "walkin_bills_no_number" and "walkin bills (no number): 2" in w["message"]
+        for w in dry["warnings"]
+    )
+
+    res = apply_incremental_sql(
+        sql_path,
+        db_path=db_path,
+        backup_dir=backup_dir,
+        trigger_mobile_sync=False,
+    )
+    assert res["imported"]["sales_bills"] == 5
+    assert res["imported"]["walkin_bills_no_number"] == 2
+    assert res["last_bill_no"] == "2026-2027-2347"
+    assert res["next_bill_no"] == "2026-2027-2348"
+    assert SalesDAO.generate_next_bill_no() == "2026-2027-2348"
+
+    conn = get_connection()
+    try:
+        walkin_rows = conn.execute(
+            "SELECT id, bill_no, patient_name, net_amount, remarks FROM sales_invoices "
+            "WHERE remarks LIKE '%BillNo 0%' ORDER BY id"
+        ).fetchall()
+        assert len(walkin_rows) == 2
+        for wr in walkin_rows:
+            assert wr["bill_no"] == ""
+            assert wr["patient_name"] == "WALKIN"
+            assert SalesDAO.display_bill_no(wr["bill_no"], "2026-2027", wr["patient_name"]) == ""
+        assert not conn.execute(
+            "SELECT 1 FROM sales_invoices WHERE bill_no LIKE '%-Cash-%'"
+        ).fetchall()
+
+        # Ledger entries keep stable Cash voucher_no even though sales_invoices.bill_no is ''
+        lt_cnt = conn.execute(
+            "SELECT COUNT(*) FROM ledger_transactions WHERE voucher_no LIKE '2026-2027-Cash-240-S100%'"
+        ).fetchone()[0]
+        assert lt_cnt == 4
+    finally:
+        conn.close()
+
+    # 2nd run must be 100% idempotent even with empty bill_no
+    res2 = apply_incremental_sql(
+        sql_path,
+        db_path=db_path,
+        backup_dir=backup_dir,
+        trigger_mobile_sync=False,
+    )
+    assert res2["imported"]["sales_bills"] == 0
+    assert res2["imported"]["walkin_bills_no_number"] == 0
+
+    # Even if legacy_id_map 'sale' rows were removed, remarks + signature matching prevents duplicate import
+    conn = get_connection()
+    try:
+        conn.execute("DELETE FROM legacy_id_map WHERE entity = 'sale'")
+        conn.commit()
+    finally:
+        conn.close()
+    dry_no_lmap = analyze_incremental_sql(sql_path, db_path=db_path)
+    assert dry_no_lmap["to_import"]["sales_bills"] == 0
+
+
+def test_fix_imported_walkin_bill_numbers_synthetic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """fix_imported_walkin_bill_numbers clears only incremental walk-in bills and preserves everything else."""
+    db_path = tmp_path / "fix_walkin.db"
+    ids = _seed_synthetic_pms_db(db_path, monkeypatch)
+    backup_dir = tmp_path / "backups"
+
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """CREATE TABLE IF NOT EXISTS legacy_id_map (
+                   entity TEXT NOT NULL, legacy_id TEXT NOT NULL, new_id INTEGER NOT NULL,
+                   PRIMARY KEY (entity, legacy_id)
+               )"""
+        )
+        # 1) Pre-cutoff old-migration walk-in row (empty patient_name) -> must NOT be touched
+        cur.execute(
+            """INSERT INTO sales_invoices (
+                   bill_no, sale_date, sale_time, sale_type, customer_id,
+                   patient_name, total_amount, net_amount, paid_amount, remarks
+               ) VALUES ('2026-2027-Cash-187-S72213', '2026-10-05', '10:00 AM', 'Cash', ?,
+                         '', 100, 100, 100, 'Legacy salesvhheader ID 72213; Vh Cash 187; BillNo 0')""",
+            (ids["walkin_id"],),
+        )
+        old_id = cur.lastrowid
+
+        # 2) Incrementally imported wrong walk-in row ('WALKIN' + Vh Cash 267 + BillNo 0) -> MUST be cleared
+        cur.execute(
+            """INSERT INTO sales_invoices (
+                   bill_no, sale_date, sale_time, sale_type, customer_id,
+                   patient_name, total_amount, net_amount, paid_amount, remarks
+               ) VALUES ('2026-2027-Cash-267-S73070', '2026-12-26', '11:38 AM', 'Cash', ?,
+                         'WALKIN', 299, 299, 299, 'Legacy salesvhheader ID 73070; Vh Cash 267; BillNo 0')""",
+            (ids["walkin_id"],),
+        )
+        wrong_id = cur.lastrowid
+
+        # 3) Named incremental bill -> must NOT be touched
+        cur.execute(
+            """INSERT INTO sales_invoices (
+                   bill_no, sale_date, sale_time, sale_type, customer_id,
+                   patient_name, total_amount, net_amount, paid_amount, remarks
+               ) VALUES ('2026-2027-2598', '2026-12-26', '07:30 PM', 'Cash', ?,
+                         'MRS TEST', 830, 830, 830, 'Legacy salesvhheader ID 73080; Vh Cash 267; BillNo 2598')""",
+            (ids["matched_cust_id"],),
+        )
+        named_id = cur.lastrowid
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Dry-run leaves DB untouched
+    fp_before = _file_fingerprint(db_path)
+    dry = fix_imported_walkin_bill_numbers(db_path=db_path, dry_run=True, trigger_mobile_sync=False)
+    assert _file_fingerprint(db_path) == fp_before
+    assert dry["before_count"] == 1
+    assert dry["affected_rows"][0]["id"] == wrong_id
+    assert dry["affected_rows"][0]["old_bill_no"] == "2026-2027-Cash-267-S73070"
+
+    # Apply fix
+    res = fix_imported_walkin_bill_numbers(
+        db_path=db_path, backup_dir=backup_dir, dry_run=False, trigger_mobile_sync=False
+    )
+    assert res["backup"]["validated"] is True
+    assert res["backup"]["sha256_match"] is True
+    assert res["before_count"] == 1
+    assert res["after_count"] == 0
+    assert res["updated_count"] == 1
+    assert res["legacy_id_map_inserted"] == 1
+    assert res["tb_diff_delta"] == 0.0
+    assert res["integrity_check"] == "ok"
+    assert res["next_bill_no"] == "2026-2027-2599"
+
+    conn = get_connection()
+    try:
+        assert conn.execute("SELECT bill_no FROM sales_invoices WHERE id = ?", (wrong_id,)).fetchone()[0] == ""
+        assert conn.execute("SELECT bill_no FROM sales_invoices WHERE id = ?", (old_id,)).fetchone()[0] == "2026-2027-Cash-187-S72213"
+        assert conn.execute("SELECT bill_no FROM sales_invoices WHERE id = ?", (named_id,)).fetchone()[0] == "2026-2027-2598"
+        lmap = conn.execute(
+            "SELECT new_id FROM legacy_id_map WHERE entity = 'sale' AND legacy_id = '73070'"
+        ).fetchone()
+        assert lmap is not None and lmap[0] == wrong_id
+    finally:
+        conn.close()
+
+
+@pytest.mark.skipif(
+    not (PROD_DB_PATH.is_file() and REAL_SQL_PATH.is_file()),
+    reason="Real pharmacy.db or PharmaWinner202612281203.sql not present",
+)
+def test_real_db_copy_fix_walkin_bill_numbers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify fix_imported_walkin_bill_numbers on a copy of data/pharmacy.db + idempotent re-run."""
+    prod_before = _file_fingerprint(PROD_DB_PATH)
+    db_copy = tmp_path / "pharmacy_walkin_copy.db"
+    shutil.copy2(PROD_DB_PATH, db_copy)
+    monkeypatch.setenv("PHARMACY_DB", str(db_copy))
+    backup_dir = tmp_path / "backups"
+
+    dry = fix_imported_walkin_bill_numbers(db_path=db_copy, dry_run=True, trigger_mobile_sync=False)
+    assert dry["tb_before"]["totals"]["difference"] == pytest.approx(-273666.0, abs=0.01)
+
+    if dry["before_count"] > 0:
+        assert dry["before_count"] == 64
+        lt_before = sqlite3.connect(db_copy).execute("SELECT COUNT(*), COALESCE(SUM(debit),0), COALESCE(SUM(credit),0) FROM ledger_transactions").fetchone()
+        sb_before = sqlite3.connect(db_copy).execute("SELECT COUNT(*), COALESCE(SUM(stock_qty),0) FROM stock_batches").fetchone()
+
+        res = fix_imported_walkin_bill_numbers(
+            db_path=db_copy, backup_dir=backup_dir, dry_run=False, trigger_mobile_sync=False
+        )
+        assert res["backup"]["validated"] is True
+        assert res["before_count"] == 64
+        assert res["after_count"] == 0
+        assert res["updated_count"] == 64
+        assert res["tb_diff_delta"] == 0.0
+        assert res["tb_after"]["totals"]["difference"] == pytest.approx(-273666.0, abs=0.01)
+        assert res["integrity_check"] == "ok"
+        assert res["next_bill_no"] == "2026-2027-2599"
+
+        conn = sqlite3.connect(db_copy)
+        try:
+            lt_after = conn.execute("SELECT COUNT(*), COALESCE(SUM(debit),0), COALESCE(SUM(credit),0) FROM ledger_transactions").fetchone()
+            sb_after = conn.execute("SELECT COUNT(*), COALESCE(SUM(stock_qty),0) FROM stock_batches").fetchone()
+            assert lt_after == lt_before
+            assert sb_after[0] == sb_before[0]
+            assert sb_after[1] == pytest.approx(sb_before[1], abs=1e-4)
+        finally:
+            conn.close()
+
+    # Re-running incremental .sql dry-run and apply must import 0 everywhere
+    dry_sql = analyze_incremental_sql(REAL_SQL_PATH, db_path=db_copy)
+    assert dry_sql["to_import"]["sales_bills"] == 0
+    assert dry_sql["to_import"]["walkin_bills_no_number"] == 0
+    res_sql = apply_incremental_sql(
+        REAL_SQL_PATH, db_path=db_copy, backup_dir=backup_dir, trigger_mobile_sync=False
+    )
+    assert res_sql["imported"]["sales_bills"] == 0
+    assert res_sql["tb_diff_delta"] == 0.0
+    assert _file_fingerprint(PROD_DB_PATH) == prod_before
+
 
