@@ -1109,31 +1109,42 @@ class _ItemPurchaseHistoryDialog(QDialog):
 class _ItemEntryBar(QWidget):
     """Entry bar for adding a single item to the invoice on a single horizontal row."""
 
-    _FLOOR_WIDTHS = {
-        "item_combo": 220,
+    _PROP_WEIGHTS = {
+        "item_combo": 24,
+        "pack_edit": 5,
+        "pay_qty_edit": 6,
+        "free_qty_edit": 5,
+        "batch_edit": 14,
+        "expiry_edit": 11,
+        "rate_edit": 9,
+        "mrp_edit": 9,
+        "discount_edit": 6,
+        "gst_edit": 5,
+    }
+    _FLOORS = {
+        "item_combo": 200,
         "pack_edit": 50,
-        "pay_qty_edit": 58,
-        "free_qty_edit": 48,
+        "pay_qty_edit": 54,
+        "free_qty_edit": 46,
         "batch_edit": 110,
-        "expiry_edit": 115,
-        "rate_edit": 78,
-        "mrp_edit": 80,
-        "discount_edit": 64,
+        "expiry_edit": 125,
+        "rate_edit": 76,
+        "mrp_edit": 76,
+        "discount_edit": 58,
         "gst_edit": 48,
     }
-    _PREFERRED_WIDTHS = {
-        "item_combo": 560,
-        "pack_edit": 70,
-        "pay_qty_edit": 78,
-        "free_qty_edit": 62,
-        "batch_edit": 195,
-        "expiry_edit": 125,
-        "rate_edit": 102,
-        "mrp_edit": 102,
-        "discount_edit": 82,
-        "gst_edit": 62,
+    _CAPS = {
+        "item_combo": 420,
+        "pack_edit": 90,
+        "pay_qty_edit": 100,
+        "free_qty_edit": 85,
+        "batch_edit": 220,
+        "expiry_edit": 145,
+        "rate_edit": 135,
+        "mrp_edit": 135,
+        "discount_edit": 100,
+        "gst_edit": 85,
     }
-    _MIN_DRAWABLE = 36
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1145,67 +1156,67 @@ class _ItemEntryBar(QWidget):
         self._in_refit = False
 
         main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(4, 2, 4, 2)
-        main_layout.setSpacing(3)
-        self.setFixedHeight(50)
+        main_layout.setContentsMargins(2, 2, 2, 2)
+        main_layout.setSpacing(4)
+        self.setFixedHeight(34)
 
         # Controls creation
         self.item_combo = SearchableComboBox(
             placeholder="Type item name...",
             max_visible=9,
             max_height=270,
-            max_width=560,
-            min_width=self._FLOOR_WIDTHS["item_combo"],
+            max_width=420,
+            min_width=200,
             allow_width_expansion=True,
             prefix_only=True,
         )
         self.item_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.item_combo.setMinimumWidth(self._FLOOR_WIDTHS["item_combo"])
-        self.item_combo.setMaximumWidth(self._PREFERRED_WIDTHS["item_combo"])
+        self.item_combo.setMinimumWidth(200)
+        self.item_combo.setMaximumWidth(420)
         self.item_combo.setFixedHeight(30)
         self.item_combo.setToolTip("Search and select medicine / item")
 
-        self.pack_edit = _make_entry_edit("Pack", min_width=self._FLOOR_WIDTHS["pack_edit"])
+        self.pack_edit = _make_entry_edit("Pack", min_width=50)
         self.pack_edit.setReadOnly(True)
         self.pack_edit.setFocusPolicy(Qt.NoFocus)
         self.pack_edit.setAlignment(Qt.AlignCenter)
         self.pack_edit.setFixedHeight(30)
         self.pack_edit.setToolTip("Pack size (auto-filled)")
 
-        self.pay_qty_edit = _make_entry_edit("0", min_width=self._FLOOR_WIDTHS["pay_qty_edit"])
+        self.pay_qty_edit = _make_entry_edit("0", min_width=55)
         self.pay_qty_edit.setFixedHeight(30)
         self.pay_qty_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.pay_qty_edit.setToolTip("Payable Quantity")
 
-        self.free_qty_edit = _make_entry_edit("0", min_width=self._FLOOR_WIDTHS["free_qty_edit"])
+        self.free_qty_edit = _make_entry_edit("0", min_width=46)
         self.free_qty_edit.setFixedHeight(30)
         self.free_qty_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.free_qty_edit.setToolTip("Free Quantity")
 
-        self.batch_edit = BatchLineEdit("Batch", min_width=self._FLOOR_WIDTHS["batch_edit"])
+        self.batch_edit = BatchLineEdit("Batch", min_width=115)
         self.batch_edit.setFixedHeight(30)
         self.batch_edit.batch_selected.connect(self._on_saved_batch_selected)
         self.batch_edit.textChanged.connect(self._on_batch_text_changed)
 
-        self.expiry_edit = ExpiryDateEdit(width=self._PREFERRED_WIDTHS["expiry_edit"])
+        self.expiry_edit = ExpiryDateEdit(width=120)
         self.expiry_edit.setFixedHeight(30)
 
-        self.rate_edit = _make_entry_edit("0.00", min_width=self._FLOOR_WIDTHS["rate_edit"])
+        self.rate_edit = _make_entry_edit("0.00", min_width=76)
         self.rate_edit.setFixedHeight(30)
         self.rate_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.rate_edit.setToolTip("Purchase Rate")
 
-        self.mrp_edit = _make_entry_edit("0.00", min_width=self._FLOOR_WIDTHS["mrp_edit"])
+        self.mrp_edit = _make_entry_edit("0.00", min_width=80)
         self.mrp_edit.setFixedHeight(30)
         self.mrp_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.mrp_edit.setToolTip("MRP")
 
-        self.discount_edit = _make_entry_edit("0.00", min_width=self._FLOOR_WIDTHS["discount_edit"])
+        self.discount_edit = _make_entry_edit("0.00", min_width=58)
         self.discount_edit.setFixedHeight(30)
         self.discount_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.discount_edit.setToolTip("Discount (%)")
 
-        self.gst_edit = _make_entry_edit("0", min_width=self._FLOOR_WIDTHS["gst_edit"])
+        self.gst_edit = _make_entry_edit("0", min_width=48)
         self.gst_edit.setReadOnly(True)
         self.gst_edit.setFocusPolicy(Qt.NoFocus)
         self.gst_edit.setAlignment(Qt.AlignCenter)
@@ -1213,7 +1224,7 @@ class _ItemEntryBar(QWidget):
         self.gst_edit.setToolTip("GST (%)")
 
         self.btn_item_edit = QPushButton("Edit")
-        self.btn_item_edit.setFixedSize(36, 30)
+        self.btn_item_edit.setFixedSize(36, 26)
         self.btn_item_edit.setStyleSheet(
             "QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffffff, stop:1 #dbe7f5); border: 1px solid #7eaadb; border-radius: 2px; color: #0a3663; font-size: 11px; font-weight: bold; padding: 1px 4px; } QPushButton:hover { background: #cde2f8; }"
         )
@@ -1222,7 +1233,7 @@ class _ItemEntryBar(QWidget):
         self.btn_item_edit.clicked.connect(self._on_edit_item)
 
         self.btn_item_hist = QPushButton("Hist")
-        self.btn_item_hist.setFixedSize(36, 30)
+        self.btn_item_hist.setFixedSize(36, 26)
         self.btn_item_hist.setStyleSheet(
             "QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffffff, stop:1 #dbe7f5); border: 1px solid #7eaadb; border-radius: 2px; color: #0a3663; font-size: 11px; font-weight: bold; padding: 1px 4px; } QPushButton:hover { background: #cde2f8; }"
         )
@@ -1241,18 +1252,19 @@ class _ItemEntryBar(QWidget):
         self.row1_layout = main_layout  # alias for backward compatibility
 
         item_field = self._item_field()
-        main_layout.addWidget(item_field)
-        main_layout.addWidget(self._field("Pack", self.pack_edit))
-        main_layout.addWidget(self._field("Qty", self.pay_qty_edit))
-        main_layout.addWidget(self._field("Free", self.free_qty_edit))
-        main_layout.addWidget(self._field("Batch", self.batch_edit))
-        main_layout.addWidget(self._field("Exp", self.expiry_edit))
-        main_layout.addWidget(self._field("Rate", self.rate_edit))
-        main_layout.addWidget(self._field("MRP", self.mrp_edit))
-        main_layout.addWidget(self._field("Disc", self.discount_edit))
-        main_layout.addWidget(self._field("GST", self.gst_edit))
-        main_layout.addStretch(1)
-        main_layout.addWidget(self.add_btn, 0, Qt.AlignBottom)
+        main_layout.addWidget(item_field, 24)
+        main_layout.addWidget(self._field("Pack", self.pack_edit, stretch=1), 5)
+        main_layout.addWidget(self._field("Qty", self.pay_qty_edit, stretch=1), 6)
+        main_layout.addWidget(self._field("Free", self.free_qty_edit, stretch=1), 5)
+        main_layout.addWidget(self._field("Batch", self.batch_edit, stretch=1), 14)
+        main_layout.addWidget(self._field("Exp", self.expiry_edit, stretch=1), 11)
+        main_layout.addWidget(self._field("Rate", self.rate_edit, stretch=1), 9)
+        main_layout.addWidget(self._field("MRP", self.mrp_edit, stretch=1), 9)
+        main_layout.addWidget(self._field("Disc", self.discount_edit, stretch=1), 6)
+        main_layout.addWidget(self._field("GST", self.gst_edit, stretch=1), 5)
+        main_layout.addWidget(self.add_btn, 0)
+
+        self._refit_to_bar()
 
         # Set logical tab traversal
         safe_set_tab_order(self.item_combo, self.pay_qty_edit)
@@ -1270,112 +1282,6 @@ class _ItemEntryBar(QWidget):
         self.item_combo.installEventFilter(self)
 
         self._load_items()
-        self._refit_to_bar()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._refit_to_bar()
-
-    def minimumSizeHint(self) -> QSize:
-        return QSize(640, 50)
-
-    def _flexible_fields(self) -> dict:
-        return {
-            "item_combo": self.item_combo,
-            "pack_edit": self.pack_edit,
-            "pay_qty_edit": self.pay_qty_edit,
-            "free_qty_edit": self.free_qty_edit,
-            "batch_edit": self.batch_edit,
-            "expiry_edit": self.expiry_edit,
-            "rate_edit": self.rate_edit,
-            "mrp_edit": self.mrp_edit,
-            "discount_edit": self.discount_edit,
-            "gst_edit": self.gst_edit,
-        }
-
-    def _fixed_chrome_width(self) -> int:
-        layout = self.layout()
-        if layout is None:
-            return 0
-        margins = layout.contentsMargins()
-        non_stretch_items = 0
-        for index in range(layout.count()):
-            item = layout.itemAt(index)
-            sp = item.spacerItem()
-            if sp is not None and (sp.expandingDirections() & Qt.Horizontal):
-                continue
-            if item.widget() is not None and not item.widget().isHidden():
-                non_stretch_items += 1
-        spacing_total = layout.spacing() * max(non_stretch_items - 1, 0)
-        edit_hist_w = self.btn_item_edit.minimumWidth() + self.btn_item_hist.minimumWidth() + 4
-        add_w = self.add_btn.minimumWidth()
-        return margins.left() + margins.right() + spacing_total + edit_hist_w + add_w
-
-    def _share_row_width(self, room: int) -> dict:
-        floors = dict(self._FLOOR_WIDTHS)
-        preferred = dict(self._PREFERRED_WIDTHS)
-        preferred["item_combo"] = min(
-            preferred["item_combo"],
-            max(floors["item_combo"], int(round(room * 0.30))),
-        )
-        total_floor = sum(floors.values())
-        if room < total_floor:
-            widths = {
-                name: max(self._MIN_DRAWABLE, floor * room // total_floor)
-                for name, floor in floors.items()
-            }
-            overflow = sum(widths.values()) - room
-            while overflow > 0:
-                widest = max(widths, key=lambda n: widths[n])
-                if widths[widest] <= self._MIN_DRAWABLE:
-                    break
-                taken = min(overflow, widths[widest] - self._MIN_DRAWABLE)
-                widths[widest] -= taken
-                overflow -= taken
-            return widths
-
-        widths = dict(floors)
-        surplus = room - total_floor
-
-        item_grow = min(surplus, max(0, preferred["item_combo"] - widths["item_combo"]))
-        widths["item_combo"] += item_grow
-        surplus -= item_grow
-
-        other_names = [n for n in floors if n != "item_combo"]
-        grow_into = {n: max(0, preferred[n] - widths[n]) for n in other_names}
-        weight = sum(grow_into.values())
-        if surplus > 0 and weight > 0:
-            handed = 0
-            budget = min(surplus, weight)
-            for n in other_names:
-                share = budget * grow_into[n] // weight
-                widths[n] += share
-                handed += share
-            remainder = budget - handed
-            if remainder > 0:
-                widths["batch_edit"] += min(
-                    remainder, max(0, preferred["batch_edit"] - widths["batch_edit"])
-                )
-        return widths
-
-    def _refit_to_bar(self) -> None:
-        if self._in_refit or self.layout() is None or self.width() <= 0:
-            return
-        self._in_refit = True
-        try:
-            room = max(0, self.width() - self._fixed_chrome_width())
-            widths = self._share_row_width(room)
-            for name, widget in self._flexible_fields().items():
-                w = widths[name]
-                if widget.minimumWidth() != w or widget.maximumWidth() != w:
-                    widget.setMinimumWidth(w)
-                    widget.setMaximumWidth(w)
-                p = widget.parentWidget()
-                if p is not None and p.layout() is not None:
-                    p.layout().activate()
-            self.layout().activate()
-        finally:
-            self._in_refit = False
 
     def eventFilter(self, watched, event) -> bool:
         combo = getattr(self, "item_combo", None)
@@ -1531,23 +1437,118 @@ class _ItemEntryBar(QWidget):
 
     def _item_field(self) -> QWidget:
         container = QWidget()
-        v = QVBoxLayout(container)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(1)
+        container.setMinimumWidth(260)
+        h = QHBoxLayout(container)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(2)
         lbl = QLabel("Item")
         lbl.setFont(QFont("Segoe UI", 9, QFont.Bold))
         lbl.setStyleSheet(f"color: {_TEXT}; font-size: 11px; font-weight: bold; font-family: 'Segoe UI'; margin: 0; padding: 0; background: transparent;")
-        lbl.setFixedHeight(14)
         self._entry_labels.append(lbl)
-        v.addWidget(lbl)
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(2)
-        row.addWidget(self.item_combo, 1)
-        row.addWidget(self.btn_item_edit)
-        row.addWidget(self.btn_item_hist)
-        v.addLayout(row)
+        h.addWidget(lbl)
+        h.addWidget(self.item_combo, 1)
+        h.addWidget(self.btn_item_edit)
+        h.addWidget(self.btn_item_hist)
         return container
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._refit_to_bar()
+
+    def _refit_to_bar(self) -> None:
+        """Share full bar width proportionally across controls with left labels intact."""
+        if getattr(self, "_in_refit", False) or self.layout() is None or self.width() <= 0:
+            return
+        self._in_refit = True
+        try:
+            fields = {
+                "item_combo": self.item_combo,
+                "pack_edit": self.pack_edit,
+                "pay_qty_edit": self.pay_qty_edit,
+                "free_qty_edit": self.free_qty_edit,
+                "batch_edit": self.batch_edit,
+                "expiry_edit": self.expiry_edit,
+                "rate_edit": self.rate_edit,
+                "mrp_edit": self.mrp_edit,
+                "discount_edit": self.discount_edit,
+                "gst_edit": self.gst_edit,
+            }
+            layout = self.layout()
+            margins = layout.contentsMargins()
+            spent = (
+                margins.left()
+                + margins.right()
+                + layout.spacing() * max(layout.count() - 1, 0)
+                + self.add_btn.width()
+                + self.btn_item_edit.width()
+                + self.btn_item_hist.width()
+                + 8   # _item_field inner padding
+                + 36  # 9 * 4px (_field containers)
+            )
+            for lbl in self._entry_labels:
+                spent += lbl.sizeHint().width()
+            room = max(sum(self._FLOORS.values()), self.width() - spent)
+            names = list(fields)
+            total_w = sum(self._PROP_WEIGHTS[n] for n in names) or 1
+            widths = dict(self._FLOORS)
+            surplus = max(0, room - sum(self._FLOORS.values()))
+            targets = {
+                n: max(self._FLOORS[n], min(self._CAPS[n], round(room * self._PROP_WEIGHTS[n] / total_w)))
+                for n in names
+            }
+            want = {n: max(0, targets[n] - widths[n]) for n in names}
+            total_want = sum(want.values())
+            if surplus > 0 and total_want > 0:
+                give = min(surplus, total_want)
+                handed = 0
+                for n in names:
+                    share = give * want[n] // total_want
+                    widths[n] += share
+                    handed += share
+                rem = give - handed
+                for n in ("batch_edit", "rate_edit", "mrp_edit", "expiry_edit", "item_combo"):
+                    if rem <= 0:
+                        break
+                    if want[n] > 0:
+                        widths[n] += 1
+                        rem -= 1
+                surplus -= give
+            if surplus > 0:
+                headroom = {n: max(0, self._CAPS[n] - widths[n]) for n in names}
+                total_hr = sum(headroom.values())
+                if total_hr > 0:
+                    give = min(surplus, total_hr)
+                    handed = 0
+                    for n in names:
+                        share = give * headroom[n] // total_hr
+                        widths[n] += share
+                        handed += share
+                    widths["item_combo"] += give - handed
+                    surplus -= give
+            if surplus > 0:
+                spill = ("batch_edit", "rate_edit", "mrp_edit", "expiry_edit")
+                each = surplus // len(spill)
+                rem = surplus % len(spill)
+                for i, n in enumerate(spill):
+                    widths[n] += each + (1 if i < rem else 0)
+            for n, w in fields.items():
+                px = widths[n]
+                if n == "item_combo":
+                    # Let item_combo take container stretch cleanly without clipping its dropdown arrow behind Edit
+                    w.setMinimumWidth(min(px, 200))
+                    w.setMaximumWidth(px)
+                    item_lbl_w = self._entry_labels[0].sizeHint().width() if self._entry_labels else 28
+                    container_w = px + item_lbl_w + self.btn_item_edit.width() + self.btn_item_hist.width() + 8
+                    w.parentWidget().setMinimumWidth(container_w)
+                    w.parentWidget().setMaximumWidth(container_w)
+                else:
+                    w.setMinimumWidth(px)
+                    w.setMaximumWidth(px)
+                    lbl_w = w.parentWidget().layout().itemAt(0).widget().sizeHint().width()
+                    w.parentWidget().setMinimumWidth(px + lbl_w + 4)
+                    w.parentWidget().setMaximumWidth(px + lbl_w + 4)
+        finally:
+            self._in_refit = False
 
     def _on_edit_item(self):
         iid = self.item_combo.currentData()
@@ -1607,18 +1608,17 @@ class _ItemEntryBar(QWidget):
 
     def _field(self, label_text: str, widget: QWidget, label_width: int | None = None, stretch: int = 0) -> QWidget:
         container = QWidget()
-        v = QVBoxLayout(container)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(1)
+        h = QHBoxLayout(container)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(2)
         lbl = QLabel(label_text)
         lbl.setFont(QFont("Segoe UI", 9, QFont.Bold))
         lbl.setStyleSheet(f"color: {_TEXT}; font-size: 11px; font-weight: bold; font-family: 'Segoe UI'; margin: 0; padding: 0; background: transparent;")
-        lbl.setFixedHeight(14)
         if label_width:
             lbl.setFixedWidth(label_width)
         self._entry_labels.append(lbl)
-        v.addWidget(lbl)
-        v.addWidget(widget)
+        h.addWidget(lbl)
+        h.addWidget(widget, stretch)
         return container
 
     def get_invoice_date(self) -> date:

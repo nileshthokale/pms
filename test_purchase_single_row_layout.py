@@ -48,8 +48,8 @@ class TestPurchaseSingleRowLayout(unittest.TestCase):
         bar = _ItemEntryBar()
         self._pump()
 
-        # Bar height is compact single-row (~50px with top captions), not double-row (~78px)
-        self.assertLessEqual(bar.height(), 56)
+        # Bar height is compact (~34px), not a double-row (~78px)
+        self.assertLessEqual(bar.height(), 45)
 
         # Labels check
         expected_labels = ["Item", "Pack", "Qty", "Free", "Batch", "Exp", "Rate", "MRP", "Disc", "GST"]
@@ -88,7 +88,7 @@ class TestPurchaseSingleRowLayout(unittest.TestCase):
 
                 bar = dlg._entry_bar
                 # Bar height remains compact single row
-                self.assertLessEqual(bar.height(), 56)
+                self.assertLessEqual(bar.height(), 45)
 
                 # Add button stays fully within the entry bar right boundary
                 btn_right = bar.add_btn.geometry().right()
@@ -242,7 +242,7 @@ class TestPurchaseSingleRowLayout(unittest.TestCase):
         bar.clear()
         self.assertEqual(bar.batch_edit.text(), "")
         self.assertEqual(bar.pay_qty_edit.text(), "")
-        self.assertLessEqual(bar.height(), 56)
+        self.assertLessEqual(bar.height(), 45)
 
 
 if __name__ == "__main__":

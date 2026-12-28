@@ -152,11 +152,11 @@ _ENTRY_COMBO_STYLE = (
     f"QComboBox {{"
     f"  background-color: {_SURFACE}; color: {_TEXT};"
     f"  border: 1px solid {_BORDER}; border-radius: 2px;"
-    f"  padding: 3px 3px; font-size: {TYPE_INPUT}px;"
+    f"  padding: 4px 3px; font-size: {TYPE_HINT}px;"
     f"  font-family: {FONT_FAMILY};"
     f"}}"
     f"QComboBox:hover {{ border: 1px solid {_ACCENT}; }}"
-    + combo_subcontrols(_p, width=18)
+    + combo_subcontrols(_p, width=16)
     + f"QComboBox QAbstractItemView {{"
     f"  background-color: {_POPUP_BG}; color: {_POPUP_TEXT};"
     f"  border: 1px solid {_POPUP_BORDER};"
@@ -170,21 +170,21 @@ _ENTRY_COMBO_STYLE = (
     f"}}"
 )
 
-_EDIT_STYLE = (
+_ENTRY_EDIT_STYLE = (
     f"QLineEdit {{"
     f"  background-color: {_SURFACE}; color: {_TEXT};"
     f"  border: 1px solid {_BORDER}; border-radius: 2px;"
-    f"  padding: 4px 6px; font-size: {TYPE_INPUT}px;"
+    f"  padding: 4px 3px; font-size: {TYPE_HINT}px;"
     f"  font-family: {FONT_FAMILY};"
     f"}}"
     f"QLineEdit:focus {{ border: 1px solid {_ACCENT}; }}"
 )
 
-_ENTRY_EDIT_STYLE = (
+_EDIT_STYLE = (
     f"QLineEdit {{"
     f"  background-color: {_SURFACE}; color: {_TEXT};"
     f"  border: 1px solid {_BORDER}; border-radius: 2px;"
-    f"  padding: 3px 3px; font-size: {TYPE_INPUT}px;"
+    f"  padding: 4px 6px; font-size: {TYPE_INPUT}px;"
     f"  font-family: {FONT_FAMILY};"
     f"}}"
     f"QLineEdit:focus {{ border: 1px solid {_ACCENT}; }}"
@@ -362,7 +362,7 @@ _CAPTION_STYLE = (
 # so the row's twelve captions stay legible without enlarging the screen.
 # Scoped to the entry bar so no other screen or strip changes with it.
 _ENTRY_CAPTION_STYLE = (
-    f"color: {_TEXT}; font-size: {TYPE_HINT}px; font-weight: bold;"
+    f"color: {_TEXT}; font-size: 12px; font-weight: bold;"
     f"font-family: {FONT_FAMILY}; background: transparent;"
 )
 _HEADER_LABEL = (
@@ -371,56 +371,67 @@ _HEADER_LABEL = (
 )
 
 # ── Item entry bar metrics ─────────────────────────────────────────────
-# One compact horizontal row shared by all twelve controls, with each
-# column placing its caption cleanly above its control so captions take
-# zero horizontal width and Batch/Exp/MRP always keep full readable room.
-_ENTRY_BAR_HEIGHT = 47          # top caption + 29px control box, one straight row
+# One compact row shared by all twelve controls.  Every control uses the
+# same box height so the bar reads as a single instrument strip instead of
+# a row of mismatched boxes, and the label width is measured from the real
+# font (capped) so labels stay on the LEFT of each field without squeezing
+# Batch / Exp / MRP / Amt at 1366x768 or 1920x1080.
+_ENTRY_BAR_HEIGHT = 40          # label + control box, one straight row (unchanged)
 _ENTRY_TWO_ROW_HEIGHT = 86      # legacy two-lane height (unused: bar is single-row)
 _ENTRY_ADD_WIDTH = 70           # compact "+ Add": inside the 70-90 px target
+_ENTRY_CAPTION_SIZE = 12        # crisp left caption size inside the 40 px single row
 
-_ENTRY_LABEL_GAP = 4            # kept for layout test compatibility
-_ENTRY_LABEL_MAX_WIDTH = 52     # kept for layout test compatibility
-_ENTRY_GROUP_GAP = 3
-_ENTRY_ITEM_BATCH_GAP = 5
+_ENTRY_LABEL_GAP = 1            # compact gap between left caption and field
+_ENTRY_LABEL_MAX_WIDTH = 42     # longest left caption + gap
 
-# Responsive field sizing: Item stays ~28% (proportional ceiling so it
-# never hogs 35%+), while Batch, Exp, MRP, Pack, Loc, Avail, Qty, Disc
-# and Amt keep full readable minimums at 1366x768 and scale cleanly at
-# 1920x1080 without turning numeric read-outs into banners.
-_ENTRY_PREFERRED_WIDTHS = {
-    "item_combo": 450,          # clamped to ~28% of available room
-    "batch_combo": 175,         # readable batch number + dropdown headroom
-    "pack_edit": 62,
-    "location_edit": 95,
-    "expiry_edit": 115,         # complete date (2029-03-31) with margin
-    "mrp_edit": 102,
-    "stock_edit": 92,
-    "qty_edit": 75,
-    "discount_edit": 90,
-    "amount_edit": 108,
+_ENTRY_GROUP_GAP = 2
+_ENTRY_ITEM_BATCH_GAP = 4
+
+# Proportional field shares matching owner targets across the 10 flexible fields
+# (alongside CNo ~5% and + Add fixed right button ~5%, summing to 100% of bar).
+_ENTRY_PROPORTIONS = {
+    "item_combo": 24,
+    "batch_combo": 12,
+    "pack_edit": 5,
+    "location_edit": 6,
+    "expiry_edit": 10,
+    "mrp_edit": 8,
+    "stock_edit": 6,
+    "qty_edit": 5,
+    "discount_edit": 6,
+    "amount_edit": 8,
 }
+_ENTRY_MAX_WIDTHS = {
+    "item_combo": 320,          # never turns into an oversized banner
+    "batch_combo": 240,
+    "pack_edit": 96,
+    "location_edit": 120,
+    "expiry_edit": 170,
+    "mrp_edit": 110,
+    "stock_edit": 105,
+    "qty_edit": 88,
+    "discount_edit": 100,
+    "amount_edit": 110,
+}
+_ENTRY_PREFERRED_WIDTHS = dict(_ENTRY_MAX_WIDTHS)
 _ENTRY_FLOOR_WIDTHS = {
-    "item_combo": 200,
-    "batch_combo": 134,         # >= 110px + chrome, fits 10-char batch numbers unclipped
-    "pack_edit": 50,
-    "location_edit": 70,
-    "expiry_edit": 94,          # >= 90px, holds full YYYY-MM-DD / DD-MM-YYYY
-    "mrp_edit": 80,
-    "stock_edit": 70,
-    "qty_edit": 60,
-    "discount_edit": 70,
-    "amount_edit": 90,
+    "item_combo": 138,
+    "batch_combo": 112,         # fits full batch number even at 1366x768
+    "pack_edit": 44,
+    "location_edit": 44,
+    "expiry_edit": 78,          # fits full "2029-02-28" date even at 1366x768
+    "mrp_edit": 55,             # fits full MRP digits even at 1366x768
+    "stock_edit": 44,
+    "qty_edit": 44,
+    "discount_edit": 44,
+    "amount_edit": 61,          # fits full line amount even at 1366x768
 }
-# Absolute floor.  Below this a field can show nothing useful, so the row
-# stops shrinking rather than pretend the partition still fits.
 _ENTRY_MIN_DRAWABLE = 30
-# Smallest bar the row will report it needs.
 _ENTRY_MIN_BAR_WIDTH = 420
 
-# Batch field sizing.
-_ENTRY_BATCH_CHROME = 3 + 3 + 18 + 2
-_ENTRY_BATCH_MIN_WIDTH = 134   # matches _ENTRY_FLOOR_WIDTHS["batch_combo"]
-_ENTRY_BATCH_MAX_WIDTH = 175   # matches _ENTRY_PREFERRED_WIDTHS["batch_combo"]
+_ENTRY_BATCH_CHROME = 3 + 3 + 16 + 2
+_ENTRY_BATCH_MIN_WIDTH = 112   # matches _ENTRY_FLOOR_WIDTHS["batch_combo"]
+_ENTRY_BATCH_MAX_WIDTH = 190
 
 # â”€â”€ Bottom billing block metrics â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # The Sale Header strip and the totals/action footer together form the
@@ -515,11 +526,11 @@ def _fresh_entry_combo_style(p: dict | None = None) -> str:
         f"QComboBox {{"
         f"  background-color: {p['surface']}; color: {p['text']};"
         f"  border: 1px solid {p['border']}; border-radius: 2px;"
-        f"  padding: 3px 3px; font-size: {TYPE_INPUT}px;"
+        f"  padding: 4px 3px; font-size: {TYPE_HINT}px;"
         f"  font-family: {FONT_FAMILY};"
         f"}}"
         f"QComboBox:hover {{ border: 1px solid {p['accent']}; }}"
-        + combo_subcontrols(p, width=18)
+        + combo_subcontrols(p, width=16)
         + f"QComboBox QAbstractItemView {{"
         f"  background-color: {pp['bg']}; color: {pp['text']};"
         f"  border: 1px solid {pp['border']};"
@@ -534,6 +545,19 @@ def _fresh_entry_combo_style(p: dict | None = None) -> str:
     )
 
 
+def _fresh_entry_edit_style(p: dict | None = None) -> str:
+    p = p or palette()
+    return (
+        f"QLineEdit {{"
+        f"  background-color: {p['surface']}; color: {p['text']};"
+        f"  border: 1px solid {p['border']}; border-radius: 2px;"
+        f"  padding: 4px 3px; font-size: {TYPE_HINT}px;"
+        f"  font-family: {FONT_FAMILY};"
+        f"}}"
+        f"QLineEdit:focus {{ border: 1px solid {p['accent']}; }}"
+    )
+
+
 def _fresh_edit_style(p: dict | None = None) -> str:
     p = p or palette()
     return (
@@ -541,19 +565,6 @@ def _fresh_edit_style(p: dict | None = None) -> str:
         f"  background-color: {p['surface']}; color: {p['text']};"
         f"  border: 1px solid {p['border']}; border-radius: 2px;"
         f"  padding: 4px 6px; font-size: {TYPE_INPUT}px;"
-        f"  font-family: {FONT_FAMILY};"
-        f"}}"
-        f"QLineEdit:focus {{ border: 1px solid {p['accent']}; }}"
-    )
-
-
-def _fresh_entry_edit_style(p: dict | None = None) -> str:
-    p = p or palette()
-    return (
-        f"QLineEdit {{"
-        f"  background-color: {p['surface']}; color: {p['text']};"
-        f"  border: 1px solid {p['border']}; border-radius: 2px;"
-        f"  padding: 3px 3px; font-size: {TYPE_INPUT}px;"
         f"  font-family: {FONT_FAMILY};"
         f"}}"
         f"QLineEdit:focus {{ border: 1px solid {p['accent']}; }}"
@@ -894,6 +905,8 @@ def refresh_cs_tree(root) -> int:
                 try:
                     if kind == "compact_edit" or "2px 5px" in ss:
                         w.setStyleSheet(_fresh_compact_edit_style(p))
+                    elif kind == "entry_edit":
+                        w.setStyleSheet(_fresh_entry_edit_style(p))
                     elif "QLineEdit" in ss:
                         w.setStyleSheet(_fresh_edit_style(p))
                     else:
@@ -2157,24 +2170,25 @@ class _ItemEntryBar(QWidget):
         #
         # There is deliberately NO second row.
         self.setFixedHeight(_ENTRY_BAR_HEIGHT)
-        self._entry_labels: list[QLabel] = []
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 1, 4, 1)
-        layout.setSpacing(2)
-
-        _ctrl_h = 29
+        layout.setContentsMargins(4, 3, 4, 3)
+        layout.setSpacing(1)
 
         # CNo (counter / current bill number — display only)
+        layout.addWidget(self._lbl("CNo"))
         self.cno_label = QLabel("--")
-        self.cno_label.setFixedWidth(60)
+        self.cno_label.setFixedWidth(48)
         self.cno_label.setAlignment(Qt.AlignCenter)
         self.cno_label.setStyleSheet(_LABEL_STYLE)
-        self.cno_label.setFixedHeight(_ctrl_h)
-        layout.addWidget(self._col("CNo", self.cno_label))
+        self.cno_label.setFixedHeight(_ENTRY_BAR_HEIGHT - 8)
+        layout.addWidget(self.cno_label)
 
-        # Item — primary search field (~28% proportional width), paired with Hist. button
+        # Item — proportional share (~24%), never turns into a banner
+        layout.addSpacing(_ENTRY_GROUP_GAP)
+        layout.addWidget(self._lbl("Item"))
         self.item_combo = _make_combo(filter_mode=Qt.MatchStartsWith)
         self.item_combo.setStyleSheet(_ENTRY_COMBO_STYLE)
+        self.item_combo.setFont(readable_font(TYPE_HINT))
         _mark_cs(self.item_combo, "entry_combo")
         self._fit(self.item_combo, _ENTRY_FLOOR_WIDTHS["item_combo"],
                   _ENTRY_PREFERRED_WIDTHS["item_combo"])
@@ -2200,11 +2214,12 @@ class _ItemEntryBar(QWidget):
         self.item_combo.installEventFilter(self)
         if self.item_combo.lineEdit() is not None:
             self.item_combo.lineEdit().installEventFilter(self)
+        layout.addWidget(self.item_combo, 24)
 
         # Hist. button — opens purchase history dialog for selected item matching Pharma-WINNER
         self.hist_btn = QPushButton("Hist.")
         self.hist_btn.setAutoDefault(False)
-        self.hist_btn.setFixedSize(36, _ctrl_h)
+        self.hist_btn.setFixedSize(32, _ENTRY_BAR_HEIGHT - 8)
         self.hist_btn.setToolTip("View item purchase history")
         self.hist_btn.setFocusPolicy(Qt.NoFocus)
         self.hist_btn.setCursor(Qt.PointingHandCursor)
@@ -2218,109 +2233,122 @@ class _ItemEntryBar(QWidget):
             "QPushButton:pressed { background: #1d4ed8; }"
         )
         self.hist_btn.clicked.connect(self._on_item_hist)
-        layout.addWidget(self._col("Item", self.item_combo, extra_widget=self.hist_btn))
+        layout.addWidget(self.hist_btn, 0, Qt.AlignVCenter)
 
-        # Batch — medium width: long batch numbers stay readable and the
-        # light completion popup has room to show useful batch text.
-        layout.addSpacing(2)
+        # Batch — proportional width (~12%) so full batch number stays readable
+        layout.addSpacing(_ENTRY_ITEM_BATCH_GAP)
+        layout.addWidget(self._lbl("Batch"))
         self.batch_combo = TableComboBox(placeholder="Select batch", min_width=_ENTRY_BATCH_MIN_WIDTH)
         self.batch_combo.setStyleSheet(_ENTRY_COMBO_STYLE)
+        self.batch_combo.setFont(readable_font(TYPE_HINT))
         _mark_cs(self.batch_combo, "entry_combo")
-        self._fit(self.batch_combo, _ENTRY_BATCH_MIN_WIDTH, _ENTRY_BATCH_MAX_WIDTH)
+        self._fit(self.batch_combo, _ENTRY_BATCH_MIN_WIDTH, _ENTRY_MAX_WIDTHS["batch_combo"])
         self.batch_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.batch_combo.setToolTip("Select a batch for the chosen item")
         self.batch_combo.show_all_completions_on_click()
-        layout.addWidget(self._col("Batch", self.batch_combo))
+        layout.addWidget(self.batch_combo, 12)
+
+        def _entry_edit(placeholder: str = "") -> QLineEdit:
+            ed = _make_edit(placeholder)
+            ed.setStyleSheet(_ENTRY_EDIT_STYLE)
+            ed.setFont(readable_font(TYPE_HINT))
+            _mark_cs(ed, "entry_edit")
+            return ed
 
         # Pack size (auto-filled)
-        self.pack_edit = _make_edit("")
-        self.pack_edit.setStyleSheet(_ENTRY_EDIT_STYLE)
+        layout.addSpacing(_ENTRY_GROUP_GAP)
+        layout.addWidget(self._lbl("Pack"))
+        self.pack_edit = _entry_edit("")
         self.pack_edit.setToolTip("Pack size")
         self._fit(self.pack_edit, _ENTRY_FLOOR_WIDTHS["pack_edit"],
                   _ENTRY_PREFERRED_WIDTHS["pack_edit"])
         self.pack_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.pack_edit.setReadOnly(True)
-        layout.addWidget(self._col("Pack", self.pack_edit))
+        layout.addWidget(self.pack_edit, 5)
 
         # Location (from item master)
-        self.location_edit = _make_edit("")
-        self.location_edit.setStyleSheet(_ENTRY_EDIT_STYLE)
+        layout.addSpacing(_ENTRY_GROUP_GAP)
+        layout.addWidget(self._lbl("Loc"))
+        self.location_edit = _entry_edit("")
         self.location_edit.setToolTip("Item location")
         self._fit(self.location_edit, _ENTRY_FLOOR_WIDTHS["location_edit"],
                   _ENTRY_PREFERRED_WIDTHS["location_edit"])
         self.location_edit.setReadOnly(True)
-        layout.addWidget(self._col("Loc", self.location_edit))
+        layout.addWidget(self.location_edit, 6)
 
         # Expiry (auto-filled)
-        self.expiry_edit = _make_edit("")
-        self.expiry_edit.setStyleSheet(_ENTRY_EDIT_STYLE)
+        layout.addSpacing(_ENTRY_GROUP_GAP)
+        layout.addWidget(self._lbl("Exp"))
+        self.expiry_edit = _entry_edit("")
         self.expiry_edit.setToolTip("Batch expiry")
         self._fit(self.expiry_edit, _ENTRY_FLOOR_WIDTHS["expiry_edit"],
                   _ENTRY_PREFERRED_WIDTHS["expiry_edit"])
         self.expiry_edit.setAlignment(Qt.AlignCenter)
         self.expiry_edit.setReadOnly(True)
-        layout.addWidget(self._col("Exp", self.expiry_edit))
+        layout.addWidget(self.expiry_edit, 10)
 
         # MRP (auto-filled)
-        self.mrp_edit = _make_edit("")
-        self.mrp_edit.setStyleSheet(_ENTRY_EDIT_STYLE)
+        layout.addSpacing(_ENTRY_GROUP_GAP)
+        layout.addWidget(self._lbl("MRP"))
+        self.mrp_edit = _entry_edit("")
         self.mrp_edit.setToolTip("Batch maximum retail price")
         self._fit(self.mrp_edit, _ENTRY_FLOOR_WIDTHS["mrp_edit"],
                   _ENTRY_PREFERRED_WIDTHS["mrp_edit"])
         self.mrp_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.mrp_edit.setReadOnly(True)
-        layout.addWidget(self._col("MRP", self.mrp_edit))
+        layout.addWidget(self.mrp_edit, 8)
 
         # Batch stock (auto-filled)
-        self.stock_edit = _make_edit("")
-        self.stock_edit.setStyleSheet(_ENTRY_EDIT_STYLE)
+        layout.addSpacing(_ENTRY_GROUP_GAP)
+        layout.addWidget(self._lbl("Avail"))
+        self.stock_edit = _entry_edit("")
         self.stock_edit.setToolTip("Available batch quantity")
         self._fit(self.stock_edit, _ENTRY_FLOOR_WIDTHS["stock_edit"],
                   _ENTRY_PREFERRED_WIDTHS["stock_edit"])
         self.stock_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.stock_edit.setReadOnly(True)
-        layout.addWidget(self._col("Avail", self.stock_edit))
+        layout.addWidget(self.stock_edit, 6)
 
         # Sale Qty
-        self.qty_edit = _make_edit("1")
-        self.qty_edit.setStyleSheet(_ENTRY_EDIT_STYLE)
+        layout.addSpacing(_ENTRY_GROUP_GAP)
+        layout.addWidget(self._lbl("Qty"))
+        self.qty_edit = _entry_edit("1")
         self.qty_edit.setToolTip("Sale quantity")
         self._focus_quantity_timer.timeout.connect(self._ensure_quantity_focus)
         self._fit(self.qty_edit, _ENTRY_FLOOR_WIDTHS["qty_edit"],
                   _ENTRY_PREFERRED_WIDTHS["qty_edit"])
         self.qty_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        layout.addWidget(self._col("Qty", self.qty_edit))
+        layout.addWidget(self.qty_edit, 5)
 
         # Discount
-        self.discount_edit = _make_edit("0.00")
-        self.discount_edit.setStyleSheet(_ENTRY_EDIT_STYLE)
+        layout.addSpacing(_ENTRY_GROUP_GAP)
+        layout.addWidget(self._lbl("Disc"))
+        self.discount_edit = _entry_edit("0.00")
         self.discount_edit.setToolTip("Line discount amount")
         self._fit(self.discount_edit, _ENTRY_FLOOR_WIDTHS["discount_edit"],
                   _ENTRY_PREFERRED_WIDTHS["discount_edit"])
         self.discount_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        layout.addWidget(self._col("Disc", self.discount_edit))
+        layout.addWidget(self.discount_edit, 6)
 
         # Calculated line amount (auto-filled)
-        self.amount_edit = _make_edit("")
-        self.amount_edit.setStyleSheet(_ENTRY_EDIT_STYLE)
+        layout.addSpacing(_ENTRY_GROUP_GAP)
+        layout.addWidget(self._lbl("Amt"))
+        self.amount_edit = _entry_edit("")
         self.amount_edit.setToolTip("Calculated line amount")
         self._fit(self.amount_edit, _ENTRY_FLOOR_WIDTHS["amount_edit"],
                   _ENTRY_PREFERRED_WIDTHS["amount_edit"])
         self.amount_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.amount_edit.setReadOnly(True)
-        layout.addWidget(self._col("Amt", self.amount_edit))
+        layout.addWidget(self.amount_edit, 8)
 
-        # Absorb any width left over once every field hit its maximum, so
-        # the Add button always stays flush against the right edge.
-        layout.addStretch(1)
-
-        # Add button — compact, same box height as the entry controls.
+        # Add button — fixed compact button flush at right edge (zero empty stretch gap)
+        layout.addSpacing(_ENTRY_GROUP_GAP)
         self.add_btn = QPushButton("+ Add")
         self.add_btn.setAutoDefault(False)
-        self.add_btn.setStyleSheet(_BTN_GREEN_SM)
+        self.add_btn.setStyleSheet(_btn_style(_p["accent"], padding="4px 6px", radius="4px"))
         self.add_btn.setFixedWidth(_ENTRY_ADD_WIDTH)
-        self.add_btn.setMinimumHeight(_ctrl_h)
-        layout.addWidget(self.add_btn, 0, Qt.AlignBottom)
+        self.add_btn.setMinimumHeight(_ENTRY_BAR_HEIGHT - 8)
+        layout.addWidget(self.add_btn)
 
         # All entry controls share one box height, whatever the platform's
         # native control metrics turn out to be (a Windows combo renders
@@ -2429,87 +2457,114 @@ class _ItemEntryBar(QWidget):
     def _fixed_chrome_width(self) -> int:
         """Width the row spends before a flexible field is given a pixel.
 
-        With caption-over-control columns, captions take zero horizontal
-        width beyond their controls (each label is narrower than its field's
-        floor).  Fixed chrome is only CNo, Hist., + Add, layout margins, and
-        the gaps/spacers between columns.
+        The CNo read-out and the "+ Add" button are pinned and every caption
+        is a fixed-width label, so all of them are constant.  Only the seams
+        and the layout's own spacing have to be added on top of them.  The
+        captions are measured, never guessed, so the same arithmetic holds on
+        any platform font.
         """
         layout = self.layout()
         if layout is None:
             return 0
+        flexible = set(self._flexible_fields().values())
         margins = layout.contentsMargins()
-        non_stretch_items = 0
-        spacer_total = 0
+        total = (layout.spacing() * max(layout.count() - 1, 0)
+                 + margins.left() + margins.right())
         for index in range(layout.count()):
             item = layout.itemAt(index)
-            sp = item.spacerItem()
-            if sp is not None:
-                # Ignore the expanding trailing stretch item (sizeHint width 0),
-                # count fixed spacers such as the Item->Batch gap.
-                if not (sp.expandingDirections() & Qt.Horizontal):
-                    spacer_total += sp.sizeHint().width()
-                    non_stretch_items += 1
-            elif item.widget() is not None and not item.widget().isHidden():
-                non_stretch_items += 1
-        spacing_total = layout.spacing() * max(non_stretch_items - 1, 0)
-        cno_w = self.cno_label.minimumWidth()
-        hist_w = (self.hist_btn.minimumWidth() + 2) if not self.hist_btn.isHidden() else 0
-        add_w = self.add_btn.minimumWidth() if not self.add_btn.isHidden() else 0
-        return (margins.left() + margins.right() + spacing_total + spacer_total
-                + cno_w + hist_w + add_w)
+            spacer = item.spacerItem()
+            if spacer is not None:
+                total += spacer.sizeHint().width()
+                continue
+            widget = item.widget()
+            if widget is None or widget in flexible or not widget.isVisible():
+                continue
+            total += widget.minimumWidth()
+        return total
 
     def _share_row_width(self, room: int) -> dict:
-        """Partition ``room`` px across the flexible fields.
+        """Partition 100% of ``room`` px proportionally across the 10 fields.
 
-        Every field keeps its readable floor (Batch >= 110, Exp >= 92,
-        MRP >= 80, Pack >= 50, Loc >= 70, Avail >= 70, Qty >= 60, Disc >= 70,
-        Amt >= 90).  Item targets ~28% of ``room`` (capped by its preferred
-        ceiling so it never hogs 35%+), and remaining surplus widens the
-        other controls only up to their preferred caps so numeric read-outs
-        never stretch into banners.
+        Zero unallocated stretch gap: every field starts at its readable
+        floor (so Exp/Batch/MRP/Amt never cut even at 1366x768) and any
+        surplus fills out toward the owner's relative proportions (Item 24,
+        Batch 12, Pack 5, Loc 6, Exp 10, MRP 8, Avail 6, Qty 5, Disc 6,
+        Amt 8). Any leftover beyond maxes is shared evenly with Item/Batch
+        only if needed so the bar fills wall-to-wall with + Add on the right.
         """
         floors = dict(_ENTRY_FLOOR_WIDTHS)
         floors["batch_combo"] = max(floors["batch_combo"], self._batch_floor)
-        preferred = dict(_ENTRY_PREFERRED_WIDTHS)
-        for name, floor in floors.items():
-            preferred[name] = max(preferred[name], floor)
-        # Proportional ~28% ceiling for Item so it leads cleanly without hogging
-        preferred["item_combo"] = min(
-            preferred["item_combo"],
-            max(floors["item_combo"], int(round(room * 0.28))),
-        )
+        caps = {name: max(_ENTRY_MAX_WIDTHS[name], floors[name]) for name in floors}
         names = list(floors)
         total_floor = sum(floors.values())
-        if room < total_floor:
+        if room <= total_floor:
             return self._shrink_to_fit(room, floors)
 
+        # 1) Proportional targets clamped within [floor, cap]
+        total_weight = sum(_ENTRY_PROPORTIONS[n] for n in names) or 1
+        targets = {
+            n: max(floors[n], min(caps[n], round(room * _ENTRY_PROPORTIONS[n] / total_weight)))
+            for n in names
+        }
         widths = dict(floors)
         surplus = room - total_floor
 
-        # Item reaches its ~28% share first, while the other 9 fields keep at
-        # least their requested floors.
-        item_grow = min(surplus, preferred["item_combo"] - widths["item_combo"])
-        if item_grow > 0:
-            widths["item_combo"] += item_grow
-            surplus -= item_grow
+        # 2) Move toward proportional targets (Exp/Batch/MRP/Amt first so critical data stays unclipped)
+        want = {n: max(0, targets[n] - widths[n]) for n in names}
+        total_want = sum(want.values())
+        if total_want > 0 and surplus > 0:
+            if surplus <= total_want:
+                handed = 0
+                for n in names:
+                    share = surplus * want[n] // total_want
+                    widths[n] += share
+                    handed += share
+                rem = surplus - handed
+                for n in ("expiry_edit", "batch_combo", "mrp_edit", "amount_edit", "item_combo"):
+                    if rem <= 0:
+                        break
+                    if want[n] > 0:
+                        widths[n] += 1
+                        rem -= 1
+                surplus = 0
+            else:
+                for n in names:
+                    widths[n] += want[n]
+                surplus -= total_want
 
-        # Next let Expiry/Amount/Batch reach comfortable room, then share
-        # remaining surplus across the other fields up to their caps.
-        other_names = [n for n in names if n != "item_combo"]
-        grow_into = {name: max(0, preferred[name] - widths[name]) for name in other_names}
-        weight = sum(grow_into.values())
-        if surplus > 0 and weight > 0:
+        # 3) Share any remaining surplus proportionally up to field caps so zero empty gap remains
+        if surplus > 0:
+            headroom = {n: max(0, caps[n] - widths[n]) for n in names}
+            total_hr = sum(headroom.values())
+            if total_hr > 0:
+                give = min(surplus, total_hr)
+                handed = 0
+                for n in names:
+                    share = give * headroom[n] // total_hr
+                    widths[n] += share
+                    handed += share
+                rem = give - handed
+                for n in names:
+                    if rem <= 0:
+                        break
+                    if widths[n] < caps[n]:
+                        widths[n] += 1
+                        rem -= 1
+                surplus -= give
+
+        # 4) On ultra-wide widths (> Sum of caps), spill proportionally across all fields so Item stays widest and zero blank gap remains
+        if surplus > 0:
             handed = 0
-            budget = min(surplus, weight)
-            for name in other_names:
-                share = budget * grow_into[name] // weight
-                widths[name] += share
+            for n in names:
+                share = surplus * _ENTRY_PROPORTIONS[n] // total_weight
+                widths[n] += share
                 handed += share
-            remainder = budget - handed
-            if remainder > 0:
-                widths["batch_combo"] += min(
-                    remainder, max(0, preferred["batch_combo"] - widths["batch_combo"])
-                )
+            rem = surplus - handed
+            for n in ("item_combo", "batch_combo", "expiry_edit", "mrp_edit", "amount_edit"):
+                if rem <= 0:
+                    break
+                widths[n] += 1
+                rem -= 1
         return widths
 
     @staticmethod
@@ -2537,6 +2592,13 @@ class _ItemEntryBar(QWidget):
             taken = min(overflow, widths[widest] - _ENTRY_MIN_DRAWABLE)
             widths[widest] -= taken
             overflow -= taken
+        under = room - sum(widths.values())
+        give_order = ("batch_combo", "expiry_edit", "amount_edit", "mrp_edit", "item_combo")
+        idx = 0
+        while under > 0:
+            widths[give_order[idx % len(give_order)]] += 1
+            under -= 1
+            idx += 1
         return widths
 
     def _refit_to_bar(self) -> None:
@@ -2549,13 +2611,10 @@ class _ItemEntryBar(QWidget):
             widths = self._share_row_width(room)
             for name, widget in self._flexible_fields().items():
                 width = widths[name]
-                if (widget.minimumWidth() != width
-                        or widget.maximumWidth() != width):
-                    self._fit(widget, width, width)
-                p = widget.parentWidget()
-                if p is not None and p.layout() is not None:
-                    p.layout().activate()
-            self.layout().activate()
+                if (widget.minimumWidth() == width
+                        and widget.maximumWidth() == width):
+                    continue
+                self._fit(widget, width, width)
         finally:
             self._in_refit = False
 
@@ -2579,37 +2638,22 @@ class _ItemEntryBar(QWidget):
         for widget in widgets:
             widget.setFixedHeight(height)
 
-    def _col(self, caption: str, widget: QWidget, *,
-             extra_widget: QWidget | None = None) -> QWidget:
-        """Stack a compact caption directly above an entry control."""
-        box = QWidget(self)
-        v = QVBoxLayout(box)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(1)
-        lbl = self._lbl(caption)
-        self._entry_labels.append(lbl)
-        v.addWidget(lbl)
-        if extra_widget is not None:
-            row = QHBoxLayout()
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(2)
-            row.addWidget(widget, 1)
-            row.addWidget(extra_widget)
-            v.addLayout(row)
-        else:
-            v.addWidget(widget)
-        return box
-
     @staticmethod
     def _lbl(text: str) -> QLabel:
         lbl = QLabel(text)
         lbl.setStyleSheet(_ENTRY_CAPTION_STYLE)
-        font = readable_font(TYPE_HINT, bold=True)
+        # The caption box is exactly its own text plus the gap that keeps it
+        # clear of the field it names, measured from the real font.  The old
+        # box reserved ``advance + 3`` and then ate 10 px of it back as a
+        # content margin, which clipped "Batch" / "Avail" / "MRP" and left
+        # every caption looking welded to its box.  Nothing is reserved for
+        # padding now, so the text always fits and the gap is always shown.
+        font = readable_font(_ENTRY_CAPTION_SIZE, bold=True)
         lbl.setFont(font)
-        width = min(QFontMetrics(font).horizontalAdvance(text) + _ENTRY_LABEL_GAP,
+        width = min(QFontMetrics(font).horizontalAdvance(text)
+                    + _ENTRY_LABEL_GAP,
                     _ENTRY_LABEL_MAX_WIDTH)
         lbl.setFixedWidth(width)
-        lbl.setFixedHeight(14)
         lbl.setContentsMargins(0, 0, 0, 0)
         lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         return lbl
@@ -2638,7 +2682,7 @@ class _ItemEntryBar(QWidget):
         and only ever grows, so the row cannot twitch as the user moves from
         one item to the next.
         """
-        metrics = QFontMetrics(readable_font(TYPE_INPUT))
+        metrics = QFontMetrics(readable_font(TYPE_HINT))
         widest = max((metrics.horizontalAdvance(str(number))
                       for number in batch_numbers), default=0)
         needed = widest + _ENTRY_BATCH_CHROME
@@ -3442,16 +3486,7 @@ class _ItemEntryBar(QWidget):
                      self.mrp_edit, self.stock_edit, self.qty_edit,
                      self.discount_edit, self.amount_edit):
             try:
-                edit.setStyleSheet(_fresh_entry_edit_style(p))
-            except Exception:
-                pass
-        cap_style = (
-            f"color: {p['text']}; font-size: {TYPE_HINT}px; font-weight: bold;"
-            f"font-family: {FONT_FAMILY}; background: transparent;"
-        )
-        for lbl in getattr(self, "_entry_labels", ()):
-            try:
-                lbl.setStyleSheet(cap_style)
+                edit.setStyleSheet(_fresh_edit_style(p))
             except Exception:
                 pass
         try:
@@ -4297,29 +4332,129 @@ class _SalePanel(QWidget):
             return _POPUP_CNO_WIDTH
 
     def apply_popup_entry_widths(self, available_width: int | None = None):
-        """Size the popup's single Item Entry row using the same responsive widths."""
+        """Size the popup's single Item Entry row so nothing overlaps.
+
+        The row keeps its existing order, widgets, labels and behaviour —
+        CNo, Item, Batch, Pack, Loc, Exp, MRP, Avail, Qty, Disc, Amt, + Add.
+        Twelve fields plus their labels are simply wider than the popup, so
+        instead of fixed guesses this measures what the row's labels, gaps
+        and margins already consume and shares the rest across the fields in
+        proportion to their comfortable sizes.  The sum is forced to the
+        remaining space, so the row always lands on exactly one line with
+        every field clear of its neighbour.
+
+        Sizing stays inside Qt's layout system (minimum == maximum width on
+        each field); no widget is positioned by coordinates.
+
+        The Counter Sale screen is untouched: it keeps the entry bar's own
+        widths because this runs only in popup mode.
+        """
         bar = self._entry_bar
+        # The popup measures and pins these widths itself, so the row must
+        # stop re-fitting them the moment a resize would undo this work.
         bar.set_auto_fit(False)
+        layout = bar.layout()
         if available_width is None:
             available_width = bar.width()
 
-        try:
-            cno_w = self._popup_cno_slot_width()
-        except Exception:
-            cno_w = _POPUP_CNO_WIDTH
-        bar.cno_label.setFixedWidth(cno_w)
-        bar.add_btn.setFixedWidth(_ENTRY_ADD_WIDTH)
+        # Compact spacers and captions for popup mode first
+        for index in range(layout.count()):
+            item = layout.itemAt(index)
+            spacer = item.spacerItem()
+            if spacer is not None:
+                spacer.changeSize(2, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+        layout.invalidate()
 
-        room = max(0, available_width - bar._fixed_chrome_width())
-        widths = bar._share_row_width(room)
-        for name, widget in bar._flexible_fields().items():
-            width = widths[name]
+        self._pin_popup_entry_captions()
+
+        # What the row spends before any field: every label, every gap and
+        # the bar's own margins.
+        spent = (layout.spacing() * max(layout.count() - 1, 0)
+                 + layout.contentsMargins().left()
+                 + layout.contentsMargins().right())
+        captions = 0
+        for index in range(layout.count()):
+            item = layout.itemAt(index)
+            spacer = item.spacerItem()
+            if spacer is not None:
+                # The column seams are real spacer items.  The gap count
+                # above only charges the layout's per-item spacing, so each
+                # spacer's own width has to be measured too — otherwise the
+                # fields would be sized as if the seams cost nothing.
+                spent += spacer.sizeHint().width()
+                continue
+            widget = item.widget()
+            if widget is None or widget.isHidden():
+                continue
+            if widget is bar.cno_label:
+                # Compact measured slot (not the label's wide sizeHint).
+                try:
+                    cno_w = self._popup_cno_slot_width()
+                except Exception:
+                    cno_w = _POPUP_CNO_WIDTH
+                bar.cno_label.setFixedWidth(cno_w)
+                spent += cno_w
+            elif isinstance(widget, QLabel):
+                spent += widget.width()
+                captions += 1
+            elif isinstance(widget, QPushButton) and widget is not bar.add_btn:
+                spent += widget.sizeHint().width()
+
+        # Comfortable size per field: (attribute, preferred width, usable floor).
+        # Item/Batch lead with wider targets now that CNo is compact and
+        # the dialog itself is larger. Every field has a defined floor so none
+        # can shrink to 4-6px and overlap.
+        preferred = (
+            ("item_combo", 280, 130),
+            ("batch_combo", 150, 100),
+            ("pack_edit", 58, 38),
+            ("location_edit", 72, 40),
+            ("expiry_edit", 115, 76),
+            ("mrp_edit", 92, 54),
+            ("stock_edit", 72, 40),
+            ("qty_edit", 58, 38),
+            ("discount_edit", 72, 42),
+            ("amount_edit", 92, 62),
+            ("add_btn", 70, 62),
+        )
+        floors = {a: f for a, _, f in preferred}
+        floor_total = sum(floors.values())
+        room = max(0, available_width - spent)
+
+        if room <= floor_total:
+            if floor_total > 0 and room < floor_total:
+                widths = {a: max(_ENTRY_MIN_DRAWABLE, f * room // floor_total) for a, f in floors.items()}
+            else:
+                widths = dict(floors)
+        else:
+            widths = dict(floors)
+            surplus = room - floor_total
+            headroom = {a: max(0, w - floors[a]) for a, w, _ in preferred}
+            total_headroom = sum(headroom.values())
+            if surplus <= total_headroom and total_headroom > 0:
+                allocated = 0
+                for a in floors:
+                    share = surplus * headroom[a] // total_headroom
+                    widths[a] += share
+                    allocated += share
+                widths["item_combo"] += surplus - allocated
+            else:
+                for a, w, _ in preferred:
+                    widths[a] = w
+                widths["item_combo"] += surplus - total_headroom
+
+        for attribute, comfortable, floor in preferred:
+            widget = getattr(bar, attribute)
+            width = widths[attribute]
             _ItemEntryBar._fit(widget, width, width)
 
+        # Re-render CNo now that the slot has its final width (it may have
+        # been elided against a zero width before layout).
         try:
             bar.set_cno(self.bill_no_edit.text())
         except Exception:
             pass
+        self._fit_popup_entry_row_to_width(available_width, preferred)
 
     def _fit_popup_entry_row_to_width(self, available_width: int,
                                       preferred) -> None:
@@ -7379,11 +7514,11 @@ class _OpenBillCard(QPushButton):
 
     def sizeHint(self):  # noqa: N802 (Qt override)
         hint = super().sizeHint()
-        return QSize(max(hint.width(), 150), self.CARD_HEIGHT)
+        return QSize(max(hint.width(), 180), self.CARD_HEIGHT)
 
     def minimumSizeHint(self):  # noqa: N802 (Qt override)
         hint = super().minimumSizeHint()
-        return QSize(max(hint.width(), 150), self.CARD_HEIGHT)
+        return QSize(max(hint.width(), 180), self.CARD_HEIGHT)
 
     def pin_height(self) -> None:
         """Lock this card to the readable compact height.
@@ -8174,7 +8309,7 @@ class CounterSalePage(QWidget):
         """Fixed right-side 'Bill' panel: actions + live bill totals."""
         panel = QWidget()
         panel.setObjectName("BillPanel")
-        panel.setFixedWidth(186)
+        panel.setFixedWidth(196)
         panel.setStyleSheet(
             f"#BillPanel {{ background-color: {_SURFACE};"
             f"  border-left: 1px solid {_BORDER}; }}"
