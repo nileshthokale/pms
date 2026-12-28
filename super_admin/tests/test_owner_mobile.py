@@ -1635,6 +1635,384 @@ def test_owner_connect_unexpected_error_returns_traced_500_and_audits_without_se
     assert secret_key not in matching[0]["reason"]
 
 
+def _sample_alerts():
+    return {
+        "expired": [
+            {
+                "batch_id": 11,
+                "item_id": 101,
+                "item_name": "Synced Expired Tab",
+                "company_name": "Alpha Pharma",
+                "batch_no": "EX11",
+                "expiry": "10/26",
+                "expiry_iso": "2026-10-31",
+                "days_to_expiry": -49,
+                "qty": 4.0,
+                "reorder_level": 10.0,
+                "mrp": 50.0,
+                "mrp_value": 200.0,
+            }
+        ],
+        "expiring_30": [
+            {
+                "batch_id": 12,
+                "item_id": 102,
+                "item_name": "Synced Soon Tab",
+                "company_name": "Beta Pharma",
+                "batch_no": "SN12",
+                "expiry": "01/27",
+                "expiry_iso": "2027-01-05",
+                "days_to_expiry": 17,
+                "qty": 2.0,
+                "reorder_level": 5.0,
+                "mrp": 100.0,
+                "mrp_value": 200.0,
+            }
+        ],
+        "expiring_60": [],
+        "expiring_90": [],
+        "low_stock": [
+            {
+                "item_id": 102,
+                "item_name": "Synced Soon Tab",
+                "company_name": "Beta Pharma",
+                "batch_no": "SN12",
+                "expiry": "01/27",
+                "qty": 2.0,
+                "reorder_level": 5.0,
+                "mrp": 100.0,
+                "mrp_value": 200.0,
+                "active_batches": 1,
+            }
+        ],
+        "counts": {
+            "expired": 1,
+            "expiring_30": 1,
+            "expiring_60": 0,
+            "expiring_90": 0,
+            "expiring_60_cum": 1,
+            "expiring_90_cum": 1,
+            "low_stock": 1,
+        },
+        "values": {
+            "expired_mrp": 200.0,
+            "expiring_30_mrp": 200.0,
+            "expiring_60_mrp": 0.0,
+            "expiring_90_mrp": 0.0,
+        },
+    }
+
+
+def _sample_reports():
+    return {
+        "daily_sales_30d": [
+            {"date": "2026-12-18", "sales_total": 12000.0, "bills_count": 14},
+            {"date": "2026-12-19", "sales_total": 15250.5, "bills_count": 18},
+        ],
+        "month_comparison": {
+            "current_month_label": "Dec 2026",
+            "last_month_label": "Nov 2026",
+            "current_month_sales": 245000.0,
+            "last_month_sales": 200000.0,
+            "current_month_bills": 310,
+            "last_month_bills": 280,
+            "pct_change": 22.5,
+        },
+        "top_items_month": [
+            {"item_id": 1, "item_name": "Dolo 650mg", "qty": 120, "amount": 4200.0},
+        ],
+        "gst_summary": {
+            "current_month": {
+                "label": "Dec 2026",
+                "output_gst": {"cgst": 1800.0, "sgst": 1800.0, "igst": 0.0, "total": 3600.0},
+                "input_gst": {"cgst": 1200.0, "sgst": 1200.0, "igst": 0.0, "total": 2400.0},
+                "net_payable": {"cgst": 600.0, "sgst": 600.0, "igst": 0.0, "total": 1200.0},
+                "sales_bill_count": 40,
+                "purchase_bill_count": 10,
+                "sales_gst_not_recorded_count": 2,
+                "purchase_gst_not_recorded_count": 1,
+            },
+            "last_month": {
+                "label": "Nov 2026",
+                "output_gst": {"cgst": 1500.0, "sgst": 1500.0, "igst": 0.0, "total": 3000.0},
+                "input_gst": {"cgst": 1000.0, "sgst": 1000.0, "igst": 0.0, "total": 2000.0},
+                "net_payable": {"cgst": 500.0, "sgst": 500.0, "igst": 0.0, "total": 1000.0},
+                "sales_bill_count": 35,
+                "purchase_bill_count": 8,
+                "sales_gst_not_recorded_count": 0,
+                "purchase_gst_not_recorded_count": 0,
+            },
+        },
+    }
+
+
+def test_owner_alerts_reports_empty_legacy_and_synced_and_phone_passthrough(activated):
+    env = activated
+    api = env["api"]
+    desk_hdrs = _desktop_headers(env["client"])
+
+    # Unauthenticated requests rejected
+    assert api.get("/owner/alerts").status_code == 401
+    assert api.get("/owner/reports").status_code == 401
+
+    con = api.post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "Owner Phone", "platform": "android"},
+    ).json()
+    mob_id, mob_tok = con["device_id"], con["mobile_token"]
+    mob_hdrs = {"Authorization": f"Bearer {mob_tok}"}
+
+    # Pending mobile denied
+    assert api.get("/owner/alerts", headers=mob_hdrs).status_code == 403
+    assert api.get("/owner/reports", headers=mob_hdrs).status_code == 403
+
+    assert api.post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+
+    # 1. No snapshot yet -> honest empty shapes with synced_at=None
+    empty_alerts = api.get("/owner/alerts", headers=mob_hdrs)
+    assert empty_alerts.status_code == 200
+    ea = empty_alerts.json()
+    assert ea["synced_at"] is None
+    assert ea["shop_name"] == "Test pharmacy"
+    assert ea["alerts"]["expired"] == []
+    assert ea["alerts"]["low_stock"] == []
+    assert ea["alerts"]["counts"] == {
+        "expired": 0,
+        "expiring_30": 0,
+        "expiring_60": 0,
+        "expiring_90": 0,
+        "expiring_60_cum": 0,
+        "expiring_90_cum": 0,
+        "low_stock": 0,
+    }
+    assert ea["alerts"]["values"] == {
+        "expired_mrp": 0.0,
+        "expiring_30_mrp": 0.0,
+        "expiring_60_mrp": 0.0,
+        "expiring_90_mrp": 0.0,
+    }
+
+    empty_reports = api.get("/owner/reports", headers=mob_hdrs)
+    assert empty_reports.status_code == 200
+    er = empty_reports.json()
+    assert er["synced_at"] is None
+    assert er["shop_name"] == "Test pharmacy"
+    assert er["reports"]["has_data"] is False
+    assert er["reports"]["daily_sales_30d"] == []
+    assert er["reports"]["top_items_month"] == []
+    assert er["reports"]["month_comparison"]["pct_change"] is None
+    assert er["reports"]["gst_summary"]["current_month"]["net_payable"]["total"] == 0.0
+
+    empty_sum = api.get("/owner/summary", headers=mob_hdrs).json()
+    assert empty_sum["alerts_summary"]["counts"]["low_stock"] == 0
+
+    # 2. Legacy snapshot (no alerts / reports keys) + customer with missing phone & supplier with None phone
+    legacy = _sample_snapshot("Legacy Medical")
+    legacy["outstanding"]["customers"].append(
+        {"party_id": 102, "party_type": "customer", "name": "No Phone Cust", "city": "Pune", "balance": 500.0, "balance_type": "Dr", "ledger": []}
+    )
+    legacy["outstanding"]["suppliers"][0]["phone"] = None
+    assert api.post("/owner/desktop/sync", headers=desk_hdrs, json=legacy).status_code == 200
+
+    la_res = api.get("/owner/alerts", headers=mob_hdrs)
+    assert la_res.status_code == 200
+    la = la_res.json()
+    assert la["synced_at"] is not None
+    assert la["shop_name"] == "Legacy Medical"
+    # Expired batch Dolo 650mg (qty=5, reorder=10, days=-19, is_low_stock=True) MUST be excluded from low_stock!
+    assert [x["item_name"] for x in la["alerts"]["expired"]] == ["Dolo 650mg"]
+    assert [x["item_name"] for x in la["alerts"]["expiring_30"]] == ["Azithral 500"]
+    assert [x["item_name"] for x in la["alerts"]["expiring_60"]] == ["Pan 40"]
+    assert [x["item_name"] for x in la["alerts"]["expiring_90"]] == ["Augmentin 625"]
+    assert [x["item_name"] for x in la["alerts"]["low_stock"]] == ["Azithral 500"]
+    assert la["alerts"]["counts"] == {
+        "expired": 1,
+        "expiring_30": 1,
+        "expiring_60": 1,
+        "expiring_90": 1,
+        "expiring_60_cum": 2,
+        "expiring_90_cum": 3,
+        "low_stock": 1,
+    }
+    assert la["alerts"]["values"] == {
+        "expired_mrp": 175.0,
+        "expiring_30_mrp": 360.0,
+        "expiring_60_mrp": 7750.0,
+        "expiring_90_mrp": 5250.0,
+    }
+
+    # Summary includes alerts_summary derived from fallback
+    legacy_sum = api.get("/owner/summary", headers=mob_hdrs).json()
+    assert legacy_sum["alerts_summary"]["counts"] == la["alerts"]["counts"]
+    assert legacy_sum["alerts_summary"]["values"] == la["alerts"]["values"]
+
+    # Legacy snapshot without reports returns has_data=False and honest zeros
+    lr = api.get("/owner/reports", headers=mob_hdrs).json()
+    assert lr["synced_at"] is not None
+    assert lr["reports"]["has_data"] is False
+    assert lr["reports"]["daily_sales_30d"] == []
+
+    # Verify phone passthrough on /owner/outstanding ("" when absent or None)
+    out = api.get("/owner/outstanding", headers=mob_hdrs).json()
+    by_cust = {c["party_id"]: c["phone"] for c in out["customers"]}
+    assert by_cust[101] == "9822001122"
+    assert by_cust[102] == ""
+    assert out["suppliers"][0]["phone"] == ""
+
+    # 3. Full synced snapshot with explicit alerts & reports
+    full = _sample_snapshot("Modern Medical")
+    full["alerts"] = _sample_alerts()
+    full["reports"] = _sample_reports()
+    assert api.post("/owner/desktop/sync", headers=desk_hdrs, json=full).status_code == 200
+
+    fa = api.get("/owner/alerts", headers=mob_hdrs).json()
+    assert fa["shop_name"] == "Modern Medical"
+    assert fa["alerts"]["expired"][0]["item_name"] == "Synced Expired Tab"
+    assert fa["alerts"]["counts"]["low_stock"] == 1
+    assert fa["alerts"]["values"]["expired_mrp"] == 200.0
+
+    fr = api.get("/owner/reports", headers=mob_hdrs).json()
+    assert fr["shop_name"] == "Modern Medical"
+    assert fr["reports"]["has_data"] is True
+    assert len(fr["reports"]["daily_sales_30d"]) == 2
+    assert fr["reports"]["month_comparison"]["pct_change"] == 22.5
+    assert fr["reports"]["top_items_month"][0]["item_name"] == "Dolo 650mg"
+    assert fr["reports"]["gst_summary"]["current_month"]["net_payable"]["total"] == 1200.0
+    assert fr["reports"]["gst_summary"]["current_month"]["sales_gst_not_recorded_count"] == 2
+
+    full_sum = api.get("/owner/summary", headers=mob_hdrs).json()
+    assert full_sum["summary"]["today_sales"] == 15250.50
+    assert full_sum["alerts_summary"]["counts"] == full["alerts"]["counts"]
+    assert full_sum["alerts_summary"]["values"] == full["alerts"]["values"]
+
+
+def test_alerts_and_reports_tenant_isolation_and_license_enforcement(activated):
+    env = activated
+    api = env["api"]
+    tenant_b = _create_second_tenant(env)
+    desk_a = _desktop_headers(env["client"])
+    desk_b = _desktop_headers(tenant_b["client"])
+
+    con_a = api.post("/owner/connect", json={"license_key": env["activation"], "device_name": "A"}).json()
+    con_b = api.post("/owner/connect", json={"license_key": tenant_b["activation"], "device_name": "B"}).json()
+    assert api.post(f"/owner/desktop/devices/{con_a['device_id']}/allow", headers=desk_a).status_code == 200
+    assert api.post(f"/owner/desktop/devices/{con_b['device_id']}/allow", headers=desk_b).status_code == 200
+
+    snap_a = _sample_snapshot("Shop Alpha")
+    snap_a["alerts"] = _sample_alerts()
+    snap_a["reports"] = _sample_reports()
+
+    snap_b = _sample_snapshot("Shop Beta")
+    snap_b["alerts"] = _sample_alerts()
+    snap_b["alerts"]["expired"][0]["item_name"] = "Secret Beta Expired"
+    snap_b["reports"] = _sample_reports()
+    snap_b["reports"]["month_comparison"]["current_month_sales"] = 999999.0
+
+    assert api.post("/owner/desktop/sync", headers=desk_a, json=snap_a).status_code == 200
+    assert api.post("/owner/desktop/sync", headers=desk_b, json=snap_b).status_code == 200
+
+    hdr_a = {"Authorization": f"Bearer {con_a['mobile_token']}"}
+    hdr_b = {"Authorization": f"Bearer {con_b['mobile_token']}"}
+
+    # Tenant isolation
+    a_alerts = api.get("/owner/alerts", headers=hdr_a).text
+    a_reports = api.get("/owner/reports", headers=hdr_a).text
+    assert "Secret Beta Expired" not in a_alerts
+    assert "999999" not in a_reports
+    assert api.get("/owner/alerts", headers=hdr_b).json()["alerts"]["expired"][0]["item_name"] == "Secret Beta Expired"
+    assert api.get("/owner/reports", headers=hdr_b).json()["reports"]["month_comparison"]["current_month_sales"] == 999999.0
+
+    # Revoked license denied on /owner/alerts and /owner/reports
+    with env["app"].state.sessions() as session:
+        session.get(License, env["license_id"]).status = "DISABLED"
+        session.commit()
+    for path in ("/owner/alerts", "/owner/reports"):
+        res = api.get(path, headers=hdr_a)
+        assert res.status_code == 403
+        assert "Shop Alpha" not in res.text
+
+    # Expired license denied on /owner/alerts and /owner/reports
+    with env["app"].state.sessions() as session:
+        lic = session.get(License, env["license_id"])
+        lic.status = "ACTIVE"
+        lic.expires_at = env["clock"].now() - timedelta(minutes=5)
+        session.commit()
+    for path in ("/owner/alerts", "/owner/reports"):
+        res = api.get(path, headers=hdr_a)
+        assert res.status_code == 403
+        assert "Shop Alpha" not in res.text
+
+
+def test_bill_share_log_accepts_new_share_types_and_surfaces_in_admin(activated):
+    env = activated
+    api = env["api"]
+    desk_hdrs = _desktop_headers(env["client"])
+    admin_login(env)
+
+    con = api.post(
+        "/owner/connect",
+        json={"license_key": env["activation"], "device_name": "Share Phone", "device_model": "Pixel 8"},
+    ).json()
+    mob_id, mob_tok = con["device_id"], con["mobile_token"]
+    mob_hdrs = {"Authorization": f"Bearer {mob_tok}"}
+    assert api.post(f"/owner/desktop/devices/{mob_id}/allow", headers=desk_hdrs).status_code == 200
+
+    cases = [
+        {"bill_id": "cust-101", "bill_no": "Ramesh Kulkarni", "amount": 4200.0, "share_type": "udhari_reminder"},
+        {"bill_id": "expiry", "bill_no": "Expiry List", "amount": 13535.0, "share_type": "expiry_share"},
+        {"bill_id": "gst-2026-12", "bill_no": "GST Dec 2026", "amount": 1200.0, "share_type": "gst_summary_share"},
+        {"bill_id": "501", "bill_no": "INV-501", "amount": 350.0, "share_type": "text_share"},
+    ]
+    for payload in cases:
+        res = api.post("/owner/bill-share-log", headers=mob_hdrs, json=payload)
+        assert res.status_code == 200, res.text
+        assert res.json()["ok"] is True
+
+    # Invalid share type rejected
+    bad = api.post(
+        "/owner/bill-share-log",
+        headers=mob_hdrs,
+        json={"bill_id": "x", "bill_no": "x", "amount": 0, "share_type": "invalid_type"},
+    )
+    assert bad.status_code == 422
+
+    # Persisted accurately in BillShareLog & OwnerAuditLog
+    with env["app"].state.sessions() as session:
+        rows = list(session.scalars(select(BillShareLog).where(BillShareLog.license_id == env["license_id"])))
+        by_type = {r.share_type: r for r in rows}
+        assert set(by_type) == {"udhari_reminder", "expiry_share", "gst_summary_share", "text_share"}
+        assert by_type["udhari_reminder"].bill_no == "Ramesh Kulkarni"
+        assert by_type["udhari_reminder"].amount == 4200.0
+        assert by_type["expiry_share"].bill_no == "Expiry List"
+        assert by_type["gst_summary_share"].bill_no == "GST Dec 2026"
+        assert by_type["gst_summary_share"].amount == 1200.0
+
+    # Super Admin inspect / devices / shares APIs all return the new share_type values unfiltered
+    inspect_res = api.get(f"/admin/licenses/{env['license_id']}/inspect")
+    assert inspect_res.status_code == 200
+    assert {s["share_type"] for s in inspect_res.json()["shares"]} == {
+        "udhari_reminder",
+        "expiry_share",
+        "gst_summary_share",
+        "text_share",
+    }
+    devices_res = api.get(f"/admin/licenses/{env['license_id']}/devices")
+    assert {s["share_type"] for s in devices_res.json()["bill_shares"]} == {
+        "udhari_reminder",
+        "expiry_share",
+        "gst_summary_share",
+        "text_share",
+    }
+    shares_res = api.get(f"/admin/bill-shares?license_id={env['license_id']}")
+    assert {s["share_type"] for s in shares_res.json()["shares"]} == {
+        "udhari_reminder",
+        "expiry_share",
+        "gst_summary_share",
+        "text_share",
+    }
+
+
+
 
 
 

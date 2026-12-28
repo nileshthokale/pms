@@ -9,10 +9,13 @@ export interface TranslationStrings {
 
   // Navigation
   navHome: string;
+  navAlerts: string;
   navStock: string;
   navUdhari: string;
   navBills: string;
+  navReports: string;
   navMore: string;
+  quickLinksTitle: string;
 
   // Common & Sync
   refresh: string;
@@ -133,6 +136,66 @@ export interface TranslationStrings {
   loadingLedger: string;
   toReceiveTag: string;
   toPayTag: string;
+  whatsappReminderBtn: string;
+  noMobileNumber: string;
+
+  // Alerts
+  alertsTitle: string;
+  alertFilterExpired: string;
+  alertFilter30d: string;
+  alertFilter60d: string;
+  alertFilter90d: string;
+  alertFilterLowStock: string;
+  alertRange31To60: string;
+  alertRange61To90: string;
+  alertLowStockNote: string;
+  mrpValueAtRisk: string;
+  activeBatchesLabel: string;
+  noAlertsEmpty: string;
+  noAlertsInCategory: string;
+  alertDetailTitle: string;
+  shareExpiryToSupplier: string;
+  expiryShareOpening: string;
+  homeAlertsExpired: string;
+  homeAlerts30d: string;
+  homeAlertsLowStock: string;
+
+  // Notifications
+  notifSectionTitle: string;
+  notifToggleLabel: string;
+  notifHonestCaption: string;
+  notifBannerTitle: string;
+  notifBannerBody: string;
+  notifEnableBtn: string;
+  notifNotNowBtn: string;
+  notifDeniedHint: string;
+  notifWebHint: string;
+  notifEnabledToast: string;
+
+  // Reports
+  reportsTitle: string;
+  sales30dTitle: string;
+  sales30dEmpty: string;
+  sales30dTapHint: string;
+  monthComparisonTitle: string;
+  thisMonthLabel: string;
+  lastMonthLabel: string;
+  topItemsMonthTitle: string;
+  noTopItemsMonth: string;
+  gstSummaryTitle: string;
+  gstOutputLabel: string;
+  gstInputLabel: string;
+  gstNetPayableLabel: string;
+  gstTotalLabel: string;
+  gstNotRecordedNote: string;
+  gstSalesBillsCount: string;
+  gstPurchaseBillsCount: string;
+  shareGstToCaTitle: string;
+  shareGstTextBtn: string;
+  shareGstPdfBtn: string;
+  gstPdfError: string;
+  gstPdfFallback: string;
+  noReportsData: string;
 
   // Bills
   billsTitle: string;
@@ -205,10 +268,13 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     marathi: 'मराठी',
 
     navHome: 'Home',
+    navAlerts: 'Alerts',
     navStock: 'Stock',
     navUdhari: 'Udhari',
     navBills: 'Bills',
+    navReports: 'Reports',
     navMore: 'More',
+    quickLinksTitle: 'Quick Access',
 
     refresh: 'Refresh',
     refreshing: 'Refreshing...',
@@ -325,6 +391,63 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     loadingLedger: 'Loading ledger...',
     toReceiveTag: 'Receivable',
     toPayTag: 'Payable',
+    whatsappReminderBtn: 'WhatsApp Reminder',
+    noMobileNumber: 'No mobile number',
+
+    alertsTitle: 'Alerts',
+    alertFilterExpired: 'Expired',
+    alertFilter30d: 'Expiring 30d',
+    alertFilter60d: '60d',
+    alertFilter90d: '90d',
+    alertFilterLowStock: 'Low Stock',
+    alertRange31To60: '31–60 days left',
+    alertRange61To90: '61–90 days left',
+    alertLowStockNote: 'Excludes expired batches',
+    mrpValueAtRisk: 'MRP Value',
+    activeBatchesLabel: 'Active Batches',
+    noAlertsEmpty: 'No alerts',
+    noAlertsInCategory: 'No alerts in this section.',
+    alertDetailTitle: 'Alert Details',
+    shareExpiryToSupplier: 'Share expiry list to supplier',
+    expiryShareOpening: 'Opening WhatsApp with expiry list...',
+    homeAlertsExpired: 'Expired',
+    homeAlerts30d: 'Expiring 30d',
+    homeAlertsLowStock: 'Low Stock',
+
+    notifSectionTitle: 'Daily 9 AM Alert Reminder',
+    notifToggleLabel: 'Daily 9:00 AM alert notification',
+    notifHonestCaption: 'Uses last synced data on this phone (not real-time server push).',
+    notifBannerTitle: 'Enable daily 9 AM alert summary?',
+    notifBannerBody: 'Get a single morning reminder of expiring batches and low stock from your last synced snapshot. You can turn this off anytime in More.',
+    notifEnableBtn: 'Enable Reminder',
+    notifNotNowBtn: 'Not Now',
+    notifDeniedHint: 'Notification permission is off on this phone. App works normally without reminders.',
+    notifWebHint: 'Daily repeating notifications work inside the Android/iOS app.',
+    notifEnabledToast: 'Daily 9:00 AM reminder scheduled.',
+
+    reportsTitle: 'Reports & GST',
+    sales30dTitle: '30-Day Daily Sales',
+    sales30dEmpty: 'No sales recorded in the last 30 days.',
+    sales30dTapHint: 'Tap a bar to view date, sales & bills.',
+    monthComparisonTitle: 'Month Comparison',
+    thisMonthLabel: 'This Month',
+    lastMonthLabel: 'Last Month',
+    topItemsMonthTitle: 'Top 10 Selling Items (This Month)',
+    noTopItemsMonth: 'No item sales recorded this month yet.',
+    gstSummaryTitle: 'GST Summary',
+    gstOutputLabel: 'Output GST (Sales)',
+    gstInputLabel: 'Input GST (Purchase)',
+    gstNetPayableLabel: 'Net Payable (Output − Input)',
+    gstTotalLabel: 'Total',
+    gstNotRecordedNote: 'GST not recorded: {s} sales / {p} purchase bills',
+    gstSalesBillsCount: 'Sales bills',
+    gstPurchaseBillsCount: 'Purchase bills',
+    shareGstToCaTitle: 'Share GST Summary to CA',
+    shareGstTextBtn: 'Share Text',
+    shareGstPdfBtn: 'Share PDF',
+    gstPdfError: 'Could not generate GST Summary PDF. Please try again.',
+    gstPdfFallback: 'Direct PDF sharing is not supported in this browser — PDF downloaded instead.',
+    noReportsData: 'No synced report data yet.',
 
     billsTitle: 'Sales Bills',
     billsSubtitle90d: 'Last 90 days',
@@ -401,10 +524,13 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     marathi: 'मराठी',
 
     navHome: 'मुख्य',
+    navAlerts: 'सूचना',
     navStock: 'साठा',
     navUdhari: 'उधारी',
     navBills: 'बिले',
+    navReports: 'अहवाल',
     navMore: 'अधिक',
+    quickLinksTitle: 'झटपट दुवे',
 
     refresh: 'ताजे करा',
     refreshing: 'ताजे होत आहे...',
@@ -521,6 +647,63 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     loadingLedger: 'खातेवही लोड होत आहे...',
     toReceiveTag: 'येणे',
     toPayTag: 'देणे',
+    whatsappReminderBtn: 'व्हॉट्सअॅप स्मरणपत्र',
+    noMobileNumber: 'मोबाईल नंबर नाही',
+
+    alertsTitle: 'सूचना',
+    alertFilterExpired: 'मुदत संपलेली',
+    alertFilter30d: '३० दिवसांत',
+    alertFilter60d: '६० दिवस',
+    alertFilter90d: '९० दिवस',
+    alertFilterLowStock: 'कमी साठा',
+    alertRange31To60: '३१–६० दिवस बाकी',
+    alertRange61To90: '६१–९० दिवस बाकी',
+    alertLowStockNote: 'मुदत संपलेल्या बॅचेस वगळल्या आहेत',
+    mrpValueAtRisk: 'MRP मूल्य',
+    activeBatchesLabel: 'सक्रिय बॅचेस',
+    noAlertsEmpty: 'कोणत्याही सूचना नाहीत',
+    noAlertsInCategory: 'या विभागात कोणत्याही सूचना नाहीत.',
+    alertDetailTitle: 'सूचना तपशील',
+    shareExpiryToSupplier: 'मुदत यादी पुरवठादाराला शेअर करा',
+    expiryShareOpening: 'मुदत यादीसह व्हॉट्सअॅप उघडत आहे...',
+    homeAlertsExpired: 'मुदत संपलेली',
+    homeAlerts30d: '३० दिवसांत',
+    homeAlertsLowStock: 'कमी साठा',
+
+    notifSectionTitle: 'दररोज सकाळी ९ वाजता सूचना',
+    notifToggleLabel: 'दररोज सकाळी ९:०० सूचना',
+    notifHonestCaption: 'हा संदेश या फोनवरील शेवटच्या सिंक डेटामधून तयार होतो (थेट सर्व्हर पुश नाही).',
+    notifBannerTitle: 'दररोज सकाळी ९ वाजता सारांश सूचना सुरू करायची का?',
+    notifBannerBody: 'मुदत संपणाऱ्या बॅचेस आणि कमी साठ्याचा सकाळी एक छोटा सारांश मिळवा. तुम्ही अधिक सेटिंग्जमधून कधीही बंद करू शकता.',
+    notifEnableBtn: 'सूचना सुरू करा',
+    notifNotNowBtn: 'आत्ता नको',
+    notifDeniedHint: 'या फोनवर सूचना परवानगी बंद आहे. अ‍ॅप नेहमीप्रमाणे काम करेल.',
+    notifWebHint: 'दररोजच्या सूचना Android/iOS अ‍ॅपमध्ये उपलब्ध आहेत.',
+    notifEnabledToast: 'दररोज सकाळी ९:०० सूचना सुरू केली.',
+
+    reportsTitle: 'अहवाल आणि GST',
+    sales30dTitle: '३० दिवसांची दैनिक विक्री',
+    sales30dEmpty: 'मागील ३० दिवसांत कोणतीही विक्री नोंदलेली नाही.',
+    sales30dTapHint: 'दिनांक, विक्री व बिले पाहण्यासाठी बारवर टॅप करा.',
+    monthComparisonTitle: 'मासिक तुलना',
+    thisMonthLabel: 'हा महिना',
+    lastMonthLabel: 'मागील महिना',
+    topItemsMonthTitle: 'या महिन्यातील टॉप १० विकली गेलेली औषधे',
+    noTopItemsMonth: 'या महिन्यात अद्याप विक्री नोंदलेली नाही.',
+    gstSummaryTitle: 'GST सारांश',
+    gstOutputLabel: 'आउटपुट GST (विक्री)',
+    gstInputLabel: 'इनपुट GST (खरेदी)',
+    gstNetPayableLabel: 'निव्वळ देय (आउटपुट − इनपुट)',
+    gstTotalLabel: 'एकूण',
+    gstNotRecordedNote: 'GST न नोंदलेली: {s} विक्री / {p} खरेदी बिले',
+    gstSalesBillsCount: 'विक्री बिले',
+    gstPurchaseBillsCount: 'खरेदी बिले',
+    shareGstToCaTitle: 'CA ला GST सारांश शेअर करा',
+    shareGstTextBtn: 'मजकूर शेअर',
+    shareGstPdfBtn: 'PDF शेअर',
+    gstPdfError: 'GST सारांश PDF तयार होऊ शकली नाही. कृपया पुन्हा प्रयत्न करा.',
+    gstPdfFallback: 'या ब्राउझरमध्ये थेट PDF शेअर उपलब्ध नाही — त्याऐवजी PDF डाउनलोड केली आहे.',
+    noReportsData: 'अद्याप सिंक केलेली अहवाल माहिती नाही.',
 
     billsTitle: 'विक्री बिले',
     billsSubtitle90d: 'मागील ९० दिवस',

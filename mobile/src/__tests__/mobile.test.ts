@@ -21,7 +21,24 @@ import {
   requestAndCaptureForegroundLocation,
 } from '../utils/location';
 import { connectWithNativePermission } from '../screens/LoginScreen';
-import { buildBillWhatsAppText, buildWhatsAppShareUrl } from '../utils/whatsapp';
+import { buildBillWhatsAppText, buildExpiryShareText, buildUdhariReminderText, buildUdhariWhatsAppUrl, buildWhatsAppShareUrl, normalizeWhatsAppPhone } from '../utils/whatsapp';
+import { getAlertFilterRows, getTotalAlertCount } from '../screens/AlertsScreen';
+import {
+  DAILY_ALERT_NOTIFICATION_ID,
+  type NotificationAdapter,
+  buildDailyAlertNotificationBody,
+  buildDailyAlertNotificationTitle,
+  disableDailyAlertNotification,
+  enableDailyAlertNotification,
+} from '../utils/notifications';
+import {
+  buildGstSummaryShareText,
+  computeGstNetPayable,
+  computeMonthPctChange,
+  formatPctChange,
+  getUnrecordedGstCounts,
+} from '../utils/reports';
+import { generateGstSummaryPdf, sanitizeGstFileName } from '../utils/gstPdf';
 import {
   clearAuthAndCache,
   getStoredDeviceMeta,
@@ -39,11 +56,14 @@ import {
   ApiError,
   NETWORK_RETRY_DELAY_MS,
   connectOwnerPhone,
+  fetchAlerts,
+  fetchReports,
   formatHttpErrorMessage,
   getOwnerBills,
   getOwnerStatus,
   getOwnerStock,
   getOwnerSummary,
+  logBillShare,
   logOwnerBillShare,
   pingOwnerServer,
   setNativeHttpInvokerForTests,
@@ -945,6 +965,382 @@ describe('Connect error transparency, timeout, location safety & stale token rec
       setNativeHttpInvokerForTests(null);
       setNetworkRetryDelayForTests(null);
       nativeSpy.mockRestore();
+    }
+  });
+});
+
+describe('Feature 1: Alerts helpers, expiry share & local 9 AM notifications', () => {
+  const sampleAlerts = {
+    expired: [
+      {
+        batch_id: 1,
+        item_id: 10,
+        item_name: 'Crocin Advance',
+        company_name: 'GSK',
+        batch_no: 'CR01',
+        expiry: '11/26',
+        days_to_expiry: -12,
+        qty: 5,
+        mrp: 40,
+        mrp_value: 200,
+      },
+    ],
+    expiring_30: [
+      {
+        batch_id: 2,
+        item_id: 11,
+        item_name: 'Azithral 500',
+        company_name: 'Alembic',
+        batch_no: 'AZ22',
+        expiry: '01/27',
+        days_to_expiry: 18,
+        qty: 10,
+        mrp: 120,
+        mrp_value: 1200,
+      },
+    ],
+    expiring_60: [],
+    expiring_90: [],
+    low_stock: [
+      {
+        item_id: 12,
+        item_name: 'Dolo 650',
+        batch_no: 'DL09',
+        expiry: '10/27',
+        qty: 3,
+        reorder_level: 20,
+        mrp: 34,
+        mrp_value: 102,
+        active_batches: 1,
+      },
+    ],
+    counts: { expired: 1, expiring_30: 1, expiring_60: 0, expiring_90: 0, low_stock: 1 },
+    values: { expired_mrp: 200, expiring_30_mrp: 1200, expiring_60_mrp: 0, expiring_90_mrp: 0 },
+  };
+
+  it('filters alert sections accurately and handles empty alerts', () => {
+    expect(getAlertFilterRows(sampleAlerts, 'expired')).toHaveLength(1);
+    expect(getAlertFilterRows(sampleAlerts, 'expiring_30')).toHaveLength(1);
+    expect(getAlertFilterRows(sampleAlerts, 'expiring_60')).toHaveLength(0);
+    expect(getAlertFilterRows(sampleAlerts, 'low_stock')[0].item_name).toBe('Dolo 650');
+    expect(getTotalAlertCount(sampleAlerts)).toBe(3);
+
+    expect(getAlertFilterRows(null, 'expired')).toEqual([]);
+    expect(getTotalAlertCount(null)).toBe(0);
+    expect(TRANSLATIONS.en.noAlertsEmpty).toBe('No alerts');
+    expect(TRANSLATIONS.mr.noAlertsEmpty).toBeTruthy();
+  });
+
+  it('builds expiry supplier share text using synced shop name (EN & MR)', () => {
+    const enText = buildExpiryShareText(sampleAlerts, 'Sai Krupa Medical', 'en');
+    expect(enText).toContain('*Sai Krupa Medical*');
+    expect(enText).toContain('Crocin Advance [B:CR01]');
+    expect(enText).toContain('Azithral 500 [B:AZ22]');
+    expect(enText).toContain('₹200');
+    expect(enText).toContain('₹1,200');
+
+    const mrText = buildExpiryShareText(sampleAlerts, 'साई कृपा मेडिकल', 'mr');
+    expect(mrText).toContain('*साई कृपा मेडिकल*');
+    expect(mrText).toContain('मुदत संपलेली');
+    expect(mrText).toContain('३० दिवसांत मुदत संपणारी');
+  });
+
+  it('builds honest 9 AM notification text and handles denied permission / web no-op safely', async () => {
+    expect(buildDailyAlertNotificationTitle('Sai Medical', 'en')).toBe('Sai Medical — Daily Alerts');
+    expect(buildDailyAlertNotificationBody(sampleAlerts, 'en')).toBe(
+      '1 batches expiring in 30 days (₹1,200), 1 items low stock'
+    );
+    expect(buildDailyAlertNotificationBody(sampleAlerts, 'mr')).toContain('₹1,200');
+    expect(buildDailyAlertNotificationBody(null, 'en')).toContain('No synced alert data yet');
+    expect(TRANSLATIONS.en.notifHonestCaption).toBe(
+      'Uses last synced data on this phone (not real-time server push).'
+    );
+
+    // 1. Web / non-native no-op
+    const webStore = new MemoryStorage();
+    const webAdapter: NotificationAdapter = {
+      isNativePlatform: () => false,
+      checkPermission: async () => 'prompt',
+      requestPermission: async () => 'granted',
+      scheduleDaily: vi.fn(),
+      cancel: vi.fn(),
+      addActionListener: async () => async () => {},
+    };
+    const webOutcome = await enableDailyAlertNotification({
+      alerts: sampleAlerts,
+      shopName: 'Sai Medical',
+      lang: 'en',
+      adapter: webAdapter,
+      storage: webStore,
+    });
+    expect(webOutcome.status).toBe('unsupported');
+    expect(webAdapter.scheduleDaily).not.toHaveBeenCalled();
+
+    // 2. Native denied permission -> safe no-op, never schedules, remembers prompt asked
+    const deniedStore = new MemoryStorage();
+    const scheduleSpy = vi.fn();
+    const cancelSpy = vi.fn();
+    const deniedAdapter: NotificationAdapter = {
+      isNativePlatform: () => true,
+      checkPermission: async () => 'prompt',
+      requestPermission: async () => 'denied',
+      scheduleDaily: scheduleSpy,
+      cancel: cancelSpy,
+      addActionListener: async () => async () => {},
+    };
+    const deniedRes = await enableDailyAlertNotification({
+      alerts: sampleAlerts,
+      shopName: 'Sai Medical',
+      lang: 'en',
+      adapter: deniedAdapter,
+      storage: deniedStore,
+    });
+    expect(deniedRes).toEqual({ ok: false, status: 'denied' });
+    expect(scheduleSpy).not.toHaveBeenCalled();
+
+    // 3. Native granted -> schedules daily at 9:00 AM and cancels cleanly on toggle off
+    const grantedStore = new MemoryStorage();
+    const grantedAdapter: NotificationAdapter = {
+      isNativePlatform: () => true,
+      checkPermission: async () => 'granted',
+      requestPermission: async () => 'granted',
+      scheduleDaily: scheduleSpy,
+      cancel: cancelSpy,
+      addActionListener: async () => async () => {},
+    };
+    const okRes = await enableDailyAlertNotification({
+      alerts: sampleAlerts,
+      shopName: 'Sai Medical',
+      lang: 'en',
+      adapter: grantedAdapter,
+      storage: grantedStore,
+    });
+    expect(okRes).toEqual({ ok: true, status: 'scheduled' });
+    expect(scheduleSpy).toHaveBeenCalledWith({
+      id: DAILY_ALERT_NOTIFICATION_ID,
+      title: 'Sai Medical — Daily Alerts',
+      body: '1 batches expiring in 30 days (₹1,200), 1 items low stock',
+      hour: 9,
+      minute: 0,
+    });
+    await disableDailyAlertNotification(grantedAdapter, grantedStore);
+    expect(cancelSpy).toHaveBeenCalledWith(DAILY_ALERT_NOTIFICATION_ID);
+  });
+});
+
+describe('Feature 3: WhatsApp Udhari Reminder builder', () => {
+  it('normalizes 10-digit Indian numbers, keeps country codes, and rejects missing/invalid numbers', () => {
+    expect(normalizeWhatsAppPhone('9876543210')).toBe('919876543210');
+    expect(normalizeWhatsAppPhone('+91 98765-43210')).toBe('919876543210');
+    expect(normalizeWhatsAppPhone('919876543210')).toBe('919876543210');
+    expect(normalizeWhatsAppPhone('447700900123')).toBe('447700900123');
+    expect(normalizeWhatsAppPhone('')).toBeNull();
+    expect(normalizeWhatsAppPhone(null)).toBeNull();
+    expect(normalizeWhatsAppPhone('12345')).toBeNull();
+    expect(normalizeWhatsAppPhone('0000000000')).toBeNull();
+  });
+
+  it('builds exact EN & Namaste MR messages using synced shop name and disables URL without mobile', () => {
+    const enMsg = buildUdhariReminderText({
+      customerName: 'Ramesh Patil',
+      shopName: 'Meera Medical',
+      amount: 123456,
+      lang: 'en',
+    });
+    expect(enMsg).toBe(
+      'Hello Ramesh Patil, this is from Meera Medical. Your pending credit balance is Rs 1,23,456. Kindly arrange payment soon. Thank you.'
+    );
+
+    const mrMsg = buildUdhariReminderText({
+      customerName: 'Ramesh Patil',
+      shopName: 'Meera Medical',
+      amount: 2450,
+      lang: 'mr',
+    });
+    expect(mrMsg).toBe(
+      'Namaste Ramesh Patil ji, Meera Medical se. Aapka udhari balance Rs 2,450 hai. Kripya jald bhugtan karein. Dhanyavaad.'
+    );
+
+    const validUrl = buildUdhariWhatsAppUrl({
+      phone: '9822001122',
+      customerName: 'Ramesh Patil',
+      shopName: 'Meera Medical',
+      amount: 2450,
+      lang: 'mr',
+    });
+    expect(validUrl).toContain('https://wa.me/919822001122?text=');
+    expect(decodeURIComponent(validUrl!.split('?text=')[1])).toBe(mrMsg);
+
+    const missingUrl = buildUdhariWhatsAppUrl({
+      phone: '',
+      customerName: 'No Phone Customer',
+      shopName: 'Meera Medical',
+      amount: 500,
+      lang: 'en',
+    });
+    expect(missingUrl).toBeNull();
+    expect(TRANSLATIONS.en.noMobileNumber).toBe('No mobile number');
+    expect(TRANSLATIONS.mr.noMobileNumber).toBeTruthy();
+  });
+});
+
+describe('Feature 4: Reports helpers, GST Summary text/PDF & new API endpoints', () => {
+  const samplePeriod = {
+    label: 'Dec 2026',
+    output_gst: { cgst: 600, sgst: 600, igst: 100, total: 1300 },
+    input_gst: { cgst: 350, sgst: 350, igst: 50, total: 750 },
+    net_payable: { cgst: 250, sgst: 250, igst: 50, total: 550 },
+    sales_bill_count: 42,
+    purchase_bill_count: 8,
+    sales_gst_not_recorded_count: 3,
+    purchase_gst_not_recorded_count: 1,
+  };
+
+  it('computes month % change with 0-last-month edge case, GST net payable, and unrecorded counts', () => {
+    expect(computeMonthPctChange(12000, 10000)).toBe(20);
+    expect(computeMonthPctChange(7500, 10000)).toBe(-25);
+    expect(computeMonthPctChange(5000, 0)).toBeNull();
+    expect(formatPctChange(20)).toBe('+20.0%');
+    expect(formatPctChange(-25)).toBe('-25.0%');
+    expect(formatPctChange(null)).toBe('—');
+
+    expect(computeGstNetPayable(samplePeriod.output_gst, samplePeriod.input_gst)).toEqual({
+      cgst: 250,
+      sgst: 250,
+      igst: 50,
+      total: 550,
+    });
+    expect(getUnrecordedGstCounts(samplePeriod)).toEqual({
+      sales: 3,
+      purchases: 1,
+      hasAny: true,
+    });
+    expect(
+      getUnrecordedGstCounts({
+        ...samplePeriod,
+        sales_gst_not_recorded_count: 0,
+        purchase_gst_not_recorded_count: 0,
+      }).hasAny
+    ).toBe(false);
+  });
+
+  it('generates GST summary share text and valid A4 PDF bytes with unrecorded note', async () => {
+    const shareText = buildGstSummaryShareText(samplePeriod, 'Shree Sai Medical', 'en');
+    expect(shareText).toContain('*Shree Sai Medical*');
+    expect(shareText).toContain('GST Summary (Dec 2026)');
+    expect(shareText).toContain('₹1,300.00');
+    expect(shareText).toContain('₹750.00');
+    expect(shareText).toContain('₹550.00');
+    expect(shareText).toContain('GST not recorded: 3 sales / 1 purchase bills');
+
+    expect(sanitizeGstFileName('Dec 2026')).toBe('GST-Summary-Dec-2026.pdf');
+    const pdf = await generateGstSummaryPdf(
+      samplePeriod,
+      { name: 'Shree Sai Medical', gstin: '27ABCDE1234F1Z5' },
+      '2026-12-28T09:00:00Z'
+    );
+    expect(pdf.fileName).toBe('GST-Summary-Dec-2026.pdf');
+    expect(pdf.bytes.length).toBeGreaterThan(1000);
+    const header = Buffer.from(pdf.bytes.subarray(0, 5)).toString('ascii');
+    const tail = Buffer.from(pdf.bytes.subarray(pdf.bytes.length - 10)).toString('ascii');
+    expect(header).toBe('%PDF-');
+    expect(tail).toContain('%%EOF');
+    const text = extractPdfTextStreams(pdf.bytes);
+    expect(text).toContain('Shree Sai Medical');
+    expect(text).toContain('27ABCDE1234F1Z5');
+    expect(text).toContain('GST not recorded: 3 sales / 1 purchase bills');
+    expect(text).not.toContain('NaN');
+  });
+
+  it('fetches & caches /owner/alerts and /owner/reports and logs new share_types', async () => {
+    const store = new MemoryStorage();
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = { localStorage: store };
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      fetchMock.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            synced_at: '2026-12-28T08:00:00Z',
+            shop_name: 'Sai Medical',
+            alerts: {
+              expired: [],
+              expiring_30: [],
+              expiring_60: [],
+              expiring_90: [],
+              low_stock: [],
+              counts: { expired: 0, expiring_30: 0, expiring_60: 0, expiring_90: 0, low_stock: 0 },
+              values: { expired_mrp: 0, expiring_30_mrp: 0, expiring_60_mrp: 0, expiring_90_mrp: 0 },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+      const alertsRes = await fetchAlerts('tok_1');
+      expect(alertsRes.fromCache).toBe(false);
+      expect(alertsRes.data.shop_name).toBe('Sai Medical');
+      expect(readEndpointCache('alerts', store)).not.toBeNull();
+
+      fetchMock.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            synced_at: '2026-12-28T08:00:00Z',
+            shop_name: 'Sai Medical',
+            reports: {
+              daily_sales_30d: [],
+              month_comparison: {
+                current_month_label: 'Dec 2026',
+                last_month_label: 'Nov 2026',
+                current_month_sales: 0,
+                last_month_sales: 0,
+                current_month_bills: 0,
+                last_month_bills: 0,
+                pct_change: null,
+              },
+              top_items_month: [],
+              gst_summary: {
+                current_month: samplePeriod,
+                last_month: samplePeriod,
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+      const reportsRes = await fetchReports('tok_1');
+      expect(reportsRes.fromCache).toBe(false);
+      expect(reportsRes.data.reports.gst_summary.current_month.label).toBe('Dec 2026');
+      expect(readEndpointCache('reports', store)).not.toBeNull();
+
+      // Offline fallback serves cached alerts & reports
+      fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
+      const cachedAlerts = await fetchAlerts('tok_1');
+      expect(cachedAlerts.fromCache).toBe(true);
+      const cachedReports = await fetchReports('tok_1');
+      expect(cachedReports.fromCache).toBe(true);
+
+      // Log all 3 new share_type values
+      fetchMock.mockImplementation(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      fetchMock.mockClear();
+
+      for (const share_type of ['udhari_reminder', 'expiry_share', 'gst_summary_share'] as const) {
+        await logBillShare('tok_1', {
+          bill_id: share_type,
+          bill_no: share_type === 'expiry_share' ? 'Expiry List' : 'Label',
+          amount: 550,
+          share_type,
+        });
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      const loggedTypes = fetchMock.mock.calls.map(
+        (c) => JSON.parse(String((c[1] as RequestInit).body)).share_type
+      );
+      expect(loggedTypes).toEqual(['udhari_reminder', 'expiry_share', 'gst_summary_share']);
+    } finally {
+      vi.unstubAllGlobals();
+      (globalThis as { window?: unknown }).window = originalWindow;
     }
   });
 });

@@ -1,6 +1,13 @@
 export type Lang = 'en' | 'mr';
 
-export type TabKey = 'home' | 'stock' | 'udhari' | 'bills' | 'more';
+export type TabKey =
+  | 'home'
+  | 'alerts'
+  | 'stock'
+  | 'udhari'
+  | 'bills'
+  | 'reports'
+  | 'more';
 
 export type StockFilter =
   | 'all'
@@ -12,7 +19,13 @@ export type StockFilter =
 
 export type MobileStatus = 'pending' | 'approved' | 'revoked';
 
-export type BillShareType = 'pdf_share' | 'pdf_download' | 'whatsapp_text';
+export type BillShareType =
+  | 'pdf_share'
+  | 'pdf_download'
+  | 'whatsapp_text'
+  | 'udhari_reminder'
+  | 'expiry_share'
+  | 'gst_summary_share';
 
 export interface DeviceTraits {
   device_name: string;
@@ -118,6 +131,10 @@ export interface SummaryResponse {
   business_date?: string | null;
   shop?: ShopProfile | null;
   summary?: OwnerSummaryData | null;
+  alerts_summary?: {
+    counts?: Partial<AlertsCounts>;
+    values?: Partial<AlertsValues>;
+  } | null;
 }
 
 export type ExpiryBucket = 'expired' | '30' | '60' | '90' | 'ok' | 'unknown';
@@ -137,7 +154,123 @@ export interface StockItem {
   qty: number;
   reorder_level?: number | null;
   is_low_stock?: boolean;
+  is_expired?: boolean;
   mrp?: number | null;
+  mrp_value?: number | null;
+}
+
+export interface AlertBatch {
+  batch_id?: string | number;
+  item_id?: string | number;
+  item_name: string;
+  company_name?: string;
+  batch_no?: string;
+  expiry?: string;
+  expiry_iso?: string | null;
+  days_to_expiry?: number | null;
+  qty: number;
+  reorder_level?: number | null;
+  mrp?: number | null;
+  mrp_value?: number | null;
+}
+
+export interface AlertLowStock {
+  item_id?: string | number;
+  item_name: string;
+  company_name?: string;
+  batch_no?: string;
+  expiry?: string;
+  qty: number;
+  reorder_level?: number | null;
+  mrp?: number | null;
+  mrp_value?: number | null;
+  active_batches?: number | null;
+}
+
+export interface AlertsCounts {
+  expired: number;
+  expiring_30: number;
+  expiring_60: number;
+  expiring_90: number;
+  expiring_60_cum?: number;
+  expiring_90_cum?: number;
+  low_stock: number;
+}
+
+export interface AlertsValues {
+  expired_mrp: number;
+  expiring_30_mrp: number;
+  expiring_60_mrp: number;
+  expiring_90_mrp: number;
+}
+
+export interface AlertsPayload {
+  expired: AlertBatch[];
+  expiring_30: AlertBatch[];
+  expiring_60: AlertBatch[];
+  expiring_90: AlertBatch[];
+  low_stock: AlertLowStock[];
+  counts: AlertsCounts;
+  values: AlertsValues;
+}
+
+export interface AlertsResponse {
+  synced_at?: string | null;
+  last_synced_at?: string | null;
+  shop_name?: string;
+  alerts: AlertsPayload;
+}
+
+export interface DailySalesPoint {
+  date: string;
+  sales_total: number;
+  bills_count: number;
+}
+
+export interface MonthComparison {
+  current_month_label: string;
+  last_month_label: string;
+  current_month_sales: number;
+  last_month_sales: number;
+  current_month_bills: number;
+  last_month_bills: number;
+  pct_change: number | null;
+}
+
+export interface GstSplit {
+  cgst: number;
+  sgst: number;
+  igst: number;
+  total: number;
+}
+
+export interface GstPeriod {
+  label: string;
+  output_gst: GstSplit;
+  input_gst: GstSplit;
+  net_payable: GstSplit;
+  sales_bill_count: number;
+  purchase_bill_count: number;
+  sales_gst_not_recorded_count: number;
+  purchase_gst_not_recorded_count: number;
+}
+
+export interface ReportsPayload {
+  has_data?: boolean;
+  daily_sales_30d: DailySalesPoint[];
+  month_comparison: MonthComparison;
+  top_items_month: TopSoldItem[];
+  gst_summary: {
+    current_month: GstPeriod;
+    last_month: GstPeriod;
+  };
+}
+
+export interface ReportsResponse {
+  synced_at?: string | null;
+  last_synced_at?: string | null;
+  shop_name?: string;
+  reports: ReportsPayload;
 }
 
 export interface StockCounts {

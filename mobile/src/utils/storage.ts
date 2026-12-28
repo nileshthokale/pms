@@ -14,6 +14,9 @@ export const STORAGE_KEYS = {
   LANG: 'pms_owner_lang',
   CACHE_PREFIX: 'pms_owner_cache_',
   CONNECT_DIAGNOSTICS: 'pms_owner_last_connect_diag',
+  NOTIF_ENABLED: 'pms_owner_notif_enabled',
+  NOTIF_PERM_ASKED: 'pms_owner_notif_perm_asked',
+  NOTIF_BANNER_DISMISSED: 'pms_owner_notif_banner_dismissed',
 } as const;
 
 function getDefaultStorage(): StorageLike | null {
@@ -199,6 +202,75 @@ export function writeConnectDiagnostics(
     storage.setItem(STORAGE_KEYS.CONNECT_DIAGNOSTICS, JSON.stringify(diag));
   } catch {
     // Ignore storage quota / private mode issues
+  }
+}
+
+export function getStoredNotificationEnabled(
+  storage: StorageLike | null = getDefaultStorage()
+): boolean {
+  if (!storage) return false;
+  try {
+    return storage.getItem(STORAGE_KEYS.NOTIF_ENABLED) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setStoredNotificationEnabled(
+  enabled: boolean,
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(STORAGE_KEYS.NOTIF_ENABLED, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getStoredNotificationPermissionAsked(
+  storage: StorageLike | null = getDefaultStorage()
+): boolean {
+  if (!storage) return false;
+  try {
+    return storage.getItem(STORAGE_KEYS.NOTIF_PERM_ASKED) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setStoredNotificationPermissionAsked(
+  asked: boolean,
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(STORAGE_KEYS.NOTIF_PERM_ASKED, asked ? '1' : '0');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getStoredNotificationBannerDismissed(
+  storage: StorageLike | null = getDefaultStorage()
+): boolean {
+  if (!storage) return false;
+  try {
+    return storage.getItem(STORAGE_KEYS.NOTIF_BANNER_DISMISSED) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setStoredNotificationBannerDismissed(
+  dismissed: boolean,
+  storage: StorageLike | null = getDefaultStorage()
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(STORAGE_KEYS.NOTIF_BANNER_DISMISSED, dismissed ? '1' : '0');
+  } catch {
+    // Ignore storage errors
   }
 }
 

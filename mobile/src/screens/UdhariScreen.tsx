@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { MapPin, Phone, Search, X } from 'lucide-react';
+import { MapPin, MessageCircle, Phone, Search, X } from 'lucide-react';
 import type {
   Lang,
   OutstandingParty,
@@ -8,13 +8,15 @@ import type {
   PartyType,
 } from '../types';
 import { t } from '../i18n/translations';
-import { getOwnerPartyLedger } from '../services/api';
+import { getOwnerPartyLedger, logOwnerBillShare } from '../services/api';
 import { formatINR } from '../utils/format';
+import { buildUdhariWhatsAppUrl } from '../utils/whatsapp';
 import { EmptySnapshotCard, SyncStatusBar } from '../components/SyncStatusBar';
 
 interface UdhariScreenProps {
   lang: Lang;
   token: string;
+  shopName?: string;
   partyType: PartyType;
   onPartyTypeChange: (type: PartyType) => void;
   search: string;
@@ -32,6 +34,7 @@ interface UdhariScreenProps {
 export function UdhariScreen({
   lang,
   token,
+  shopName,
   partyType,
   onPartyTypeChange,
   search,
@@ -217,78 +220,130 @@ export function UdhariScreen({
         </div>
       ) : (
         <div className="list-stack">
-          {parties.map((party) => (
-            <button
-              key={`${party.party_type}-${party.party_id}`}
-              type="button"
-              className="item-card-btn"
-              onClick={() => setSelectedParty(party)}
-            >
+          {parties.map((party) => {
+            const isCustomer = party.party_type === 'customer';
+            const waUrl = isCustomer
+              ? buildUdhariWhatsAppUrl({
+                  phone: party.phone,
+                  customerName: party.name,
+                  shopName: shopName || '',
+                  amount: Math.abs(party.balance),
+                  lang,
+                })
+              : null;
+
+            const handleWhatsAppReminder = () => {
+              if (!waUrl) return;
+              void logOwnerBillShare(token, {
+                bill_id: party.party_id,
+                bill_no: party.name,
+                amount: Math.abs(Number(party.balance || 0)),
+                share_type: 'udhari_reminder',
+              });
+              if (typeof window !== 'undefined') {
+                window.open(waUrl, '_blank', 'noopener,noreferrer');
+              }
+            };
+
+            return (
               <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'flex-start',
-                  justifyContent: 'space-between',
-                  gap: 10,
-                }}
+                key={`${party.party_type}-${party.party_id}`}
+                className="item-card"
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div className="item-title">{party.name}</div>
+                <button
+                  type="button"
+                  className="party-card-top-btn"
+                  onClick={() => setSelectedParty(party)}
+                >
                   <div
-                    className="muted-label"
                     style={{
                       display: 'flex',
-                      flexWrap: 'wrap',
+                      alignItems: 'flex-start',
+                      justifyContent: 'space-between',
                       gap: 10,
-                      marginTop: 4,
                     }}
                   >
-                    {party.city && (
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                        <MapPin size={12} />
-                        {party.city}
-                      </span>
-                    )}
-                    {party.phone && (
-                      <span
-                        className="tabular-nums"
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="item-title">{party.name}</div>
+                      <div
+                        className="muted-label"
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          gap: 10,
+                          marginTop: 4,
+                        }}
                       >
-                        <Phone size={12} />
-                        {party.phone}
+                        {party.city && (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                            <MapPin size={12} />
+                            {party.city}
+                          </span>
+                        )}
+                        {party.phone && (
+                          <span
+                            className="tabular-nums"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                          >
+                            <Phone size={12} />
+                            {party.phone}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div style={{ textAlign: 'right' }}>
+                      <div
+                        className="tabular-nums"
+                        style={{
+                          fontWeight: 800,
+                          fontSize: '1.02rem',
+                          color: isCustomer
+                            ? 'var(--green-text)'
+                            : 'var(--red-text)',
+                        }}
+                      >
+                        {formatINR(Math.abs(party.balance), { synced: true })}
+                      </div>
+                      <span
+                        className={`badge ${
+                          isCustomer ? 'badge-green' : 'badge-red'
+                        }`}
+                        style={{ marginTop: 4 }}
+                      >
+                        {party.balance_type ||
+                          (isCustomer
+                            ? strings.toReceiveTag
+                            : strings.toPayTag)}
+                      </span>
+                    </div>
+                  </div>
+                </button>
+
+                {isCustomer && (
+                  <div
+                    className="party-card-actions"
+                    style={{ justifyContent: !waUrl ? 'space-between' : 'flex-end' }}
+                  >
+                    {!waUrl && (
+                      <span className="muted-label" style={{ fontSize: '0.75rem' }}>
+                        {strings.noMobileNumber}
                       </span>
                     )}
+                    <button
+                      type="button"
+                      className="btn-whatsapp-sm"
+                      disabled={!waUrl}
+                      onClick={handleWhatsAppReminder}
+                      aria-label={waUrl ? `${strings.whatsappReminderBtn} ${party.name}` : strings.noMobileNumber}
+                    >
+                      <MessageCircle size={15} />
+                      <span>{strings.whatsappReminderBtn}</span>
+                    </button>
                   </div>
-                </div>
-                <div style={{ textAlign: 'right' }}>
-                  <div
-                    className="tabular-nums"
-                    style={{
-                      fontWeight: 800,
-                      fontSize: '1.02rem',
-                      color:
-                        party.party_type === 'customer'
-                          ? 'var(--green-text)'
-                          : 'var(--red-text)',
-                    }}
-                  >
-                    {formatINR(Math.abs(party.balance), { synced: true })}
-                  </div>
-                  <span
-                    className={`badge ${
-                      party.party_type === 'customer' ? 'badge-green' : 'badge-red'
-                    }`}
-                    style={{ marginTop: 4 }}
-                  >
-                    {party.balance_type ||
-                      (party.party_type === 'customer'
-                        ? strings.toReceiveTag
-                        : strings.toPayTag)}
-                  </span>
-                </div>
+                )}
               </div>
-            </button>
-          ))}
+            );
+          })}
         </div>
       )}
 

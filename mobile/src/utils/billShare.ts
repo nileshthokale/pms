@@ -18,7 +18,13 @@ export interface PdfActionResult {
   detail?: string;
 }
 
-function triggerBrowserDownload(pdf: GeneratedBillPdf): void {
+export interface ShareablePdf {
+  fileName: string;
+  bytes: Uint8Array;
+  base64: string;
+}
+
+function triggerBrowserDownload(pdf: ShareablePdf): void {
   const safeBytes = new Uint8Array(pdf.bytes.length);
   safeBytes.set(pdf.bytes);
   const blob = new Blob([safeBytes.buffer], { type: 'application/pdf' });
@@ -46,13 +52,11 @@ function isAbortOrCancel(err: unknown): boolean {
   return name === 'AbortError' || message.includes('cancel');
 }
 
-export async function shareBillPdf(
-  pdf: GeneratedBillPdf,
-  bill: BillDetail,
-  shop?: ShopProfile | null
+export async function sharePdfDocument(
+  pdf: ShareablePdf,
+  caption: string,
+  dialogTitle = 'Share PDF'
 ): Promise<PdfActionResult> {
-  const caption = buildShareCaption(bill, shop);
-
   if (Capacitor.isNativePlatform()) {
     try {
       const written = await Filesystem.writeFile({
@@ -65,7 +69,7 @@ export async function shareBillPdf(
         title: pdf.fileName,
         text: caption,
         files: [written.uri],
-        dialogTitle: 'Share Bill PDF',
+        dialogTitle,
       });
       return { kind: 'shared_native', detail: pdf.fileName };
     } catch (err) {
@@ -76,7 +80,6 @@ export async function shareBillPdf(
     }
   }
 
-  // PWA / Web Share API with PDF file attachment where supported
   if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     const safeBytes = new Uint8Array(pdf.bytes.length);
     safeBytes.set(pdf.bytes);
@@ -95,14 +98,20 @@ export async function shareBillPdf(
         if (isAbortOrCancel(err)) {
           return { kind: 'cancelled' };
         }
-        // Fall through to download fallback only if browser rejected sharing
       }
     }
   }
 
-  // Honest fallback on browsers without file Web Share support
   triggerBrowserDownload(pdf);
   return { kind: 'downloaded_fallback', detail: pdf.fileName };
+}
+
+export async function shareBillPdf(
+  pdf: GeneratedBillPdf,
+  bill: BillDetail,
+  shop?: ShopProfile | null
+): Promise<PdfActionResult> {
+  return sharePdfDocument(pdf, buildShareCaption(bill, shop), 'Share Bill PDF');
 }
 
 export async function downloadBillPdf(pdf: GeneratedBillPdf): Promise<PdfActionResult> {

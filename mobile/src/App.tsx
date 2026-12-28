@@ -5,8 +5,10 @@ import { AUTO_REFRESH_INTERVAL_MS, LIST_PAGE_SIZE } from './config';
 import {
   ApiError,
   formatHttpErrorMessage,
+  getOwnerAlerts,
   getOwnerBills,
   getOwnerOutstanding,
+  getOwnerReports,
   getOwnerStatus,
   getOwnerStock,
   getOwnerSummary,
@@ -20,12 +22,14 @@ import {
   requestAndCaptureForegroundLocation,
 } from './utils/location';
 import type {
+  AlertsResponse,
   BillsResponse,
   ConnectResponse,
   Lang,
   OutstandingResponse,
   OwnerStatusResponse,
   PartyType,
+  ReportsResponse,
   StockFilter,
   StockResponse,
   StoredDeviceMeta,
@@ -35,12 +39,22 @@ import type {
 import { t } from './i18n/translations';
 import { formatRelativeAge } from './utils/format';
 import {
+  disableDailyAlertNotification,
+  enableDailyAlertNotification,
+  refreshDailyAlertNotificationIfEnabled,
+  registerNotificationTapListener,
+} from './utils/notifications';
+import {
   clearAuthAndCache,
   getStoredDeviceMeta,
   getStoredLang,
+  getStoredNotificationBannerDismissed,
+  getStoredNotificationEnabled,
+  getStoredNotificationPermissionAsked,
   getStoredToken,
   readEndpointCache,
   setStoredLang,
+  setStoredNotificationBannerDismissed,
   setStoredSession,
   updateStoredDeviceMeta,
 } from './utils/storage';
@@ -49,9 +63,11 @@ import { BottomNav } from './components/BottomNav';
 import { LoginScreen } from './screens/LoginScreen';
 import { PendingScreen } from './screens/PendingScreen';
 import { HomeScreen } from './screens/HomeScreen';
+import { AlertsScreen, type AlertFilterKey, getTotalAlertCount } from './screens/AlertsScreen';
 import { StockScreen } from './screens/StockScreen';
 import { UdhariScreen } from './screens/UdhariScreen';
 import { BillsScreen } from './screens/BillsScreen';
+import { ReportsScreen } from './screens/ReportsScreen';
 import { MoreScreen } from './screens/MoreScreen';
 
 type AuthView = 'login' | 'checking' | 'pending' | 'approved';
@@ -125,10 +141,26 @@ export function App() {
   const [billsSaleType, setBillsSaleType] = useState<'all' | 'Cash' | 'Credit'>(
     'all'
   );
+  const [alertFilter, setAlertFilter] = useState<AlertFilterKey>('expired');
+
+  // Notification preference state
+  const [notifEnabled, setNotifEnabled] = useState<boolean>(() =>
+    getStoredNotificationEnabled()
+  );
+  const [notifBannerDismissed, setNotifBannerDismissed] = useState<boolean>(() =>
+    getStoredNotificationBannerDismissed() || getStoredNotificationPermissionAsked()
+  );
+  const [notifStatusHint, setNotifStatusHint] = useState<string | null>(null);
 
   // Endpoint states (pre-hydrated synchronously from local cache for instant open)
   const [summaryState, setSummaryState] = useState<ResourceState<SummaryResponse>>(
     () => cachedResource<SummaryResponse>('summary')
+  );
+  const [alertsState, setAlertsState] = useState<ResourceState<AlertsResponse>>(
+    () => cachedResource<AlertsResponse>('alerts')
+  );
+  const [reportsState, setReportsState] = useState<ResourceState<ReportsResponse>>(
+    () => cachedResource<ReportsResponse>('reports')
   );
   const [stockState, setStockState] = useState<ResourceState<StockResponse>>(
     () => cachedResource<StockResponse>('stock_all_')
@@ -163,6 +195,8 @@ export function App() {
 
   const resetAllDataState = useCallback(() => {
     setSummaryState(emptyResource());
+    setAlertsState(emptyResource());
+    setReportsState(emptyResource());
     setStockState(emptyResource());
     setUdhariState(emptyResource());
     setBillsState(emptyResource());
@@ -285,6 +319,93 @@ export function App() {
             loading: false,
             fromCache: true,
             cachedAt: prev.cachedAt || prev.data.last_synced_at || new Date().toISOString(),
+            error: null,
+          };
+        }
+        return {
+          ...prev,
+          loading: false,
+          error:
+            err instanceof ApiError
+              ? formatHttpErrorMessage(err)
+              : err instanceof Error
+                ? err.message
+                : strings.connectFailedGeneric,
+        };
+      });
+    }
+  }, [token, handleApiError, strings.connectFailedGeneric]);
+
+  const loadAlerts = useCallback(async () => {
+    if (!token) return;
+    setAlertsState((prev) => (prev.data ? prev : { ...prev, loading: true, error: null }));
+    try {
+      const res = await getOwnerAlerts(token);
+      setAlertsState({
+        data: res.data,
+        loading: false,
+        fromCache: res.fromCache,
+        cachedAt: res.cachedAt,
+        error: null,
+      });
+      if (res.data.shop_name) {
+        updateStoredDeviceMeta({ shop_name: res.data.shop_name });
+      }
+      void refreshDailyAlertNotificationIfEnabled({
+        alerts: res.data.alerts,
+        shopName: res.data.shop_name || deviceMeta?.shop_name,
+        lang,
+      });
+    } catch (err) {
+      if (handleApiError(err)) return;
+      setAlertsState((prev) => {
+        if (prev.data) {
+          return {
+            ...prev,
+            loading: false,
+            fromCache: true,
+            cachedAt: prev.cachedAt || prev.data.synced_at || new Date().toISOString(),
+            error: null,
+          };
+        }
+        return {
+          ...prev,
+          loading: false,
+          error:
+            err instanceof ApiError
+              ? formatHttpErrorMessage(err)
+              : err instanceof Error
+                ? err.message
+                : strings.connectFailedGeneric,
+        };
+      });
+    }
+  }, [token, lang, deviceMeta?.shop_name, handleApiError, strings.connectFailedGeneric]);
+
+  const loadReports = useCallback(async () => {
+    if (!token) return;
+    setReportsState((prev) => (prev.data ? prev : { ...prev, loading: true, error: null }));
+    try {
+      const res = await getOwnerReports(token);
+      setReportsState({
+        data: res.data,
+        loading: false,
+        fromCache: res.fromCache,
+        cachedAt: res.cachedAt,
+        error: null,
+      });
+      if (res.data.shop_name) {
+        updateStoredDeviceMeta({ shop_name: res.data.shop_name });
+      }
+    } catch (err) {
+      if (handleApiError(err)) return;
+      setReportsState((prev) => {
+        if (prev.data) {
+          return {
+            ...prev,
+            loading: false,
+            fromCache: true,
+            cachedAt: prev.cachedAt || prev.data.synced_at || new Date().toISOString(),
             error: null,
           };
         }
@@ -511,7 +632,13 @@ export function App() {
     if (activeTab === 'home' || activeTab === 'more') {
       void loadSummary();
     }
-  }, [authView, token, locationReady, activeTab, loadSummary]);
+    if (activeTab === 'home' || activeTab === 'alerts' || activeTab === 'more') {
+      void loadAlerts();
+    }
+    if (activeTab === 'reports') {
+      void loadReports();
+    }
+  }, [authView, token, locationReady, activeTab, loadSummary, loadAlerts, loadReports]);
 
   const syncLocationOnOpen = useCallback(
     async (allowUpgradePrompt = false) => {
@@ -603,17 +730,22 @@ export function App() {
         }
       }
 
-      if (activeTab === 'home') await loadSummary();
+      if (activeTab === 'home') {
+        await Promise.all([loadSummary(), loadAlerts()]);
+      } else if (activeTab === 'alerts') await loadAlerts();
       else if (activeTab === 'stock') await loadStock();
       else if (activeTab === 'udhari') await loadUdhari();
       else if (activeTab === 'bills') await loadBills();
-      else if (activeTab === 'more') await loadSummary();
+      else if (activeTab === 'reports') await loadReports();
+      else if (activeTab === 'more') await Promise.all([loadSummary(), loadAlerts()]);
     },
     [
       authView,
       token,
       activeTab,
       loadSummary,
+      loadAlerts,
+      loadReports,
       loadStock,
       loadUdhari,
       loadBills,
@@ -749,8 +881,73 @@ export function App() {
     setAuthView('approved');
   };
 
+  // Notification tap opens Alerts tab
+  useEffect(() => {
+    let cleanup: (() => Promise<void>) | null = null;
+    void registerNotificationTapListener(() => {
+      setActiveTab('alerts');
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = 0;
+      }
+    }).then((unsub) => {
+      cleanup = unsub;
+    });
+    return () => {
+      if (cleanup) {
+        void cleanup();
+      }
+    };
+  }, []);
+
+  const handleToggleNotification = useCallback(
+    async (next: boolean) => {
+      if (!next) {
+        await disableDailyAlertNotification();
+        setNotifEnabled(false);
+        setNotifStatusHint(null);
+        return;
+      }
+      const outcome = await enableDailyAlertNotification({
+        alerts: alertsState.data?.alerts,
+        shopName:
+          summaryState.data?.shop?.name ||
+          alertsState.data?.shop_name ||
+          deviceMeta?.shop_name,
+        lang,
+        userInitiated: true,
+      });
+      setNotifBannerDismissed(true);
+      setStoredNotificationBannerDismissed(true);
+      if (outcome.status === 'scheduled') {
+        setNotifEnabled(true);
+        setNotifStatusHint(null);
+      } else if (outcome.status === 'unsupported') {
+        setNotifEnabled(true);
+        setNotifStatusHint(strings.notifWebHint);
+      } else {
+        setNotifEnabled(false);
+        setNotifStatusHint(strings.notifDeniedHint);
+      }
+    },
+    [
+      alertsState.data,
+      summaryState.data?.shop?.name,
+      deviceMeta?.shop_name,
+      lang,
+      strings.notifWebHint,
+      strings.notifDeniedHint,
+    ]
+  );
+
+  const handleDismissNotifBanner = useCallback(() => {
+    setNotifBannerDismissed(true);
+    setStoredNotificationBannerDismissed(true);
+  }, []);
+
   const handleLogout = async () => {
     const currentToken = token;
+    await disableDailyAlertNotification();
+    setNotifEnabled(false);
     if (currentToken) {
       await logoutOwnerPhone(currentToken);
     }
@@ -814,17 +1011,23 @@ export function App() {
     shopProfile?.name || deviceMeta?.shop_name || strings.appName;
   const latestSyncIso =
     summaryState.data?.last_synced_at ||
+    alertsState.data?.synced_at ||
+    reportsState.data?.synced_at ||
     stockState.data?.last_synced_at ||
     udhariState.data?.last_synced_at ||
     billsState.data?.last_synced_at ||
     null;
 
+  const alertBadgeCount = getTotalAlertCount(alertsState.data?.alerts);
+
   const syncAge = formatRelativeAge(latestSyncIso, lang, nowTickMs);
   const currentTabTitle: Record<TabKey, string> = {
     home: shopTitle,
+    alerts: `${shopTitle} · ${strings.navAlerts}`,
     stock: `${shopTitle} · ${strings.navStock}`,
     udhari: `${shopTitle} · ${strings.navUdhari}`,
     bills: `${shopTitle} · ${strings.navBills}`,
+    reports: `${shopTitle} · ${strings.navReports}`,
     more: `${shopTitle} · ${strings.navMore}`,
   };
 
@@ -902,6 +1105,7 @@ export function App() {
           <HomeScreen
             lang={lang}
             data={summaryState.data}
+            alerts={alertsState.data?.alerts}
             loading={summaryState.loading}
             fromCache={summaryState.fromCache}
             cachedAt={summaryState.cachedAt}
@@ -912,10 +1116,34 @@ export function App() {
               setStockFilter(f);
               handleTabSelect('stock');
             }}
+            onOpenAlerts={(f) => {
+              if (f) setAlertFilter(f);
+              handleTabSelect('alerts');
+            }}
             onOpenUdhari={(type) => {
               setUdhariType(type);
               handleTabSelect('udhari');
             }}
+            onNavigateTab={handleTabSelect}
+          />
+        )}
+
+        {activeTab === 'alerts' && token && (
+          <AlertsScreen
+            lang={lang}
+            token={token}
+            shopName={shopProfile?.name || deviceMeta?.shop_name || ''}
+            initialFilter={alertFilter}
+            data={alertsState.data}
+            loading={alertsState.loading}
+            fromCache={alertsState.fromCache}
+            cachedAt={alertsState.cachedAt}
+            error={alertsState.error}
+            nowMs={nowTickMs}
+            showNotifBanner={!notifEnabled && !notifBannerDismissed}
+            onEnableNotif={() => void handleToggleNotification(true)}
+            onDismissNotifBanner={handleDismissNotifBanner}
+            onRefresh={() => void triggerRefresh()}
           />
         )}
 
@@ -945,6 +1173,7 @@ export function App() {
           <UdhariScreen
             lang={lang}
             token={token}
+            shopName={shopProfile?.name || deviceMeta?.shop_name || ''}
             partyType={udhariType}
             onPartyTypeChange={setUdhariType}
             search={udhariSearch}
@@ -985,6 +1214,21 @@ export function App() {
           />
         )}
 
+        {activeTab === 'reports' && token && (
+          <ReportsScreen
+            lang={lang}
+            token={token}
+            shop={shopProfile}
+            data={reportsState.data}
+            loading={reportsState.loading}
+            fromCache={reportsState.fromCache}
+            cachedAt={reportsState.cachedAt}
+            error={reportsState.error}
+            nowMs={nowTickMs}
+            onRefresh={() => void triggerRefresh()}
+          />
+        )}
+
         {activeTab === 'more' && (
           <MoreScreen
             lang={lang}
@@ -993,6 +1237,10 @@ export function App() {
             hasSnapshot={Boolean(summaryState.data?.has_snapshot)}
             lastSyncedAt={latestSyncIso}
             deviceMeta={deviceMeta}
+            notifEnabled={notifEnabled}
+            notifStatusHint={notifStatusHint}
+            onToggleNotif={handleToggleNotification}
+            onNavigateTab={handleTabSelect}
             onLogout={handleLogout}
           />
         )}
@@ -1002,6 +1250,7 @@ export function App() {
         activeTab={activeTab}
         onSelect={handleTabSelect}
         lang={lang}
+        alertBadgeCount={alertBadgeCount}
       />
     </div>
   );

@@ -134,7 +134,15 @@ class BillShareLogRequest(BaseModel):
     bill_id: str | int = Field(default="")
     bill_no: str = Field(default="", max_length=80)
     amount: float = Field(default=0.0)
-    share_type: Literal["pdf_share", "pdf_download", "whatsapp_text"] = "pdf_share"
+    share_type: Literal[
+        "pdf_share",
+        "pdf_download",
+        "whatsapp_text",
+        "text_share",
+        "udhari_reminder",
+        "expiry_share",
+        "gst_summary_share",
+    ] = "pdf_share"
 
 
 class DesktopMobileRevokeBody(BaseModel):
@@ -296,12 +304,208 @@ def _serialize_party_summary(party: dict, default_type: str) -> dict:
         "party_id": party.get("party_id") if party.get("party_id") is not None else party.get("id"),
         "party_type": party.get("party_type") or default_type,
         "name": party.get("name", ""),
-        "phone": party.get("phone", ""),
+        "phone": str(party.get("phone") or "").strip(),
         "city": party.get("city", ""),
         "balance": float(party.get("balance") or 0.0),
         "balance_type": party.get("balance_type", ""),
         "ledger_count": len(ledger),
     }
+
+
+def _empty_alerts() -> dict:
+    return {
+        "expired": [],
+        "expiring_30": [],
+        "expiring_60": [],
+        "expiring_90": [],
+        "low_stock": [],
+        "counts": {
+            "expired": 0,
+            "expiring_30": 0,
+            "expiring_60": 0,
+            "expiring_90": 0,
+            "expiring_60_cum": 0,
+            "expiring_90_cum": 0,
+            "low_stock": 0,
+        },
+        "values": {
+            "expired_mrp": 0.0,
+            "expiring_30_mrp": 0.0,
+            "expiring_60_mrp": 0.0,
+            "expiring_90_mrp": 0.0,
+        },
+    }
+
+
+def _empty_gst_period() -> dict:
+    zero_tax = {"cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total": 0.0}
+    return {
+        "label": "",
+        "output_gst": dict(zero_tax),
+        "input_gst": dict(zero_tax),
+        "net_payable": dict(zero_tax),
+        "sales_bill_count": 0,
+        "purchase_bill_count": 0,
+        "sales_gst_not_recorded_count": 0,
+        "purchase_gst_not_recorded_count": 0,
+    }
+
+
+def _empty_reports() -> dict:
+    return {
+        "has_data": False,
+        "daily_sales_30d": [],
+        "month_comparison": {
+            "current_month_label": "",
+            "last_month_label": "",
+            "current_month_sales": 0.0,
+            "last_month_sales": 0.0,
+            "current_month_bills": 0,
+            "last_month_bills": 0,
+            "pct_change": None,
+        },
+        "top_items_month": [],
+        "gst_summary": {
+            "current_month": _empty_gst_period(),
+            "last_month": _empty_gst_period(),
+        },
+    }
+
+
+def _compute_legacy_alerts(stock_items: list) -> dict:
+    """Compute fallback alerts from a legacy snapshot's stock list (excluding expired from low_stock)."""
+    alerts = _empty_alerts()
+    expired: list[dict] = []
+    expiring_30: list[dict] = []
+    expiring_60: list[dict] = []
+    expiring_90: list[dict] = []
+    active_by_item: dict[object, dict] = {}
+
+    for item in stock_items:
+        if not isinstance(item, dict):
+            continue
+        qty = float(item.get("qty") or 0.0)
+        reorder = float(item.get("reorder_level") or 0.0)
+        mrp = float(item.get("mrp") or 0.0)
+        raw_mrp_value = item.get("mrp_value")
+        mrp_value = round(float(raw_mrp_value) if raw_mrp_value is not None else max(qty, 0.0) * mrp, 2)
+        days = _days_to_expiry(item)
+        expiry_bucket = str(item.get("expiry_bucket") or "").strip().lower()
+        is_expired = bool(item.get("is_expired")) or (days is not None and days < 0) or expiry_bucket == "expired"
+
+        batch_row = {
+            "batch_id": item.get("batch_id"),
+            "item_id": item.get("item_id"),
+            "item_name": item.get("item_name", ""),
+            "company_name": item.get("company_name", ""),
+            "batch_no": item.get("batch_no", ""),
+            "expiry": item.get("expiry", ""),
+            "expiry_iso": item.get("expiry_iso"),
+            "days_to_expiry": days,
+            "qty": qty,
+            "reorder_level": reorder,
+            "mrp": mrp,
+            "mrp_value": mrp_value,
+        }
+
+        if qty > 0 and days is not None:
+            if days < 0:
+                expired.append(batch_row)
+            elif days <= 30:
+                expiring_30.append(batch_row)
+            elif days <= 60:
+                expiring_60.append(batch_row)
+            elif days <= 90:
+                expiring_90.append(batch_row)
+
+        if not is_expired:
+            item_key = item.get("item_id")
+            if item_key is None:
+                item_key = (item.get("item_name", ""), item.get("company_name", ""))
+            agg = active_by_item.get(item_key)
+            if agg is None:
+                active_by_item[item_key] = {
+                    "item_id": item.get("item_id"),
+                    "item_name": item.get("item_name", ""),
+                    "company_name": item.get("company_name", ""),
+                    "batch_no": item.get("batch_no", ""),
+                    "expiry": item.get("expiry", ""),
+                    "qty": max(qty, 0.0),
+                    "reorder_level": reorder,
+                    "mrp": mrp,
+                    "mrp_value": mrp_value,
+                    "active_batches": 1 if qty > 0 else 0,
+                }
+            else:
+                agg["qty"] += max(qty, 0.0)
+                agg["mrp_value"] = round(agg["mrp_value"] + mrp_value, 2)
+                if qty > 0:
+                    agg["active_batches"] += 1
+                if reorder > agg["reorder_level"]:
+                    agg["reorder_level"] = reorder
+                if not agg["batch_no"] and item.get("batch_no"):
+                    agg["batch_no"] = item.get("batch_no", "")
+                    agg["expiry"] = item.get("expiry", "")
+                    agg["mrp"] = mrp
+
+    low_stock = []
+    for agg in active_by_item.values():
+        if agg["reorder_level"] > 0 and agg["qty"] <= agg["reorder_level"]:
+            agg["qty"] = round(agg["qty"], 2)
+            low_stock.append(agg)
+
+    expired.sort(key=lambda r: (r["days_to_expiry"] if r["days_to_expiry"] is not None else 0, str(r["item_name"])))
+    expiring_30.sort(key=lambda r: (r["days_to_expiry"] if r["days_to_expiry"] is not None else 0, str(r["item_name"])))
+    expiring_60.sort(key=lambda r: (r["days_to_expiry"] if r["days_to_expiry"] is not None else 0, str(r["item_name"])))
+    expiring_90.sort(key=lambda r: (r["days_to_expiry"] if r["days_to_expiry"] is not None else 0, str(r["item_name"])))
+    low_stock.sort(key=lambda r: (r["qty"] - r["reorder_level"], str(r["item_name"])))
+
+    alerts["expired"] = expired
+    alerts["expiring_30"] = expiring_30
+    alerts["expiring_60"] = expiring_60
+    alerts["expiring_90"] = expiring_90
+    alerts["low_stock"] = low_stock
+    alerts["counts"] = {
+        "expired": len(expired),
+        "expiring_30": len(expiring_30),
+        "expiring_60": len(expiring_60),
+        "expiring_90": len(expiring_90),
+        "expiring_60_cum": len(expiring_30) + len(expiring_60),
+        "expiring_90_cum": len(expiring_30) + len(expiring_60) + len(expiring_90),
+        "low_stock": len(low_stock),
+    }
+    alerts["values"] = {
+        "expired_mrp": round(sum(r["mrp_value"] for r in expired), 2),
+        "expiring_30_mrp": round(sum(r["mrp_value"] for r in expiring_30), 2),
+        "expiring_60_mrp": round(sum(r["mrp_value"] for r in expiring_60), 2),
+        "expiring_90_mrp": round(sum(r["mrp_value"] for r in expiring_90), 2),
+    }
+    return alerts
+
+
+def _resolve_snapshot_alerts(payload: dict) -> dict:
+    raw_alerts = payload.get("alerts")
+    if isinstance(raw_alerts, dict):
+        empty = _empty_alerts()
+        resolved = dict(empty)
+        resolved.update(raw_alerts)
+        if not isinstance(raw_alerts.get("counts"), dict):
+            resolved["counts"] = empty["counts"]
+        if not isinstance(raw_alerts.get("values"), dict):
+            resolved["values"] = empty["values"]
+        return resolved
+    return _compute_legacy_alerts(payload.get("stock") or [])
+
+
+def _resolve_shop_name(snapshot: ShopSyncSnapshot | None, lic: License, session: Session) -> str:
+    if snapshot:
+        if snapshot.shop_name:
+            return snapshot.shop_name
+        payload_shop = (snapshot.payload or {}).get("shop") or {}
+        if isinstance(payload_shop, dict) and payload_shop.get("name"):
+            return str(payload_shop.get("name"))
+    cust = session.get(Customer, lic.customer_id) if lic.customer_id else None
+    return cust.name if cust else ""
 
 
 def _license_validity(lic: License | None, now: datetime) -> tuple[bool, str]:
@@ -891,20 +1095,76 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
         mobile, lic, snapshot = ctx
         if not snapshot:
             cust = session.get(Customer, lic.customer_id)
+            empty_alerts = _empty_alerts()
             return {
                 "has_snapshot": False,
                 "last_synced_at": None,
                 "shop": {"name": cust.name if cust else ""},
                 "business_date": None,
                 "summary": None,
+                "alerts_summary": {
+                    "counts": empty_alerts["counts"],
+                    "values": empty_alerts["values"],
+                },
             }
         payload = snapshot.payload or {}
+        alerts = _resolve_snapshot_alerts(payload)
         return {
             "has_snapshot": True,
             "last_synced_at": utc(snapshot.synced_at).isoformat(),
             "shop": payload.get("shop") or {},
             "business_date": payload.get("business_date"),
             "summary": payload.get("summary") or {},
+            "alerts_summary": {
+                "counts": alerts.get("counts") or {},
+                "values": alerts.get("values") or {},
+            },
+        }
+
+    @router.get("/owner/alerts")
+    def owner_alerts(
+        ctx=Depends(require_approved_mobile),
+        session: Session = Depends(db),
+    ):
+        _, lic, snapshot = ctx
+        shop_name = _resolve_shop_name(snapshot, lic, session)
+        if not snapshot:
+            return {
+                "synced_at": None,
+                "shop_name": shop_name,
+                "alerts": _empty_alerts(),
+            }
+        payload = snapshot.payload or {}
+        return {
+            "synced_at": utc(snapshot.synced_at).isoformat(),
+            "shop_name": shop_name,
+            "alerts": _resolve_snapshot_alerts(payload),
+        }
+
+    @router.get("/owner/reports")
+    def owner_reports(
+        ctx=Depends(require_approved_mobile),
+        session: Session = Depends(db),
+    ):
+        _, lic, snapshot = ctx
+        shop_name = _resolve_shop_name(snapshot, lic, session)
+        if not snapshot:
+            return {
+                "synced_at": None,
+                "shop_name": shop_name,
+                "reports": _empty_reports(),
+            }
+        payload = snapshot.payload or {}
+        raw_reports = payload.get("reports")
+        if isinstance(raw_reports, dict):
+            reports_out = dict(raw_reports)
+            reports_out["has_data"] = bool(raw_reports.get("has_data", True))
+        else:
+            reports_out = _empty_reports()
+        return {
+            "synced_at": utc(snapshot.synced_at).isoformat(),
+            "shop_name": shop_name,
+            "reports": reports_out,
         }
 
     @router.get("/owner/stock")

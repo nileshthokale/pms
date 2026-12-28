@@ -226,6 +226,9 @@ def _seed_isolated_pharmacy_db(db_path: Path, monkeypatch) -> Path:
     init_database()
     ensure_system_ledgers()
     create_financial_year("2026-2027", "2026-04-01", "2027-03-31", activate=True)
+    # Seed a test drug licence explicitly (pharmacy_a6_receipt no longer hardcodes a default)
+    from database.settings_dao import SettingsDAO
+    SettingsDAO.set("shop_licence", "TEST-DL-20B-21B")
 
     # Set opening Cash & Bank balances cleanly
     cash_ledger = LedgerDAO.get_by_system_role("CASH")
@@ -711,6 +714,57 @@ def test_snapshot_empty_db_returns_zero_and_empty_lists(tmp_path, monkeypatch):
     assert snap["stock"] == []
     assert snap["outstanding"] == {"customers": [], "suppliers": []}
     assert snap["bills"] == []
+
+    # Alerts empty shape
+    assert snap["alerts"]["expired"] == []
+    assert snap["alerts"]["expiring_30"] == []
+    assert snap["alerts"]["expiring_60"] == []
+    assert snap["alerts"]["expiring_90"] == []
+    assert snap["alerts"]["low_stock"] == []
+    assert snap["alerts"]["counts"] == {
+        "expired": 0,
+        "expiring_30": 0,
+        "expiring_60": 0,
+        "expiring_90": 0,
+        "expiring_60_cum": 0,
+        "expiring_90_cum": 0,
+        "low_stock": 0,
+    }
+    assert snap["alerts"]["values"] == {
+        "expired_mrp": 0.0,
+        "expiring_30_mrp": 0.0,
+        "expiring_60_mrp": 0.0,
+        "expiring_90_mrp": 0.0,
+    }
+
+    # Reports empty shape
+    assert len(snap["reports"]["daily_sales_30d"]) == 30
+    assert snap["reports"]["daily_sales_30d"][-1]["date"] == "2026-12-19"
+    assert all(
+        d["sales_total"] == 0.0 and d["bills_count"] == 0
+        for d in snap["reports"]["daily_sales_30d"]
+    )
+    assert snap["reports"]["month_comparison"] == {
+        "current_month_label": "Dec 2026",
+        "last_month_label": "Nov 2026",
+        "current_month_sales": 0.0,
+        "last_month_sales": 0.0,
+        "current_month_bills": 0,
+        "last_month_bills": 0,
+        "pct_change": None,
+    }
+    assert snap["reports"]["top_items_month"] == []
+    for key, label in (("current_month", "Dec 2026"), ("last_month", "Nov 2026")):
+        assert snap["reports"]["gst_summary"][key] == {
+            "label": label,
+            "output_gst": {"cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total": 0.0},
+            "input_gst": {"cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total": 0.0},
+            "net_payable": {"cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total": 0.0},
+            "sales_bill_count": 0,
+            "purchase_bill_count": 0,
+            "sales_gst_not_recorded_count": 0,
+            "purchase_gst_not_recorded_count": 0,
+        }
 
 
 def test_snapshot_contract_accuracy_and_read_only(tmp_path, monkeypatch):
@@ -1488,4 +1542,554 @@ def test_desktop_pending_poll_interval_repopup_and_visible_errors(tmp_path):
         ctrl.shutdown()
         win.close()
         install_gate(None)
+
+
+def test_snapshot_alerts_exclude_expired_from_low_stock_and_phones(
+    tmp_path, monkeypatch
+):
+    """Hand-calculated proof: expired excluded from low stock, alert MRP values, and phone pass-through."""
+    db_path = tmp_path / "alerts_phones.db"
+    monkeypatch.setenv("PHARMACY_DB", str(db_path))
+    monkeypatch.setenv(
+        "PHARMACY_TEST_PROTECTED_DB", str(Path("data/pharmacy.db").resolve())
+    )
+    monkeypatch.setenv("PHARMACY_TEST_SAFE_DB", str(db_path))
+    init_database()
+    ensure_system_ledgers()
+    create_financial_year("2026-2027", "2026-04-01", "2027-03-31", activate=True)
+    # Seed a test drug licence explicitly (pharmacy_a6_receipt no longer hardcodes a default)
+    from database.settings_dao import SettingsDAO
+    SettingsDAO.set("shop_licence", "TEST-DL-20B-21B")
+
+    comp_id = CompanyDAO.insert("ALERT PHARMA", "AL")
+    unit_id = UnitDAO.insert("TAB")
+    sup_with_phone = SupplierDAO.insert("SUP WITH PHONE", city="Pune", contact_no="9822112233")
+    sup_no_phone = SupplierDAO.insert("SUP NO PHONE", city="Pune", contact_no="")
+    cust_with_phone = CustomerDAO.insert("CUST PHONE", city="Rahuri", contact_no=" 9890011223 ")
+    cust_no_phone = CustomerDAO.insert("CUST NO PHONE", city="Rahuri", contact_no="")
+
+    # 4 items:
+    # 0) ONLY_EXPIRED: 1 expired batch qty=10 (1 pack of 10), reorder=50, MRP=200 -> expired ONLY, NOT low stock
+    # 1) MIXED_LOW: 1 expired batch qty=100 MRP=100 + 1 active batch (exp in 20d) qty=15 MRP=120, reorder=50
+    #    -> active qty=15 <= 50 -> LOW STOCK (active_batches=1, mrp_value=15*120/10=180.0)
+    # 2) MULTI_HEALTHY: 2 active batches (exp in 45d qty=40 MRP=100, exp in 75d qty=40 MRP=50), reorder=50
+    #    -> total active qty=80 > 50 -> NOT low stock (neither batch flagged!)
+    # 3) OK_ACTIVE: 1 active batch (exp in 180d qty=10 MRP=90), reorder=5 -> neither expired nor low stock
+    i_only_exp = ItemDAO.insert("ONLY EXPIRED", unit_id=unit_id, company_id=comp_id, pack_size="10", reorder_stock_level=50)
+    i_mixed = ItemDAO.insert("MIXED LOW", unit_id=unit_id, company_id=comp_id, pack_size="10", reorder_stock_level=50)
+    i_multi = ItemDAO.insert("MULTI HEALTHY", unit_id=unit_id, company_id=comp_id, pack_size="10", reorder_stock_level=50)
+    i_ok = ItemDAO.insert("OK ACTIVE", unit_id=unit_id, company_id=comp_id, pack_size="10", reorder_stock_level=5)
+
+    today = "2026-12-28"
+    PurchaseDAO.insert_invoice(
+        voucher_no="PV-ALERT-1",
+        voucher_date="2026-12-01",
+        voucher_time="10:00",
+        purchase_type="Credit",
+        supplier_id=sup_with_phone,
+        invoice_no="A1",
+        invoice_date="2026-12-01",
+        invoice_net_amount=1000.0,
+        bill_discount=0.0,
+        due_date="2027-01-01",
+        total_amount=1000.0,
+        gst_amount=0.0,
+        debit_note_amount=0.0,
+        other_amount=0.0,
+        paid_amount=0.0,
+        round_off=0.0,
+        net_amount=1000.0,
+        remarks="",
+        items=[
+            # Expired (2026-12-01 < 2026-12-28, -27 days): 1 strip = 10 loose, MRP=200 -> mrp_value=200.0
+            {"item_id": i_only_exp, "pack_size": "10", "pay_qty": 1, "free_qty": 0, "batch_no": "EXP1", "expiry": "2026-12-01", "rate": 100.0, "mrp": 200.0, "discount": 0.0, "gst_percent": 0.0, "gst_amount": 0.0, "amount": 100.0, "purchase_rate": 100.0, "net_rate": 100.0, "pp": 100.0},
+            # Expired (2026-11-28, -30 days): 10 strips = 100 loose, MRP=100 -> mrp_value=1000.0
+            {"item_id": i_mixed, "pack_size": "10", "pay_qty": 10, "free_qty": 0, "batch_no": "EXP2", "expiry": "2026-11-28", "rate": 50.0, "mrp": 100.0, "discount": 0.0, "gst_percent": 0.0, "gst_amount": 0.0, "amount": 500.0, "purchase_rate": 50.0, "net_rate": 50.0, "pp": 50.0},
+            # Expiring in 20 days (2027-01-17): 1.5 strips = 15 loose, MRP=120 -> mrp_value=180.0
+            {"item_id": i_mixed, "pack_size": "10", "pay_qty": 1.5, "free_qty": 0, "batch_no": "ACT30", "expiry": "2027-01-17", "rate": 60.0, "mrp": 120.0, "discount": 0.0, "gst_percent": 0.0, "gst_amount": 0.0, "amount": 90.0, "purchase_rate": 60.0, "net_rate": 60.0, "pp": 60.0},
+            # Expiring in 45 days (2027-02-11): 4 strips = 40 loose, MRP=100 -> mrp_value=400.0
+            {"item_id": i_multi, "pack_size": "10", "pay_qty": 4, "free_qty": 0, "batch_no": "ACT60", "expiry": "2027-02-11", "rate": 50.0, "mrp": 100.0, "discount": 0.0, "gst_percent": 0.0, "gst_amount": 0.0, "amount": 200.0, "purchase_rate": 50.0, "net_rate": 50.0, "pp": 50.0},
+            # Expiring in 75 days (2027-03-13): 4 strips = 40 loose, MRP=50 -> mrp_value=200.0
+            {"item_id": i_multi, "pack_size": "10", "pay_qty": 4, "free_qty": 0, "batch_no": "ACT90", "expiry": "2027-03-13", "rate": 25.0, "mrp": 50.0, "discount": 0.0, "gst_percent": 0.0, "gst_amount": 0.0, "amount": 100.0, "purchase_rate": 25.0, "net_rate": 25.0, "pp": 25.0},
+            # OK (2027-06-26): 1 strip = 10 loose, MRP=90 -> mrp_value=90.0
+            {"item_id": i_ok, "pack_size": "10", "pay_qty": 1, "free_qty": 0, "batch_no": "ACTOK", "expiry": "2027-06-26", "rate": 45.0, "mrp": 90.0, "discount": 0.0, "gst_percent": 0.0, "gst_amount": 0.0, "amount": 45.0, "purchase_rate": 45.0, "net_rate": 45.0, "pp": 45.0},
+        ],
+    )
+    # Give sup_no_phone a balance too (zero-item purchase or ledger opening)
+    sup_no_phone_lid = SupplierDAO.get_ledger_id(sup_no_phone)
+    LedgerDAO.add_transaction(
+        {"ledger_id": sup_no_phone_lid, "transaction_date": "2026-12-01", "transaction_time": "10:00", "voucher_type": "Opening", "voucher_no": "OP-1", "description": "Bal", "debit": 0.0, "credit": 50.0}
+    )
+    for cid, amt in ((cust_with_phone, 300.0), (cust_no_phone, 150.0)):
+        LedgerDAO.add_transaction(
+            {"ledger_id": CustomerDAO.get_ledger_id(cid), "transaction_date": "2026-12-10", "transaction_time": "11:00", "voucher_type": "Sale", "voucher_no": f"CS-{cid}", "description": "Credit", "debit": amt, "credit": 0.0}
+        )
+
+    snap = build_owner_snapshot(db_path=db_path, today=today)
+
+    # Stock batch flags & mrp_value
+    by_batch = {b["batch_no"]: b for b in snap["stock"]}
+    assert by_batch["EXP1"]["is_expired"] is True
+    assert by_batch["EXP1"]["is_low_stock"] is False
+    assert by_batch["EXP1"]["mrp_value"] == 200.0
+
+    assert by_batch["EXP2"]["is_expired"] is True
+    assert by_batch["EXP2"]["is_low_stock"] is False
+    assert by_batch["EXP2"]["mrp_value"] == 1000.0
+
+    assert by_batch["ACT30"]["is_expired"] is False
+    assert by_batch["ACT30"]["is_low_stock"] is True
+    assert by_batch["ACT30"]["mrp_value"] == 180.0
+
+    assert by_batch["ACT60"]["is_low_stock"] is False
+    assert by_batch["ACT90"]["is_low_stock"] is False
+    assert by_batch["ACTOK"]["is_low_stock"] is False
+
+    # Summary & alerts match exactly
+    assert snap["summary"]["low_stock_count"] == 1
+    assert snap["summary"]["expired_count"] == 2
+    assert snap["summary"]["expiring_30_count"] == 1
+    assert snap["summary"]["expiring_60_count"] == 2
+    assert snap["summary"]["expiring_90_count"] == 3
+    assert snap["summary"]["total_stock_value_mrp"] == 2070.0  # 200+1000+180+400+200+90
+
+    alerts = snap["alerts"]
+    assert alerts["counts"] == {
+        "expired": 2,
+        "expiring_30": 1,
+        "expiring_60": 1,
+        "expiring_90": 1,
+        "expiring_60_cum": 2,
+        "expiring_90_cum": 3,
+        "low_stock": 1,
+    }
+    assert alerts["values"] == {
+        "expired_mrp": 1200.0,
+        "expiring_30_mrp": 180.0,
+        "expiring_60_mrp": 400.0,
+        "expiring_90_mrp": 200.0,
+    }
+    assert len(alerts["low_stock"]) == 1
+    assert alerts["low_stock"][0] == {
+        "item_id": i_mixed,
+        "item_name": "MIXED LOW",
+        "company_name": "ALERT PHARMA",
+        "batch_no": "ACT30",
+        "expiry": "2027-01-17",
+        "qty": 15.0,
+        "reorder_level": 50,
+        "mrp": 120.0,
+        "mrp_value": 180.0,
+        "active_batches": 1,
+    }
+    assert [a["batch_no"] for a in alerts["expired"]] == ["EXP2", "EXP1"]
+    assert [a["days_to_expiry"] for a in alerts["expired"]] == [-30, -27]
+
+    # Phone pass-through: exact trimmed string from DB, "" when missing (never guessed)
+    cust_map = {c["name"]: c["phone"] for c in snap["outstanding"]["customers"]}
+    assert cust_map == {"CUST PHONE": "9890011223", "CUST NO PHONE": ""}
+    sup_map = {s["name"]: s["phone"] for s in snap["outstanding"]["suppliers"]}
+    assert sup_map == {"SUP WITH PHONE": "9822112233", "SUP NO PHONE": ""}
+
+
+def test_snapshot_reports_sales_top10_gst_split_and_trial_balance_untouched(
+    tmp_path, monkeypatch
+):
+    """Hand-calculated proof: 30d sales, month % change, top-10 items, GST split + CN/DN + legacy, TB untouched."""
+    from database.gst_report_dao import GSTReportDAO
+    from database.trial_balance_dao import TrialBalanceDAO
+
+    db_path = tmp_path / "reports_gst.db"
+    monkeypatch.setenv("PHARMACY_DB", str(db_path))
+    monkeypatch.setenv(
+        "PHARMACY_TEST_PROTECTED_DB", str(Path("data/pharmacy.db").resolve())
+    )
+    monkeypatch.setenv("PHARMACY_TEST_SAFE_DB", str(db_path))
+    init_database()
+    ensure_system_ledgers()
+    create_financial_year("2026-2027", "2026-04-01", "2027-03-31", activate=True)
+    # Seed a test drug licence explicitly (pharmacy_a6_receipt no longer hardcodes a default)
+    from database.settings_dao import SettingsDAO
+    SettingsDAO.set("shop_licence", "TEST-DL-20B-21B")
+
+    comp_id = CompanyDAO.insert("REP PHARMA", "RP")
+    unit_id = UnitDAO.insert("TAB")
+    sup_id = SupplierDAO.insert("GST SUP", city="Pune", contact_no="9988776655")
+    walkin_id = CustomerDAO.get_or_create_walkin()
+
+    # 12 items to test top-10 truncation
+    item_ids = [
+        ItemDAO.insert(f"MED {idx:02d}", unit_id=unit_id, company_id=comp_id, pack_size="10", reorder_stock_level=0)
+        for idx in range(1, 13)
+    ]
+
+    # Purchase 1 (Dec 2026, recorded GST split): Taxable=1000, CGST=60, SGST=60, IGST=0 (total=1120)
+    PurchaseDAO.insert_invoice(
+        voucher_no="PV-DEC-REC",
+        voucher_date="2026-12-05",
+        voucher_time="10:00",
+        purchase_type="Credit",
+        supplier_id=sup_id,
+        invoice_no="P-REC-1",
+        invoice_date="2026-12-05",
+        invoice_net_amount=1120.0,
+        bill_discount=0.0,
+        due_date="2027-01-05",
+        total_amount=1000.0,
+        gst_amount=120.0,
+        debit_note_amount=0.0,
+        other_amount=0.0,
+        paid_amount=0.0,
+        round_off=0.0,
+        net_amount=1120.0,
+        remarks="",
+        taxable_amount=1000.0,
+        cgst_amount=60.0,
+        sgst_amount=60.0,
+        igst_amount=0.0,
+        record_gst_split=True,
+        items=[
+            {
+                "item_id": iid,
+                "pack_size": "10",
+                "pay_qty": 10,
+                "free_qty": 0,
+                "batch_no": f"B-{idx}",
+                "expiry": "12/28",
+                "rate": 10.0,
+                "mrp": 20.0,
+                "discount": 0.0,
+                "gst_percent": 12.0,
+                "gst_amount": 10.0 if idx < 12 else 10.0,
+                "amount": 93.33,
+                "purchase_rate": 10.0,
+                "net_rate": 10.0,
+                "pp": 10.0,
+                "taxable_amount": 83.33 if idx < 12 else 83.37,
+                "cgst_amount": 5.0,
+                "sgst_amount": 5.0,
+                "igst_amount": 0.0,
+            }
+            for idx, iid in enumerate(item_ids, start=1)
+        ],
+    )
+
+    # Purchase 2 (Dec 2026, legacy UNSPLIT GST — cgst/sgst/igst NULL! MUST NOT enter tax totals)
+    PurchaseDAO.insert_invoice(
+        voucher_no="PV-DEC-LEG",
+        voucher_date="2026-12-06",
+        voucher_time="10:00",
+        purchase_type="Cash",
+        supplier_id=sup_id,
+        invoice_no="P-LEG-1",
+        invoice_date="2026-12-06",
+        invoice_net_amount=560.0,
+        bill_discount=0.0,
+        due_date="",
+        total_amount=500.0,
+        gst_amount=60.0,
+        debit_note_amount=0.0,
+        other_amount=0.0,
+        paid_amount=560.0,
+        round_off=0.0,
+        net_amount=560.0,
+        remarks="",
+        record_gst_split=False,
+        items=[
+            {
+                "item_id": item_ids[0],
+                "pack_size": "10",
+                "pay_qty": 1,
+                "free_qty": 0,
+                "batch_no": "B-LEG",
+                "expiry": "12/28",
+                "rate": 500.0,
+                "mrp": 600.0,
+                "discount": 0.0,
+                "gst_percent": 12.0,
+                "gst_amount": 60.0,
+                "amount": 560.0,
+                "purchase_rate": 500.0,
+                "net_rate": 500.0,
+                "pp": 500.0,
+            }
+        ],
+    )
+
+    batches = [StockDAO.get_stock_batches_for_item(iid)[0] for iid in item_ids]
+
+    # Last month (Nov 2026): 1 legacy sale bill (no GST recorded) = 1000.0
+    SalesDAO.insert_invoice(
+        bill_no="S-NOV-LEG",
+        sale_date="2026-11-29",
+        sale_time="12:00",
+        sale_type="Cash",
+        customer_id=walkin_id,
+        patient_name="NOV PAT",
+        doctor_id=None,
+        discount=0.0,
+        paid_amount=1000.0,
+        total_amount=1000.0,
+        round_off=0.0,
+        net_amount=1000.0,
+        remarks="",
+        items=[
+            {"item_id": item_ids[0], "stock_batch_id": batches[0]["id"], "pack_size": "10", "location": "", "batch_no": batches[0]["batch_no"], "expiry": "12/28", "mrp": 20.0, "sale_qty": 1.0, "discount_amount": 0.0, "amount": 1000.0}
+        ],
+    )
+
+    # Current month (Dec 2026):
+    # - Sale 1 (2026-12-10, recorded GST): 12 items with amounts 120, 110, ..., 10 (sum=780)
+    #   Taxable=696.43, CGST=41.79, SGST=41.78, IGST=0.0, total_gst=83.57, net=780.0
+    sale_items_12 = []
+    for rank_idx, (iid, b) in enumerate(zip(item_ids, batches), start=1):
+        amt = float(rank_idx * 10)  # MED 12 = 120 (highest), MED 01 = 10 (lowest)
+        sale_items_12.append(
+            {
+                "item_id": iid,
+                "stock_batch_id": b["id"],
+                "pack_size": "10",
+                "location": "",
+                "batch_no": b["batch_no"],
+                "expiry": "12/28",
+                "mrp": 20.0,
+                "sale_qty": float(rank_idx),
+                "discount_amount": 0.0,
+                "amount": amt,
+                "gst_percent": 12.0,
+                "taxable_amount": round(amt / 1.12, 2),
+                "cgst_amount": round((amt - amt / 1.12) / 2, 2),
+                "sgst_amount": round((amt - amt / 1.12) / 2, 2),
+                "igst_amount": 0.0,
+            }
+        )
+    SalesDAO.insert_invoice(
+        bill_no="S-DEC-REC-1",
+        sale_date="2026-12-10",
+        sale_time="11:00",
+        sale_type="Cash",
+        customer_id=walkin_id,
+        patient_name="DEC P1",
+        doctor_id=None,
+        discount=0.0,
+        paid_amount=780.0,
+        total_amount=780.0,
+        round_off=0.0,
+        net_amount=780.0,
+        remarks="",
+        taxable_amount=696.43,
+        cgst_amount=41.79,
+        sgst_amount=41.78,
+        igst_amount=0.0,
+        total_gst_amount=83.57,
+        items=sale_items_12,
+    )
+
+    # - Sale 2 (2026-12-20, recorded IGST interstate): Taxable=400, IGST=72 (total=472)
+    SalesDAO.insert_invoice(
+        bill_no="S-DEC-REC-2",
+        sale_date="2026-12-20",
+        sale_time="15:00",
+        sale_type="Cash",
+        customer_id=walkin_id,
+        patient_name="DEC P2",
+        doctor_id=None,
+        discount=0.0,
+        paid_amount=472.0,
+        total_amount=472.0,
+        round_off=0.0,
+        net_amount=472.0,
+        remarks="",
+        taxable_amount=400.0,
+        cgst_amount=0.0,
+        sgst_amount=0.0,
+        igst_amount=72.0,
+        total_gst_amount=72.0,
+        items=[
+            {
+                "item_id": item_ids[11],
+                "stock_batch_id": batches[11]["id"],
+                "pack_size": "10",
+                "location": "",
+                "batch_no": batches[11]["batch_no"],
+                "expiry": "12/28",
+                "mrp": 20.0,
+                "sale_qty": 2.0,
+                "discount_amount": 0.0,
+                "amount": 472.0,
+                "gst_percent": 18.0,
+                "taxable_amount": 400.0,
+                "cgst_amount": 0.0,
+                "sgst_amount": 0.0,
+                "igst_amount": 72.0,
+            }
+        ],
+    )
+
+    # - Sale 3 (2026-12-28, legacy UNRECORDED GST): 248.0 -> total Dec sales = 780 + 472 + 248 = 1500.0
+    SalesDAO.insert_invoice(
+        bill_no="S-DEC-LEG",
+        sale_date="2026-12-28",
+        sale_time="18:00",
+        sale_type="Cash",
+        customer_id=walkin_id,
+        patient_name="DEC LEG",
+        doctor_id=None,
+        discount=0.0,
+        paid_amount=248.0,
+        total_amount=248.0,
+        round_off=0.0,
+        net_amount=248.0,
+        remarks="",
+        items=[
+            {"item_id": item_ids[0], "stock_batch_id": batches[0]["id"], "pack_size": "10", "location": "", "batch_no": batches[0]["batch_no"], "expiry": "12/28", "mrp": 20.0, "sale_qty": 1.0, "discount_amount": 0.0, "amount": 248.0}
+        ],
+    )
+
+    # Recorded Credit Note (Dec 2026): reverses CGST=5.0, SGST=5.0, IGST=0.0
+    # Recorded Debit Note (Dec 2026): reverses CGST=2.0, SGST=2.0, IGST=0.0
+    # Legacy Credit Note (Dec 2026): taxable_amount NULL (MUST NOT affect totals)
+    # Simulate true legacy pre-GST sales rows (SalesDAO auto-fills taxable_amount on insert)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """UPDATE sales_invoices
+               SET taxable_amount = NULL, cgst_amount = NULL, sgst_amount = NULL,
+                   igst_amount = NULL, total_gst_amount = NULL
+               WHERE bill_no IN ('S-NOV-LEG', 'S-DEC-LEG')"""
+        )
+        conn.execute(
+            """UPDATE sales_invoice_items
+               SET taxable_amount = NULL, cgst_amount = NULL, sgst_amount = NULL,
+                   igst_amount = NULL
+               WHERE sales_invoice_id IN (
+                   SELECT id FROM sales_invoices WHERE bill_no IN ('S-NOV-LEG', 'S-DEC-LEG')
+               )"""
+        )
+        conn.execute(
+            """INSERT INTO credit_notes (voucher_no, voucher_date, voucher_time, cn_date, cn_type, customer_id, total_amount, ledger_amount, remarks, added_to_ledger, taxable_amount, cgst_amount, sgst_amount, igst_amount, total_gst_amount)
+               VALUES ('CN-REC-1', '2026-12-22', '12:00', '2026-12-22', 'Return', ?, 110.0, 110.0, '', 0, 100.0, 5.0, 5.0, 0.0, 10.0)""",
+            (walkin_id,),
+        )
+        cn_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            """INSERT INTO credit_note_items (credit_note_id, item_id, stock_batch_id, batch_no, expiry, pack_size, rate, mrp, return_qty, less_amount, amount, gst_percent, taxable_amount, cgst_amount, sgst_amount, igst_amount)
+               VALUES (?, ?, ?, 'B-12', '12/28', '10', 100.0, 20.0, 1.0, 0.0, 110.0, 10.0, 100.0, 5.0, 5.0, 0.0)""",
+            (cn_id, item_ids[11], batches[11]["id"]),
+        )
+        conn.execute(
+            """INSERT INTO credit_notes (voucher_no, voucher_date, voucher_time, cn_date, cn_type, customer_id, total_amount, ledger_amount, remarks, added_to_ledger)
+               VALUES ('CN-LEG-1', '2026-12-23', '12:00', '2026-12-23', 'Return', ?, 50.0, 50.0, '', 0)""",
+            (walkin_id,),
+        )
+        conn.execute(
+            """INSERT INTO debit_notes (voucher_no, voucher_date, voucher_time, dn_date, dn_type, supplier_id, total_amount, ledger_amount, remarks, added_to_ledger, taxable_amount, cgst_amount, sgst_amount, igst_amount, total_gst_amount)
+               VALUES ('DN-REC-1', '2026-12-24', '12:00', '2026-12-24', 'Return', ?, 44.0, 44.0, '', 0, 40.0, 2.0, 2.0, 0.0, 4.0)""",
+            (sup_id,),
+        )
+        dn_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            """INSERT INTO debit_note_items (debit_note_id, item_id, stock_batch_id, batch_no, expiry, pack_size, rate, mrp, return_qty, less_amount, amount, gst_percent, taxable_amount, cgst_amount, sgst_amount, igst_amount)
+               VALUES (?, ?, ?, 'B-1', '12/28', '10', 40.0, 20.0, 1.0, 0.0, 44.0, 10.0, 40.0, 2.0, 2.0, 0.0)""",
+            (dn_id, item_ids[0], batches[0]["id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    tb_before = TrialBalanceDAO.get_totals()
+    assert TrialBalanceDAO.verify_balanced() is True
+
+    snap = build_owner_snapshot(db_path=db_path, today="2026-12-28")
+
+    # Trial balance completely untouched by read-only snapshot
+    tb_after = TrialBalanceDAO.get_totals()
+    assert tb_after == tb_before
+    assert TrialBalanceDAO.verify_balanced() is True
+
+    rep = snap["reports"]
+
+    # 30-day daily sales ends on 2026-12-28 (starts 2026-11-29)
+    d30 = rep["daily_sales_30d"]
+    assert len(d30) == 30
+    assert d30[0] == {"date": "2026-11-29", "sales_total": 1000.0, "bills_count": 1}
+    assert d30[-1] == {"date": "2026-12-28", "sales_total": 248.0, "bills_count": 1}
+    dmap = {d["date"]: d for d in d30}
+    assert dmap["2026-12-10"] == {"date": "2026-12-10", "sales_total": 780.0, "bills_count": 1}
+    assert dmap["2026-12-20"] == {"date": "2026-12-20", "sales_total": 472.0, "bills_count": 1}
+    assert dmap["2026-12-15"] == {"date": "2026-12-15", "sales_total": 0.0, "bills_count": 0}
+
+    # Month comparison: Dec 1500.0 (3 bills) vs Nov 1000.0 (1 bill) -> +50.0%
+    assert rep["month_comparison"] == {
+        "current_month_label": "Dec 2026",
+        "last_month_label": "Nov 2026",
+        "current_month_sales": 1500.0,
+        "last_month_sales": 1000.0,
+        "current_month_bills": 3,
+        "last_month_bills": 1,
+        "pct_change": 50.0,
+    }
+
+    # Top 10 items in Dec 2026: MED 12 (120+472=592) #1, MED 01 (10+248=258) #2, MED 11 (110) #3 ... MED 04 (40) #10
+    top10 = rep["top_items_month"]
+    assert len(top10) == 10
+    assert top10[0]["item_name"] == "MED 12"
+    assert top10[0]["amount"] == 592.0
+    assert top10[0]["qty"] == 14.0
+    assert top10[1]["item_name"] == "MED 01"
+    assert top10[1]["amount"] == 258.0
+    assert top10[2]["item_name"] == "MED 11"
+    assert top10[2]["amount"] == 110.0
+    assert top10[9]["item_name"] == "MED 04"
+    assert top10[9]["amount"] == 40.0
+
+    # Hand-calculated GST for Dec 2026:
+    # Output = Sales (41.79, 41.78, 72.00) - CN (5.00, 5.00, 0.00) = (36.79, 36.78, 72.00; total=145.57)
+    # Input  = Pur   (60.00, 60.00, 0.00)  - DN (2.00, 2.00, 0.00)  = (58.00, 58.00, 0.00; total=116.00)
+    # Net    = Output - Input = (-21.21, -21.22, 72.00; total=29.57)
+    dec_gst = rep["gst_summary"]["current_month"]
+    assert dec_gst == {
+        "label": "Dec 2026",
+        "output_gst": {"cgst": 36.79, "sgst": 36.78, "igst": 72.0, "total": 145.57},
+        "input_gst": {"cgst": 58.0, "sgst": 58.0, "igst": 0.0, "total": 116.0},
+        "net_payable": {"cgst": -21.21, "sgst": -21.22, "igst": 72.0, "total": 29.57},
+        "sales_bill_count": 2,
+        "purchase_bill_count": 1,
+        "sales_gst_not_recorded_count": 1,
+        "purchase_gst_not_recorded_count": 1,
+    }
+
+    # Cross-check directly against GSTReportDAO.get_full_gst_report()
+    full_gst = GSTReportDAO.get_full_gst_report(
+        from_date="2026-12-01", to_date="2026-12-28"
+    )
+    assert dec_gst["net_payable"]["cgst"] == full_gst["net_payable"]["cgst"]
+    assert dec_gst["net_payable"]["sgst"] == full_gst["net_payable"]["sgst"]
+    assert dec_gst["net_payable"]["igst"] == full_gst["net_payable"]["igst"]
+    # Owner snapshot strictly excludes unsplit legacy purchase GST from totals
+    # so cgst + sgst + igst == total; GSTReportDAO also exposes unsplit_input_gst separately.
+    assert full_gst["net_payable"]["unsplit_input_gst"] == 60.0
+    assert dec_gst["net_payable"]["total"] == round(
+        full_gst["net_payable"]["total"] + full_gst["net_payable"]["unsplit_input_gst"], 2
+    )
+    assert dec_gst["sales_gst_not_recorded_count"] == full_gst["sales"]["legacy_unrecorded"]["bill_count"]
+    assert dec_gst["purchase_gst_not_recorded_count"] == full_gst["purchase"]["summary"]["unsplit_bills_count"]
+
+    # Last month (Nov 2026): 1 legacy sale bill, 0 recorded GST
+    nov_gst = rep["gst_summary"]["last_month"]
+    assert nov_gst == {
+        "label": "Nov 2026",
+        "output_gst": {"cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total": 0.0},
+        "input_gst": {"cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total": 0.0},
+        "net_payable": {"cgst": 0.0, "sgst": 0.0, "igst": 0.0, "total": 0.0},
+        "sales_bill_count": 0,
+        "purchase_bill_count": 0,
+        "sales_gst_not_recorded_count": 1,
+        "purchase_gst_not_recorded_count": 0,
+    }
+
+    # Also prove pct_change is None when last month has zero sales
+    snap_jan = build_owner_snapshot(db_path=db_path, today="2026-11-30")
+    assert snap_jan["reports"]["month_comparison"]["last_month_sales"] == 0.0
+    assert snap_jan["reports"]["month_comparison"]["pct_change"] is None
 

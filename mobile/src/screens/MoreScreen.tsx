@@ -1,16 +1,29 @@
 import { useState } from 'react';
 import {
   Activity,
+  BarChart3,
+  Bell,
   Building2,
+  ChevronRight,
+  ClipboardList,
   Clock,
   Globe,
+  IndianRupee,
   LogOut,
+  Package,
   RefreshCw,
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
 import { APP_PHASE_LABEL } from '../config';
-import type { ConnectAttemptDiagnostics, Lang, ServerPingResult, ShopProfile, StoredDeviceMeta } from '../types';
+import type {
+  ConnectAttemptDiagnostics,
+  Lang,
+  ServerPingResult,
+  ShopProfile,
+  StoredDeviceMeta,
+  TabKey,
+} from '../types';
 import { t } from '../i18n/translations';
 import { getActiveTransportKind, getApiBaseHost, pingOwnerServer } from '../services/api';
 import { formatSyncTimestamp } from '../utils/format';
@@ -24,6 +37,10 @@ interface MoreScreenProps {
   hasSnapshot: boolean;
   lastSyncedAt?: string | null;
   deviceMeta: StoredDeviceMeta | null;
+  notifEnabled: boolean;
+  notifStatusHint?: string | null;
+  onToggleNotif: (next: boolean) => Promise<void>;
+  onNavigateTab: (tab: TabKey) => void;
   onLogout: () => Promise<void>;
 }
 
@@ -34,13 +51,28 @@ export function MoreScreen({
   hasSnapshot,
   lastSyncedAt,
   deviceMeta,
+  notifEnabled,
+  notifStatusHint,
+  onToggleNotif,
+  onNavigateTab,
   onLogout,
 }: MoreScreenProps) {
   const strings = t(lang);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [notifBusy, setNotifBusy] = useState(false);
   const [lastDiag] = useState<ConnectAttemptDiagnostics | null>(() => readConnectDiagnostics());
   const [pinging, setPinging] = useState(false);
   const [pingResult, setPingResult] = useState<ServerPingResult | null>(null);
+
+  const handleToggleNotif = async () => {
+    if (notifBusy) return;
+    setNotifBusy(true);
+    try {
+      await onToggleNotif(!notifEnabled);
+    } finally {
+      setNotifBusy(false);
+    }
+  };
 
   const handleRunPing = async () => {
     setPinging(true);
@@ -63,6 +95,79 @@ export function MoreScreen({
 
   return (
     <>
+      {/* Quick Navigation Links */}
+      <div className="card">
+        <div className="card-header-row" style={{ marginBottom: 2 }}>
+          <h2 className="section-title">{strings.quickLinksTitle}</h2>
+        </div>
+        <div>
+          {(
+            [
+              { key: 'udhari', label: strings.udhariTitle, Icon: IndianRupee },
+              { key: 'bills', label: strings.billsTitle, Icon: ClipboardList },
+              { key: 'alerts', label: strings.alertsTitle, Icon: Bell },
+              { key: 'stock', label: strings.stockTitle, Icon: Package },
+              { key: 'reports', label: strings.reportsTitle, Icon: BarChart3 },
+            ] as Array<{ key: TabKey; label: string; Icon: typeof Package }>
+          ).map(({ key, label, Icon }) => (
+            <button
+              key={key}
+              type="button"
+              className="more-link-row"
+              onClick={() => onNavigateTab(key)}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                <Icon size={18} color="var(--teal-700)" />
+                <span>{label}</span>
+              </span>
+              <ChevronRight size={17} color="var(--text-muted)" />
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Daily 9 AM Local Notification Toggle */}
+      <div className="card">
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div
+              className="section-title"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}
+            >
+              <Bell size={17} color="var(--teal-700)" />
+              {strings.notifToggleLabel}
+            </div>
+            <div className="muted-label" style={{ marginTop: 4, lineHeight: 1.35 }}>
+              {strings.notifHonestCaption}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={notifEnabled}
+            aria-label={strings.notifToggleLabel}
+            className={`toggle-switch ${notifEnabled ? 'on' : ''}`}
+            disabled={notifBusy}
+            onClick={() => void handleToggleNotif()}
+          >
+            <span className="toggle-switch-knob" />
+          </button>
+        </div>
+        {notifStatusHint && (
+          <div className="muted-label" style={{ marginTop: 8, color: 'var(--amber-text)' }}>
+            {notifStatusHint}
+          </div>
+        )}
+      </div>
+
       {/* Language Switcher */}
       <div className="card">
         <div

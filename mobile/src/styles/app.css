@@ -33,6 +33,11 @@
   --sky-text: #0369a1;
   --sky-border: #bae6fd;
 
+/* Add orange semantic tokens for Expiring 30d */
+  --orange-bg: #fff7ed;
+  --orange-text: #c2410c;
+  --orange-border: #fed7aa;
+
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
   --shadow-md: 0 6px 18px rgba(15, 23, 42, 0.08);
   --radius-sm: 10px;
@@ -239,6 +244,38 @@ button {
   font-size: 0.72rem;
   font-weight: 600;
   border-radius: 10px;
+  position: relative;
+}
+
+.nav-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: visible;
+  max-width: none;
+}
+
+.nav-badge-dot {
+  position: absolute;
+  top: -6px;
+  right: -11px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 0.62rem;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid #ffffff;
+  line-height: 1;
+  overflow: visible;
+  max-width: none;
+  z-index: 2;
 }
 
 .bottom-nav-btn.active {
@@ -246,7 +283,7 @@ button {
   background: var(--teal-50);
 }
 
-.bottom-nav-btn span {
+.bottom-nav-btn > span:last-child {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -372,6 +409,307 @@ button {
   background: var(--amber-bg);
   color: var(--amber-text);
   border-color: var(--amber-border);
+}
+
+.alert-pill.orange {
+  background: var(--orange-bg);
+  color: var(--orange-text);
+  border-color: var(--orange-border);
+}
+
+/* Home compact alert summary 3-up cards */
+.alert-summary-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.alert-summary-card {
+  min-height: 66px;
+  border-radius: 12px;
+  padding: 9px 8px;
+  border: 1px solid var(--border);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 2px;
+  transition: transform 0.1s ease;
+}
+
+.alert-summary-card:active {
+  transform: scale(0.98);
+}
+
+.alert-summary-card.red {
+  background: var(--red-bg);
+  border-color: var(--red-border);
+  color: var(--red-text);
+}
+
+.alert-summary-card.orange {
+  background: var(--orange-bg);
+  border-color: var(--orange-border);
+  color: var(--orange-text);
+}
+
+.alert-summary-card.yellow {
+  background: var(--amber-bg);
+  border-color: var(--amber-border);
+  color: var(--amber-text);
+}
+
+.alert-summary-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.alert-summary-val {
+  font-size: 1.25rem;
+  font-weight: 800;
+  line-height: 1.1;
+}
+
+/* Quick Access Grid on Home & More */
+.quick-nav-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.quick-nav-btn {
+  min-height: 56px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 4px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  box-shadow: var(--shadow-sm);
+}
+
+.quick-nav-btn:active {
+  background: var(--teal-50);
+  border-color: var(--teal-200);
+}
+
+/* Udhari WhatsApp Reminder action bar inside customer card */
+.party-card-top-btn {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  min-height: 44px;
+}
+
+.party-card-actions {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.btn-whatsapp-sm {
+  min-height: 40px;
+  border-radius: 10px;
+  border: 1px solid #15803d;
+  background: #15803d;
+  color: #ffffff;
+  padding: 6px 12px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+}
+
+.btn-whatsapp-sm:disabled {
+  background: var(--bg-muted);
+  border-color: var(--border);
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+/* Toggle Switch */
+.toggle-switch {
+  position: relative;
+  width: 48px;
+  height: 28px;
+  min-width: 48px;
+  border-radius: 999px;
+  border: none;
+  background: var(--border-strong);
+  padding: 3px;
+  transition: background 0.18s ease;
+  display: inline-flex;
+  align-items: center;
+}
+
+.toggle-switch.on {
+  background: var(--teal-700);
+}
+
+.toggle-switch-knob {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
+  transition: transform 0.18s ease;
+}
+
+.toggle-switch.on .toggle-switch-knob {
+  transform: translateX(20px);
+}
+
+/* Reports 30-day SVG chart */
+.chart-wrap {
+  width: 100%;
+  overflow: hidden;
+}
+
+.chart-selected-box {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--teal-50);
+  border: 1px solid var(--teal-200);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+}
+
+.badge-orange {
+  background: var(--orange-bg);
+  color: var(--orange-text);
+}
+
+/* GST Summary stacked blocks (zero horizontal scroll on 360px-390px) */
+.gst-block-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gst-block {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: #ffffff;
+}
+
+.gst-block.net {
+  background: var(--teal-50);
+  border-color: var(--teal-200);
+}
+
+.gst-block-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.gst-block.net .gst-block-head {
+  border-bottom-color: var(--teal-200);
+}
+
+.gst-block-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.gst-block.net .gst-block-title {
+  color: var(--teal-900);
+}
+
+.gst-block-total {
+  font-size: 0.96rem;
+  font-weight: 800;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.gst-block.net .gst-block-total {
+  font-size: 1.04rem;
+  color: var(--teal-800);
+}
+
+.gst-block-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.gst-split-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.gst-split-label {
+  font-size: 0.66rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.gst-split-val {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.gst-block.net .gst-split-val {
+  color: var(--teal-900);
+}
+
+.more-link-row {
+  width: 100%;
+  min-height: 46px;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  padding: 8px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.more-link-row:last-child {
+  border-bottom: none;
+}
+
+/* Ensure zero horizontal overflow on 360px phones */
+.app-frame,
+.app-scroll-content {
+  max-width: 100%;
+  overflow-x: hidden;
 }
 
 .alert-pill.info {

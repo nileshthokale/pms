@@ -2,11 +2,15 @@ import {
   AlertCircle,
   ArrowDownLeft,
   ArrowUpRight,
+  BarChart3,
+  ClipboardList,
+  IndianRupee,
   Landmark,
   Package,
   TrendingUp,
 } from 'lucide-react';
-import type { Lang, PartyType, StockFilter, SummaryResponse } from '../types';
+import type { AlertsPayload, Lang, PartyType, StockFilter, SummaryResponse, TabKey } from '../types';
+import type { AlertFilterKey } from './AlertsScreen';
 import { t } from '../i18n/translations';
 import { formatINR, formatNumberIN } from '../utils/format';
 import { SkeletonList } from '../components/SkeletonList';
@@ -15,6 +19,7 @@ import { EmptySnapshotCard, SyncStatusBar } from '../components/SyncStatusBar';
 interface HomeScreenProps {
   lang: Lang;
   data: SummaryResponse | null;
+  alerts?: AlertsPayload | null;
   loading: boolean;
   fromCache: boolean;
   cachedAt: string | null;
@@ -22,12 +27,15 @@ interface HomeScreenProps {
   nowMs?: number;
   onRefresh: () => void;
   onOpenStockFilter: (filter: StockFilter) => void;
+  onOpenAlerts: (filter?: AlertFilterKey) => void;
   onOpenUdhari: (type: PartyType) => void;
+  onNavigateTab: (tab: TabKey) => void;
 }
 
 export function HomeScreen({
   lang,
   data,
+  alerts,
   loading,
   fromCache,
   cachedAt,
@@ -35,11 +43,18 @@ export function HomeScreen({
   nowMs,
   onRefresh,
   onOpenStockFilter,
+  onOpenAlerts,
   onOpenUdhari,
+  onNavigateTab,
 }: HomeScreenProps) {
   const strings = t(lang);
   const hasSnapshot = Boolean(data?.has_snapshot);
   const s = data?.summary;
+  const expiredCount = alerts?.counts?.expired ?? data?.alerts_summary?.counts?.expired ?? s?.expired_count;
+  const exp30Count = alerts?.counts?.expiring_30 ?? data?.alerts_summary?.counts?.expiring_30 ?? s?.expiring_30_count;
+  const lowStockCount = alerts?.counts?.low_stock ?? data?.alerts_summary?.counts?.low_stock ?? s?.low_stock_count;
+  const expiredMrp = alerts?.values?.expired_mrp ?? data?.alerts_summary?.values?.expired_mrp;
+  const exp30Mrp = alerts?.values?.expiring_30_mrp ?? data?.alerts_summary?.values?.expiring_30_mrp;
 
   return (
     <>
@@ -172,7 +187,7 @@ export function HomeScreen({
             </button>
           </div>
 
-          {/* Expiry & Low Stock Alert Pills */}
+          {/* Compact Alert Summary Banner Cards (taps straight into Alerts) */}
           <div className="card">
             <div className="card-header-row">
               <h2 className="section-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -181,7 +196,7 @@ export function HomeScreen({
               </h2>
               <button
                 type="button"
-                onClick={() => onOpenStockFilter('all')}
+                onClick={() => onOpenAlerts('expired')}
                 style={{
                   border: 'none',
                   background: 'transparent',
@@ -195,29 +210,55 @@ export function HomeScreen({
               </button>
             </div>
 
-            <div className="alert-pills-grid">
+            <div className="alert-summary-grid-3">
               <button
                 type="button"
-                className="alert-pill danger"
-                onClick={() => onOpenStockFilter('expired')}
+                className="alert-summary-card red"
+                onClick={() => onOpenAlerts('expired')}
               >
-                <span>{strings.expiredLabel}</span>
-                <span className="alert-pill-count tabular-nums">
-                  {formatNumberIN(s?.expired_count, hasSnapshot)}
+                <span className="alert-summary-label">{strings.homeAlertsExpired}</span>
+                <span className="alert-summary-val tabular-nums">
+                  {formatNumberIN(expiredCount, hasSnapshot || Boolean(alerts))}
                 </span>
+                {typeof expiredMrp === 'number' && (
+                  <span className="tabular-nums" style={{ fontSize: '0.67rem', fontWeight: 700 }}>
+                    {formatINR(expiredMrp, { synced: true })}
+                  </span>
+                )}
               </button>
 
               <button
                 type="button"
-                className="alert-pill warn"
-                onClick={() => onOpenStockFilter('expiring_30')}
+                className="alert-summary-card orange"
+                onClick={() => onOpenAlerts('expiring_30')}
               >
-                <span>{strings.expiring30Label}</span>
-                <span className="alert-pill-count tabular-nums">
-                  {formatNumberIN(s?.expiring_30_count, hasSnapshot)}
+                <span className="alert-summary-label">{strings.homeAlerts30d}</span>
+                <span className="alert-summary-val tabular-nums">
+                  {formatNumberIN(exp30Count, hasSnapshot || Boolean(alerts))}
                 </span>
+                {typeof exp30Mrp === 'number' && (
+                  <span className="tabular-nums" style={{ fontSize: '0.67rem', fontWeight: 700 }}>
+                    {formatINR(exp30Mrp, { synced: true })}
+                  </span>
+                )}
               </button>
 
+              <button
+                type="button"
+                className="alert-summary-card yellow"
+                onClick={() => onOpenAlerts('low_stock')}
+              >
+                <span className="alert-summary-label">{strings.homeAlertsLowStock}</span>
+                <span className="alert-summary-val tabular-nums">
+                  {formatNumberIN(lowStockCount, hasSnapshot || Boolean(alerts))}
+                </span>
+                <span style={{ fontSize: '0.62rem', fontWeight: 600 }}>
+                  {strings.alertLowStockNote}
+                </span>
+              </button>
+            </div>
+
+            <div className="alert-pills-grid" style={{ marginTop: 10 }}>
               <button
                 type="button"
                 className="alert-pill warn"
@@ -239,17 +280,6 @@ export function HomeScreen({
                   {formatNumberIN(s?.expiring_90_count, hasSnapshot)}
                 </span>
               </button>
-
-              <button
-                type="button"
-                className="alert-pill warn"
-                onClick={() => onOpenStockFilter('low_stock')}
-              >
-                <span>{strings.lowStockLabel}</span>
-                <span className="alert-pill-count tabular-nums">
-                  {formatNumberIN(s?.low_stock_count, hasSnapshot)}
-                </span>
-              </button>
             </div>
 
             {hasSnapshot && (
@@ -268,6 +298,42 @@ export function HomeScreen({
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Quick Access Tiles (keeps Udhari, Bills, Stock, Reports 1 tap away) */}
+          <div className="quick-nav-grid" aria-label={strings.quickLinksTitle}>
+            <button
+              type="button"
+              className="quick-nav-btn"
+              onClick={() => onOpenUdhari('customer')}
+            >
+              <IndianRupee size={18} color="var(--teal-700)" />
+              <span>{strings.navUdhari}</span>
+            </button>
+            <button
+              type="button"
+              className="quick-nav-btn"
+              onClick={() => onNavigateTab('bills')}
+            >
+              <ClipboardList size={18} color="var(--teal-700)" />
+              <span>{strings.navBills}</span>
+            </button>
+            <button
+              type="button"
+              className="quick-nav-btn"
+              onClick={() => onOpenStockFilter('all')}
+            >
+              <Package size={18} color="var(--teal-700)" />
+              <span>{strings.navStock}</span>
+            </button>
+            <button
+              type="button"
+              className="quick-nav-btn"
+              onClick={() => onNavigateTab('reports')}
+            >
+              <BarChart3 size={18} color="var(--teal-700)" />
+              <span>{strings.navReports}</span>
+            </button>
           </div>
 
           {/* Top 5 Items Sold Today */}

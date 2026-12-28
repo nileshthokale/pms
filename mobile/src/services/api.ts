@@ -1,6 +1,7 @@
 import { Capacitor, CapacitorHttp, type HttpResponse } from '@capacitor/core';
 import { API_BASE, LIST_PAGE_SIZE } from '../config';
 import type {
+  AlertsResponse,
   BillDetailResponse,
   BillsResponse,
   BillShareType,
@@ -12,6 +13,7 @@ import type {
   OwnerStatusResponse,
   PartyLedgerResponse,
   PartyType,
+  ReportsResponse,
   ServerPingResult,
   StockFilter,
   StockResponse,
@@ -613,6 +615,18 @@ export function getOwnerSummary(token: string): Promise<FetchResult<SummaryRespo
   return fetchOwnerWithCache<SummaryResponse>('/owner/summary', 'summary', token);
 }
 
+export function getOwnerAlerts(token: string): Promise<FetchResult<AlertsResponse>> {
+  return fetchOwnerWithCache<AlertsResponse>('/owner/alerts', 'alerts', token);
+}
+
+export const fetchAlerts = getOwnerAlerts;
+
+export function getOwnerReports(token: string): Promise<FetchResult<ReportsResponse>> {
+  return fetchOwnerWithCache<ReportsResponse>('/owner/reports', 'reports', token);
+}
+
+export const fetchReports = getOwnerReports;
+
 export function getOwnerStock(
   token: string,
   params: { q?: string; filter?: StockFilter; limit?: number; offset?: number } = {}
@@ -768,3 +782,5 @@ export async function logOwnerBillShare(
     // Share logging must never prevent or fail PDF sharing on the owner device
   }
 }
+
+export const logBillShare = logOwnerBillShare;
