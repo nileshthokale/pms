@@ -24,7 +24,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from PySide6.QtCore import Qt, QEvent
+from PySide6.QtCore import Qt, QEvent, QPoint
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -92,6 +92,7 @@ class TestCounterSaleBatchToQtyFlow(unittest.TestCase):
             items = [
                 (201, "CROCIN ADVANCE", 1, 1, "10", "SHELF-B1", 25.0),
                 (202, "DOLO 650", 1, 1, "15", "SHELF-B2", 34.0),
+                (203, "BIO D3 PLUS", 1, 1, "15", "RACK-C1", 341.34),
             ]
             for i_id, name, cid, uid, pack, loc, mrp in items:
                 conn.execute(
@@ -104,6 +105,9 @@ class TestCounterSaleBatchToQtyFlow(unittest.TestCase):
                 (2012, 201, "CR-102", "2029-06-30", "10", 28.0, 20.0, 40.0),
                 (2021, 202, "DL-201", "2028-10-31", "15", 34.0, 24.0, 60.0),
                 (2022, 202, "DL-202", "2029-03-31", "15", 36.0, 26.0, 25.0),
+                (2031, 203, "KBC2402A", "2026-12-31", "15", 301.00, 215.0, 10.0),
+                (2032, 203, "14253406A", "2028-07-31", "15", 341.34, 260.07, 5.0),
+                (2033, 203, "14261266A", "2029-02-28", "15", 341.34, 260.07, 28.0),
             ]
             for b_id, i_id, b_no, exp, pack, mrp, rate, stock in batches:
                 conn.execute(
@@ -118,7 +122,12 @@ class TestCounterSaleBatchToQtyFlow(unittest.TestCase):
 
     def setUp(self):
         self._warning_mock.reset_mock()
+        self.page.show()
+        self.page.setWindowState(self.page.windowState() & ~Qt.WindowMinimized | Qt.WindowActive)
+        self.page.raise_()
+        self.page.activateWindow()
         self.panel.reset_for_new()
+        self.bar.clear()
         self.app.processEvents()
 
     def _flush_events(self, rounds: int = 3):
@@ -337,6 +346,152 @@ class TestCounterSaleBatchToQtyFlow(unittest.TestCase):
         finally:
             dlg.close()
             self._flush_events()
+
+    def test_06_item_search_arrow_enter_batch_down_x2_enter_qty_and_save_sale(self):
+        """End-to-end Qt key-event test: item search -> arrow -> Enter -> Down x2 -> Enter -> Qty -> Save."""
+        # 1. Item search -> arrow -> Enter selects item and opens Batch dropdown
+        self.bar.item_combo.setFocus()
+        self.bar.item_combo.lineEdit().clear()
+        self._flush_events()
+        QTest.keyClicks(self.bar.item_combo.lineEdit(), "BIO D3 PLUS")
+        self._flush_events()
+        QTest.keyClick(self.bar.item_combo.lineEdit(), Qt.Key_Down)
+        QTest.keyClick(self.bar.item_combo.lineEdit(), Qt.Key_Return)
+        self._flush_events()
+
+        self.assertEqual(self.bar.item_combo.currentData(), 203)
+        self.assertTrue(self.bar.batch_combo._popup_frame.isVisible())
+
+        # 2. Batch dropdown -> Down x2 -> Up -> Down -> Enter selects 3rd batch
+        fw = self.app.focusWidget()
+        QTest.keyClick(fw, Qt.Key_Down)
+        QTest.keyClick(fw, Qt.Key_Down)
+        self._flush_events()
+        self.assertEqual(self.bar.batch_combo.table_view.currentIndex().row(), 2)
+        QTest.keyClick(fw, Qt.Key_Up)
+        self._flush_events()
+        self.assertEqual(self.bar.batch_combo.table_view.currentIndex().row(), 1)
+        QTest.keyClick(fw, Qt.Key_Down)
+        self._flush_events()
+        self.assertEqual(self.bar.batch_combo.table_view.currentIndex().row(), 2)
+        QTest.keyClick(fw, Qt.Key_Return)
+        self._flush_events()
+        QTest.qWait(60)
+        self._flush_events()
+
+        self.assertFalse(self.bar.batch_combo._popup_frame.isVisible())
+        self.assertEqual(self.bar.batch_combo.currentText(), "14261266A")
+        self.assertEqual(self.bar.pack_edit.text(), "15")
+        self.assertEqual(self.bar.location_edit.text(), "RACK-C1")
+        self.assertEqual(self.bar.expiry_edit.text(), "2029-02-28")
+        self.assertEqual(self.bar.mrp_edit.text(), "341.34")
+        self.assertEqual(self.bar.stock_edit.text(), "28")
+        self.assertTrue(self.bar.qty_edit.hasFocus())
+
+        # 3. Type Qty -> Enter adds item to bill once
+        QTest.keyClicks(self.bar.qty_edit, "2")
+        QTest.keyClick(self.bar.qty_edit, Qt.Key_Return)
+        self._flush_events()
+        self.assertEqual(len(self.panel._item_rows), 1)
+        self.assertEqual(self.panel._item_rows[0].batch_no, "14261266A")
+        self.assertEqual(self.panel._item_rows[0].sale_qty, 2.0)
+
+        # 4. Save Sale works and assigns sequential bill number
+        conn = get_connection()
+        try:
+            before_count = conn.execute("SELECT COUNT(*) FROM sales_invoices").fetchone()[0]
+        finally:
+            conn.close()
+        self.panel.patient_name_edit.setText("KBD TEST PATIENT")
+        expected_bill_no = self.panel.bill_no_edit.text().strip()
+        self.panel._commit_sale()
+        self._flush_events()
+
+        conn = get_connection()
+        try:
+            after_count = conn.execute("SELECT COUNT(*) FROM sales_invoices").fetchone()[0]
+            saved_row = conn.execute(
+                "SELECT bill_no, patient_name FROM sales_invoices ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(after_count, before_count + 1)
+        self.assertIsNotNone(saved_row)
+        self.assertTrue(saved_row[0].endswith(f"-{expected_bill_no}") or saved_row[0] == expected_bill_no)
+        self.assertGreater(int(expected_bill_no), 0)
+        self.assertEqual(saved_row[1], "KBD TEST PATIENT")
+        next_bill_no = self.panel.bill_no_edit.text().strip()
+        self.assertEqual(int(next_bill_no), int(expected_bill_no) + 1)
+
+    def test_07_batch_popup_focus_safety_arrow_click_and_escape_recovery(self):
+        """Popup child widgets never steal focus; Down/Return work after filter miss and arrow click."""
+        self.bar.item_combo.setCurrentIndex(self.bar.item_combo.findData(203))
+        self._flush_events()
+        self.bar._focus_batch()
+        self._flush_events()
+
+        batch_combo = self.bar.batch_combo
+        self.assertEqual(batch_combo._close_btn.focusPolicy(), Qt.NoFocus)
+        self.assertEqual(batch_combo.table_view.viewport().focusPolicy(), Qt.NoFocus)
+
+        # Key events hitting popup frame / viewport / footer still drive table selection and Enter
+        batch_combo.table_view.selectRow(0)
+        QTest.keyClick(batch_combo._popup_frame, Qt.Key_Down)
+        self._flush_events()
+        self.assertEqual(batch_combo.table_view.currentIndex().row(), 1)
+        QTest.keyClick(batch_combo.table_view.viewport(), Qt.Key_Down)
+        self._flush_events()
+        self.assertEqual(batch_combo.table_view.currentIndex().row(), 2)
+        QTest.keyClick(batch_combo._footer_bar, Qt.Key_Up)
+        self._flush_events()
+        self.assertEqual(batch_combo.table_view.currentIndex().row(), 1)
+        QTest.keyClick(batch_combo.table_view.viewport(), Qt.Key_Return)
+        self._flush_events()
+        QTest.qWait(60)
+        self._flush_events()
+        self.assertEqual(batch_combo.currentText(), "14253406A")
+        self.assertTrue(self.bar.qty_edit.hasFocus())
+
+        # Clicking batch arrow opens popup cleanly without closing immediately
+        QTest.mouseClick(
+            batch_combo,
+            Qt.LeftButton,
+            Qt.NoModifier,
+            batch_combo.rect().topRight() - QPoint(8, -batch_combo.height() // 2),
+        )
+        self._flush_events()
+        self.assertTrue(batch_combo._popup_frame.isVisible())
+
+        # Escape closes without changing committed batch
+        QTest.keyClick(self.app.focusWidget(), Qt.Key_Down)
+        self._flush_events()
+        QTest.keyClick(self.app.focusWidget(), Qt.Key_Escape)
+        self._flush_events()
+        self.assertFalse(batch_combo._popup_frame.isVisible())
+        self.assertEqual(batch_combo.currentText(), "14253406A")
+
+        # Unmatched filter -> Return -> clear -> Down -> Return selects batch cleanly
+        QTest.mouseClick(batch_combo.lineEdit(), Qt.LeftButton)
+        self._flush_events()
+        batch_combo.lineEdit().selectAll()
+        QTest.keyClicks(batch_combo.lineEdit(), "ZZZ")
+        self._flush_events()
+        QTest.keyClick(batch_combo.lineEdit(), Qt.Key_Return)
+        self._flush_events()
+        batch_combo.lineEdit().selectAll()
+        QTest.keyClick(batch_combo.lineEdit(), Qt.Key_Backspace)
+        batch_combo.lineEdit().textEdited.emit("")
+        self._flush_events()
+        batch_combo.table_view.clearSelection()
+        batch_combo.table_view.setCurrentIndex(batch_combo.table_view.model().index(-1, -1))
+        QTest.keyClick(batch_combo.lineEdit(), Qt.Key_Down)
+        self._flush_events()
+        QTest.keyClick(batch_combo.lineEdit(), Qt.Key_Return)
+        self._flush_events()
+        QTest.qWait(60)
+        self._flush_events()
+        self.assertEqual(batch_combo.currentText(), "KBC2402A")
+        self.assertTrue(self.bar.qty_edit.hasFocus())
 
 
 if __name__ == "__main__":

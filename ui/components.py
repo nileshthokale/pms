@@ -23,6 +23,7 @@ from typing import Any
 
 from datetime import date, datetime
 import re
+import time
 
 from PySide6.QtCore import (
     QEvent,
@@ -1865,9 +1866,10 @@ class TableComboBox(SearchableComboBox):
         self.hidePopup()
 
     def _setup_table_popup(self):
-        self._popup_frame = QFrame(None, Qt.Popup | Qt.FramelessWindowHint)
+        self._popup_frame = QFrame(self, Qt.Popup | Qt.FramelessWindowHint)
         self._popup_frame.setObjectName("TableComboBoxPopup")
         self._popup_frame.installEventFilter(self)
+        self._popup_opened_ts: float = 0.0
         layout = QVBoxLayout(self._popup_frame)
         layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(0)
@@ -1885,8 +1887,18 @@ class TableComboBox(SearchableComboBox):
         self.table_view.setFocusPolicy(Qt.NoFocus)
         self.table_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.table_view.installEventFilter(self)
+        if self.table_view.viewport() is not None:
+            self.table_view.viewport().setFocusPolicy(Qt.NoFocus)
+            self.table_view.viewport().installEventFilter(self)
         if self.table_view.horizontalHeader() is not None:
+            self.table_view.horizontalHeader().setFocusPolicy(Qt.NoFocus)
             self.table_view.horizontalHeader().installEventFilter(self)
+        if self.table_view.verticalScrollBar() is not None:
+            self.table_view.verticalScrollBar().setFocusPolicy(Qt.NoFocus)
+            self.table_view.verticalScrollBar().installEventFilter(self)
+        if self.table_view.horizontalScrollBar() is not None:
+            self.table_view.horizontalScrollBar().setFocusPolicy(Qt.NoFocus)
+            self.table_view.horizontalScrollBar().installEventFilter(self)
         self.table_view.clicked.connect(self._on_table_row_clicked)
         self.table_view.doubleClicked.connect(self._on_table_row_clicked)
         layout.addWidget(self.table_view, 1)
@@ -1895,21 +1907,29 @@ class TableComboBox(SearchableComboBox):
         self._empty_label = QLabel(self._popup_frame)
         self._empty_label.setAlignment(Qt.AlignCenter)
         self._empty_label.setWordWrap(True)
+        self._empty_label.setFocusPolicy(Qt.NoFocus)
+        self._empty_label.installEventFilter(self)
         self._empty_label.setVisible(False)
         layout.addWidget(self._empty_label, 1)
 
         # Status / footer bar
         self._footer_bar = QFrame(self._popup_frame)
         self._footer_bar.setFixedHeight(24)
+        self._footer_bar.setFocusPolicy(Qt.NoFocus)
+        self._footer_bar.installEventFilter(self)
         footer_layout = QHBoxLayout(self._footer_bar)
         footer_layout.setContentsMargins(6, 2, 6, 2)
         footer_layout.setSpacing(4)
 
         self._status_label = QLabel(self._footer_bar)
+        self._status_label.setFocusPolicy(Qt.NoFocus)
+        self._status_label.installEventFilter(self)
         footer_layout.addWidget(self._status_label, 1)
 
         self._close_btn = QPushButton("✕ Close", self._footer_bar)
+        self._close_btn.setFocusPolicy(Qt.NoFocus)
         self._close_btn.setCursor(Qt.PointingHandCursor)
+        self._close_btn.installEventFilter(self)
         self._close_btn.clicked.connect(self.hidePopup)
         footer_layout.addWidget(self._close_btn, 0)
 
@@ -2430,13 +2450,87 @@ class TableComboBox(SearchableComboBox):
             self.table_view.clearSelection()
             self.table_view.setCurrentIndex(QModelIndex())
 
+    def _reset_hidden_rows(self):
+        """Unhide all table rows and refresh empty/footer state after popup filtering."""
+        if not hasattr(self, "table_view") or self.table_view is None:
+            return
+        for r in range(self._table_model.rowCount()):
+            self.table_view.setRowHidden(r, False)
+        self._update_empty_state()
+        self._update_footer()
+
+    def _is_popup_widget(self, obj) -> bool:
+        """Return True if *obj* is the popup frame or any child widget inside it."""
+        popup = getattr(self, "_popup_frame", None)
+        if popup is None or obj is None:
+            return False
+        return obj is popup or (isinstance(obj, QWidget) and popup.isAncestorOf(obj))
+
+    def _move_table_selection(self, step: int) -> bool:
+        """Move table selection by *step* visible rows, skipping "--" placeholders."""
+        count = self._table_model.rowCount()
+        if count <= 0:
+            return False
+        line = self.lineEdit()
+        visible_rows = sum(1 for r in range(count) if not self.table_view.isRowHidden(r))
+        if visible_rows == 0 and (line is None or not line.text().strip()):
+            self._reset_hidden_rows()
+        cur_idx = self.table_view.currentIndex()
+        cur_row = cur_idx.row() if cur_idx.isValid() else -1
+        next_row = 0 if cur_row < 0 and step > 0 else (count - 1 if cur_row < 0 else cur_row + step)
+        while 0 <= next_row < count:
+            if not self.table_view.isRowHidden(next_row):
+                if not (next_row == 0 and self.itemData(0) is None and self.itemText(0).startswith("--") and count > 1):
+                    idx = self._table_model.index(next_row, 0)
+                    self.table_view.setCurrentIndex(idx)
+                    self.table_view.selectRow(next_row)
+                    self.table_view.scrollTo(idx, QAbstractItemView.PositionAtCenter)
+                    return True
+            next_row += (1 if step > 0 else -1)
+        return True
+
+    def _commit_popup_selection(self, line) -> None:
+        """Resolve and commit the highlighted or matched popup row, then close cleanly."""
+        idx = self.table_view.currentIndex()
+        if getattr(self, "_allow_free_text", False):
+            typed_text = line.text().strip().casefold() if line is not None else ""
+            if idx.isValid():
+                row_txt = self.itemText(idx.row()).strip().casefold()
+                raw = self.itemData(idx.row(), Qt.UserRole + 1)
+                raw_txt = str(raw).strip().casefold() if raw is not None else ""
+                if typed_text and typed_text != row_txt and typed_text != raw_txt:
+                    idx = QModelIndex()
+        elif not idx.isValid() or self.table_view.isRowHidden(idx.row()):
+            idx = QModelIndex()
+            start = 1 if (self._table_model.rowCount() > 1 and self.itemData(0) is None and self.itemText(0).startswith("--")) else 0
+            for r in range(start, self._table_model.rowCount()):
+                if not self.table_view.isRowHidden(r):
+                    idx = self._table_model.index(r, 0)
+                    break
+        self._suppress_auto_popup = True
+        self.hidePopup()
+        if idx.isValid() and not self.table_view.isRowHidden(idx.row()):
+            self._commit_row(idx.row(), emit_completion=True)
+        elif getattr(self, "_allow_free_text", False):
+            self._resolve_current_text()
+            self.completionAccepted.emit()
+        self._reset_hidden_rows()
+        QTimer.singleShot(50, self._clear_suppress_auto_popup)
+
     def mousePressEvent(self, event):
         if hasattr(self, "_popup_frame") and self._popup_frame.isVisible():
-            self.hidePopup()
+            # Avoid immediately closing a popup that FocusIn opened on this same click.
+            if (time.monotonic() - getattr(self, "_popup_opened_ts", 0.0)) > 0.15:
+                self.hidePopup()
+            event.accept()
             return
         super().mousePressEvent(event)
 
     def showPopup(self):
+        line = self.lineEdit()
+        if line is not None and not line.text().strip():
+            for r in range(self._table_model.rowCount()):
+                self.table_view.setRowHidden(r, False)
         total = self._table_model.rowCount()
         self._update_empty_state()
         self._update_footer()
@@ -2529,6 +2623,7 @@ class TableComboBox(SearchableComboBox):
                 self.table_view.clearSelection()
                 self.table_view.setCurrentIndex(QModelIndex())
 
+        self._popup_opened_ts = time.monotonic()
         self._popup_frame.show()
         self._popup_frame.raise_()
         line = self.lineEdit()
@@ -2539,6 +2634,7 @@ class TableComboBox(SearchableComboBox):
         try:
             if hasattr(self, "_popup_frame") and self._popup_frame is not None and self._popup_frame.isVisible():
                 self._popup_frame.hide()
+                self._reset_hidden_rows()
         except (RuntimeError, ReferenceError):
             pass
 
@@ -2556,7 +2652,7 @@ class TableComboBox(SearchableComboBox):
             return False
 
         if obj == line or obj == self:
-            if event.type() == QEvent.MouseButtonPress:
+            if event.type() == QEvent.MouseButtonPress and obj == line:
                 self._suppress_auto_popup = False
                 if popup is not None and not popup.isVisible() and self.count() > 0:
                     QTimer.singleShot(0, self._show_popup_if_still_closed)
@@ -2571,7 +2667,22 @@ class TableComboBox(SearchableComboBox):
                     # and no explicit showPopup or batch commit is in flight.
                     QTimer.singleShot(0, self._show_popup_if_still_closed)
 
-        if event.type() == QEvent.KeyPress and obj in (self, line, popup, table):
+        is_popup_obj = self._is_popup_widget(obj)
+        if event.type() == QEvent.ShortcutOverride and (obj in (self, line) or is_popup_obj):
+            if popup is not None and popup.isVisible():
+                if event.key() in (
+                    Qt.Key_Down,
+                    Qt.Key_Up,
+                    Qt.Key_PageDown,
+                    Qt.Key_PageUp,
+                    Qt.Key_Return,
+                    Qt.Key_Enter,
+                    Qt.Key_Escape,
+                ):
+                    event.accept()
+                    return True
+
+        if event.type() == QEvent.KeyPress and (obj in (self, line) or is_popup_obj):
             key = event.key()
             if key in (Qt.Key_Down, Qt.Key_Up, Qt.Key_PageDown, Qt.Key_PageUp):
                 if popup is None or not popup.isVisible():
@@ -2579,53 +2690,16 @@ class TableComboBox(SearchableComboBox):
                         self.showPopup()
                         return True
                 else:
-                    count = self._table_model.rowCount()
-                    if count > 0:
-                        cur_idx = self.table_view.currentIndex()
-                        cur_row = cur_idx.row() if cur_idx.isValid() else -1
-                        step = 1 if key in (Qt.Key_Down, Qt.Key_PageDown) else -1
-                        if key == Qt.Key_PageDown:
-                            step = 5
-                        elif key == Qt.Key_PageUp:
-                            step = -5
-                        next_row = 0 if cur_row < 0 and step > 0 else (count - 1 if cur_row < 0 else cur_row + step)
-                        while 0 <= next_row < count:
-                            if not self.table_view.isRowHidden(next_row):
-                                if not (next_row == 0 and self.itemData(0) is None and self.itemText(0).startswith("--") and count > 1):
-                                    idx = self._table_model.index(next_row, 0)
-                                    self.table_view.setCurrentIndex(idx)
-                                    self.table_view.selectRow(next_row)
-                                    self.table_view.scrollTo(idx, QAbstractItemView.PositionAtCenter)
-                                    return True
-                            next_row += (1 if step > 0 else -1)
+                    step = 1 if key in (Qt.Key_Down, Qt.Key_PageDown) else -1
+                    if key == Qt.Key_PageDown:
+                        step = 5
+                    elif key == Qt.Key_PageUp:
+                        step = -5
+                    if self._move_table_selection(step):
                         return True
             elif key in (Qt.Key_Return, Qt.Key_Enter):
                 if popup is not None and popup.isVisible():
-                    idx = self.table_view.currentIndex()
-                    if getattr(self, "_allow_free_text", False):
-                        typed_text = line.text().strip().casefold() if line is not None else ""
-                        if idx.isValid():
-                            row_txt = self.itemText(idx.row()).strip().casefold()
-                            raw = self.itemData(idx.row(), Qt.UserRole + 1)
-                            raw_txt = str(raw).strip().casefold() if raw is not None else ""
-                            if typed_text and typed_text != row_txt and typed_text != raw_txt:
-                                idx = QModelIndex()
-                    elif not idx.isValid() or self.table_view.isRowHidden(idx.row()):
-                        idx = QModelIndex()
-                        start = 1 if (self._table_model.rowCount() > 1 and self.itemData(0) is None and self.itemText(0).startswith("--")) else 0
-                        for r in range(start, self._table_model.rowCount()):
-                            if not self.table_view.isRowHidden(r):
-                                idx = self._table_model.index(r, 0)
-                                break
-                    self._suppress_auto_popup = True
-                    self.hidePopup()
-                    if idx.isValid() and not self.table_view.isRowHidden(idx.row()):
-                        self._commit_row(idx.row(), emit_completion=True)
-                    else:
-                        if getattr(self, "_allow_free_text", False):
-                            self._resolve_current_text()
-                            self.completionAccepted.emit()
-                    QTimer.singleShot(50, self._clear_suppress_auto_popup)
+                    self._commit_popup_selection(line)
                     self.returnPressed.emit()
                     return True
                 else:
@@ -2645,46 +2719,23 @@ class TableComboBox(SearchableComboBox):
                         line.setText(str(raw) if raw is not None else self.itemText(cur))
                     else:
                         line.clear()
-                    for r in range(self._table_model.rowCount()):
-                        self.table_view.setRowHidden(r, False)
-                    self._update_empty_state()
-                    self._update_footer()
                 return False
             elif key == Qt.Key_Tab:
                 focus_before = QApplication.focusWidget()
                 if popup is not None and popup.isVisible():
-                    idx = self.table_view.currentIndex()
-                    if getattr(self, "_allow_free_text", False):
-                        typed_text = line.text().strip().casefold() if line is not None else ""
-                        if idx.isValid():
-                            row_txt = self.itemText(idx.row()).strip().casefold()
-                            raw = self.itemData(idx.row(), Qt.UserRole + 1)
-                            raw_txt = str(raw).strip().casefold() if raw is not None else ""
-                            if typed_text and typed_text != row_txt and typed_text != raw_txt:
-                                idx = QModelIndex()
-                    elif not idx.isValid() or self.table_view.isRowHidden(idx.row()):
-                        idx = QModelIndex()
-                        start = 1 if (self._table_model.rowCount() > 1 and self.itemData(0) is None and self.itemText(0).startswith("--")) else 0
-                        for r in range(start, self._table_model.rowCount()):
-                            if not self.table_view.isRowHidden(r):
-                                idx = self._table_model.index(r, 0)
-                                break
-                    self._suppress_auto_popup = True
-                    self.hidePopup()
-                    if idx.isValid() and not self.table_view.isRowHidden(idx.row()):
-                        self._commit_row(idx.row(), emit_completion=True)
-                    else:
-                        if getattr(self, "_allow_free_text", False):
-                            self._resolve_current_text()
-                            self.completionAccepted.emit()
-                    QTimer.singleShot(50, self._clear_suppress_auto_popup)
+                    self._commit_popup_selection(line)
                 else:
                     if getattr(self, "_allow_free_text", False):
                         self._resolve_current_text()
                     self.completionAccepted.emit()
 
                 focus_after = QApplication.focusWidget()
-                if focus_after is not None and focus_after is not focus_before and focus_after not in (self, line, popup, table):
+                if (
+                    focus_after is not None
+                    and focus_after is not focus_before
+                    and focus_after not in (self, line)
+                    and not self._is_popup_widget(focus_after)
+                ):
                     return True
                 return False
             elif key == Qt.Key_Escape:
@@ -2692,12 +2743,8 @@ class TableComboBox(SearchableComboBox):
                     self._suppress_auto_popup = True
                     self.hidePopup()
                     QTimer.singleShot(50, self._clear_suppress_auto_popup)
-                    for r in range(self._table_model.rowCount()):
-                        self.table_view.setRowHidden(r, False)
-                    self._update_empty_state()
-                    self._update_footer()
                     return True
-            elif obj in (popup, table) and event.text() and event.text().isprintable():
+            elif is_popup_obj and event.text() and event.text().isprintable():
                 if line is not None:
                     line.setFocus()
                     line.event(event)
