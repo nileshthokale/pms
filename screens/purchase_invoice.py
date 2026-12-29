@@ -334,6 +334,39 @@ def _split_gst(gst_amount: float, inter_state: bool) -> tuple[float, float, floa
     return (cgst, sgst, 0.0)
 
 
+def _calc_pp_percent(mrp, purchase_rate) -> float:
+    """Compute exact PP% = (MRP - PurRate) / PurRate * 100, or 0.0 when PurRate <= 0 / invalid."""
+    if purchase_rate is None or purchase_rate == "":
+        return 0.0
+    try:
+        pr = _d(purchase_rate)
+        if not pr.is_finite() or pr <= Decimal("0"):
+            return 0.0
+        mrp_val = Decimal("0") if mrp in (None, "") else _d(mrp)
+        if not mrp_val.is_finite():
+            return 0.0
+        return float(((mrp_val - pr) / pr * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    except Exception:
+        return 0.0
+
+
+def _format_pp_display(pp_val, purchase_rate) -> str:
+    """Format PP% for table display; blank when PurRate is missing/zero/non-positive/invalid."""
+    if purchase_rate is None or purchase_rate == "" or pp_val is None or pp_val == "":
+        return ""
+    try:
+        pr = _d(purchase_rate)
+        if not pr.is_finite() or pr <= Decimal("0"):
+            return ""
+        val_dec = _d(pp_val)
+        if not val_dec.is_finite():
+            return ""
+        val = float(val_dec)
+    except Exception:
+        return ""
+    return f"{int(val)}" if val == int(val) else f"{val:.2f}"
+
+
 def parse_expiry_to_date(val: str | date | None) -> date | None:
     """Parse any stored or entered expiry string into a datetime.date."""
     if not val:
@@ -2465,14 +2498,7 @@ class _InvoiceDialog(QDialog):
         net_rate = _round2(total_for_line / qty_total) if qty_total else 0.0
 
         mrp_val = float(data.get("mrp") or 0.0)
-        if purchase_rate > 0 and mrp_val > purchase_rate:
-            calc_pp = round(((mrp_val - purchase_rate) / purchase_rate) * 100.0, 2)
-            if abs(calc_pp - 25.0) < 0.1 or abs(calc_pp - round(calc_pp)) < 0.05:
-                pp = float(round(calc_pp))
-            else:
-                pp = calc_pp
-        else:
-            pp = 25.0
+        pp = _calc_pp_percent(mrp_val, purchase_rate)
 
         row = _InvoiceItemRow(
             item_id=data["item_id"],
@@ -2532,7 +2558,7 @@ class _InvoiceDialog(QDialog):
             self._table.setItem(i, 12, _item(f"{r.gst_amount:.2f}", Qt.AlignRight | Qt.AlignVCenter))
             self._table.setItem(i, 13, _item(f"{r.purchase_rate:.2f}", Qt.AlignRight | Qt.AlignVCenter))
             self._table.setItem(i, 14, _item(f"{r.net_rate:.2f}", Qt.AlignRight | Qt.AlignVCenter))
-            pp_disp = f"{int(r.pp)}" if (isinstance(r.pp, (int, float)) and r.pp == int(r.pp)) else f"{r.pp:.2f}"
+            pp_disp = _format_pp_display(r.pp, r.purchase_rate)
             self._table.setItem(i, 15, _item(pp_disp, Qt.AlignRight | Qt.AlignVCenter))
 
             del_btn = QPushButton("×")
@@ -2958,12 +2984,7 @@ class _InvoiceDialog(QDialog):
             r.purchase_rate = _round2(total_for_line / r.pay_qty) if r.pay_qty else 0.0
             r.net_rate = _round2(total_for_line / qty_total) if qty_total else 0.0
             mrp_val = float(r.mrp or 0.0)
-            if r.purchase_rate > 0 and mrp_val > r.purchase_rate:
-                calc_pp = round(((mrp_val - r.purchase_rate) / r.purchase_rate) * 100.0, 2)
-                if abs(calc_pp - 25.0) < 0.1 or abs(calc_pp - round(calc_pp)) < 0.05:
-                    r.pp = float(round(calc_pp))
-                else:
-                    r.pp = calc_pp
+            r.pp = _calc_pp_percent(mrp_val, r.purchase_rate)
         self._loaded_legacy_unsplit = False
         self._refresh_table()
         self._recalc_totals()
@@ -3081,19 +3102,7 @@ class _InvoiceDialog(QDialog):
                 gst_amount=it.get("gst_amount", 0.0),
                 purchase_rate=it.get("purchase_rate", 0.0),
                 net_rate=it.get("net_rate", 0.0),
-                pp=(
-                    float(it["pp"]) if (0 < float(it.get("pp") or 0.0) <= 100)
-                    else (
-                        float(round(((float(it.get("mrp") or 0.0) - float(it.get("purchase_rate") or 0.0)) / float(it["purchase_rate"])) * 100.0))
-                        if (float(it.get("purchase_rate") or 0.0) > 0 and float(it.get("mrp") or 0.0) > float(it.get("purchase_rate") or 0.0)
-                            and abs(((float(it.get("mrp") or 0.0) - float(it.get("purchase_rate") or 0.0)) / float(it["purchase_rate"])) * 100.0 - 25.0) < 0.1)
-                        else (
-                            round(((float(it.get("mrp") or 0.0) - float(it.get("purchase_rate") or 0.0)) / float(it["purchase_rate"])) * 100.0, 2)
-                            if (float(it.get("purchase_rate") or 0.0) > 0 and float(it.get("mrp") or 0.0) > float(it.get("purchase_rate") or 0.0))
-                            else 25.0
-                        )
-                    )
-                ),
+                pp=_calc_pp_percent(it.get("mrp"), it.get("purchase_rate")),
                 cgst_amount=float(it.get("cgst_amount") or 0.0),
                 sgst_amount=float(it.get("sgst_amount") or 0.0),
                 igst_amount=float(it.get("igst_amount") or 0.0),
