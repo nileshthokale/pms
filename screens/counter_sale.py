@@ -75,11 +75,71 @@ from database.tax_structures import (
 from database.draft_stock import reserved_quantity
 from database import auth
 from database import financial_year
-from database.document_printing import (a6_profile)
+from database.document_printing import DocumentPrintError, a6_profile
+from database.pharmacy_a6_receipt import ReceiptPrintError
 from database.counter_sale_a6_bill import (
     CounterSaleBillA6PreviewDialog,
     generate_counter_sale_pdf,
+    print_counter_sale_bill,
 )
+
+
+def print_saved_bill_safely(
+    invoice_id: int,
+    parent: QWidget | None = None,
+    *,
+    is_duplicate: bool | None = None,
+    show_dialog: bool = True,
+) -> bool:
+    """Print an already-committed sales bill without ever rolling back or re-billing.
+
+    On any printer error (offline printer, missing default printer, OSError,
+    ReceiptPrintError, etc.), displays ``"Bill saved, print failed — Reprint"``
+    with a one-click **Reprint** button that reprints the same *invoice_id*
+    stamped as ``DUPLICATE``.
+    """
+    import logging
+
+    dup_flag = is_duplicate
+    while True:
+        try:
+            return bool(
+                print_counter_sale_bill(
+                    invoice_id,
+                    parent=parent,
+                    show_dialog=show_dialog,
+                    is_duplicate=dup_flag,
+                )
+            )
+        except (ReceiptPrintError, DocumentPrintError, OSError, RuntimeError, Exception) as exc:
+            logging.warning("Print failed for saved invoice %s: %s", invoice_id, exc)
+            bill_label = ""
+            try:
+                inv = SalesDAO.get_by_id(invoice_id)
+                if inv:
+                    bill_label = _display_bill_no(
+                        inv.get("bill_no") or "",
+                        patient_name=inv.get("patient_name"),
+                    )
+            except Exception:
+                pass
+            msg_box = QMessageBox(parent)
+            msg_box.setIcon(QMessageBox.Warning)
+            msg_box.setWindowTitle("Print Failed")
+            msg_box.setText("Bill saved, print failed — Reprint")
+            detail = (
+                f"Bill #{bill_label} is safely saved. "
+                if bill_label
+                else "Bill is safely saved. "
+            )
+            msg_box.setInformativeText(f"{detail}Do not re-bill.\n\nError: {exc}")
+            reprint_btn = msg_box.addButton("Reprint", QMessageBox.AcceptRole)
+            msg_box.addButton("Close", QMessageBox.RejectRole)
+            msg_box.exec()
+            if msg_box.clickedButton() is reprint_btn:
+                dup_flag = True
+                continue
+            return False
 
 from screens.counter_sale_actions import (
     DrugSubstituteDialog,
@@ -835,7 +895,7 @@ def _fresh_button_for_text(text: str, p: dict) -> str | None:
         # Panel Delete (full-width) vs row Delete (56x22, 11 px) share the
         # caption; the caller distinguishes by size via cs_btn_kind.
         return None
-    if t in ("Cancel", "Edit", "Print", "Print / PDF", "All Dates", "Refresh",
+    if t in ("Cancel", "Edit", "Print", "Reprint", "Print / PDF", "All Dates", "Refresh",
              "Sales History", "Patient Bill History"):
         return _fresh_btn_style(p["text_dim"], p)
     return None
@@ -3767,6 +3827,7 @@ class _SalePanel(QWidget):
         # keeps its original footer layout untouched.
         self._popup_mode = popup_mode
         self._saved = False
+        self._last_saved_invoice_id: int | None = None
         # The Sales Bill review popup embeds its own panel; inside it
         # "Save Sale" is already the final step, so it commits instead of
         # opening another popup.
@@ -3903,6 +3964,7 @@ class _SalePanel(QWidget):
         """Reset the form for a brand-new sale (New Sale / after a save)."""
         self._invoice = None
         self._saved = False
+        self._last_saved_invoice_id = None
         self._commit_locked = False
         self._cn_amount = 0.0
         self._dr_amount = 0.0
@@ -6966,6 +7028,7 @@ class _SalePanel(QWidget):
                     credit_amount=split_amounts["credit_amount"],
                     is_composition=self._is_composition_mode(),
                 )
+                self._last_saved_invoice_id = int(self._invoice["id"])
                 self._full_bill_no = assigned_bno or ""
                 self._invoice["bill_no"] = assigned_bno or ""
                 disp_bno = _display_bill_no(
@@ -6979,7 +7042,7 @@ class _SalePanel(QWidget):
                     f"Full Bill No: {assigned_bno}" if disp_bno and assigned_bno else ""
                 )
             else:
-                SalesDAO.insert_invoice(
+                inserted_id = SalesDAO.insert_invoice(
                     bill_no=bill_no, sale_date=sale_date, sale_time=sale_time,
                     sale_type=sale_type, customer_id=cid,
                     patient_name=patient_name, doctor_id=did,
@@ -6995,6 +7058,7 @@ class _SalePanel(QWidget):
                     credit_amount=split_amounts["credit_amount"],
                     is_composition=self._is_composition_mode(),
                 )
+                self._last_saved_invoice_id = int(inserted_id)
             addr_text = self.address_edit.text().strip() if hasattr(self, "address_edit") else ""
             mobile_digits = self.mobile_edit.get_digits() if hasattr(self, "mobile_edit") else ""
             if addr_text or mobile_digits:
@@ -7218,6 +7282,10 @@ class _SalePanel(QWidget):
     @property
     def was_saved(self) -> bool:
         return self._saved
+
+    @property
+    def last_saved_invoice_id(self) -> int | None:
+        return self._last_saved_invoice_id
 
 
 class _SaleDialog(QDialog):
@@ -7753,6 +7821,15 @@ class SalesBillReviewDialog(QDialog):
         bottom_row.setSpacing(8)
         bottom_row.addStretch(1)
 
+        self._final_save_print_btn = QPushButton("Save & Print")
+        self._final_save_print_btn.setStyleSheet(_BTN_SECONDARY)
+        self._final_save_print_btn.setFixedWidth(115)
+        self._final_save_print_btn.setFixedHeight(30)
+        self._final_save_print_btn.setAutoDefault(False)
+        self._final_save_print_btn.setToolTip("Save bill first, then print A6 Cash Memo (offline-safe)")
+        self._final_save_print_btn.clicked.connect(lambda: self._on_final_save(print_after_save=True))
+        bottom_row.addWidget(self._final_save_print_btn)
+
         self._final_save_btn = QPushButton("Save")
         self._final_save_btn.setStyleSheet(_BTN_SAVE)
         self._final_save_btn.setFixedWidth(100)
@@ -7951,25 +8028,37 @@ class SalesBillReviewDialog(QDialog):
     # Actions
     # ------------------------------------------------------------------
 
-    def _on_final_save(self):
+    def _on_final_save(self, *, print_after_save: bool = False):
         """The only place the sale is actually written.
 
         ``was_saved`` is checked before and after so a second click (or a
         double-click) on Save can never produce a second invoice, stock
-        deduction or posting set.
+        deduction or posting set. When ``print_after_save=True``, the bill is
+        committed FIRST and printing runs after — any print failure leaves the
+        saved bill intact and offers one-click Reprint marked ``DUPLICATE``.
         """
         if self._panel.was_saved:
             return
         self._final_save_btn.setEnabled(False)
+        if hasattr(self, "_final_save_print_btn"):
+            self._final_save_print_btn.setEnabled(False)
         # Runs the same full validation as the Counter Sale Save Sale step,
         # then commits.  Re-enables Save if validation or the write failed.
         self._panel._on_save()
         if not self._panel.was_saved:
             self._final_save_btn.setEnabled(True)
+            if hasattr(self, "_final_save_print_btn"):
+                self._final_save_print_btn.setEnabled(True)
             return
+        inv_id = self._panel.last_saved_invoice_id
+        if hasattr(self._source_panel, "_last_saved_invoice_id"):
+            self._source_panel._last_saved_invoice_id = inv_id
         # Committed: the page has already refreshed history via the `saved`
         # signal, so close the popup.
         self.accept()
+        if print_after_save and inv_id:
+            parent_host = self._source_panel.window() or self.parentWidget()
+            print_saved_bill_safely(inv_id, parent=parent_host, is_duplicate=None)
         if hasattr(self._source_panel, "focus_patient_name"):
             QTimer.singleShot(0, self._source_panel.focus_patient_name)
 
@@ -8997,6 +9086,7 @@ class CounterSalePage(QWidget):
             ("Edit", _BTN_SECONDARY, self._on_edit),
             ("Delete", _BTN_DANGER, self._on_delete),
             ("Print", _BTN_SECONDARY, self._on_direct_print),
+            ("Reprint", _BTN_SECONDARY, self._on_reprint),
             ("Print / PDF", _BTN_SECONDARY, self._on_print),
         ):
             btn = QPushButton(text)
@@ -10039,6 +10129,15 @@ class CounterSalePage(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to delete sale:\n{e}")
 
+    def _history_is_duplicate_flag(self, inv_id: int) -> bool:
+        """Old bills (prior date) or already-printed bills are marked DUPLICATE."""
+        inv = SalesDAO.get_by_id(inv_id) or {}
+        if int(inv.get("print_count") or 0) >= 1:
+            return True
+        sale_date = str(inv.get("sale_date") or "").strip()[:10]
+        today = QDate.currentDate().toString("yyyy-MM-dd")
+        return bool(sale_date and sale_date < today)
+
     def _on_print(self):
         inv_id = self._selected_history_id()
         if not inv_id:
@@ -10049,7 +10148,8 @@ class CounterSalePage(QWidget):
         if not path:
             return
         try:
-            output = generate_counter_sale_pdf(inv_id, path)
+            is_dup = self._history_is_duplicate_flag(inv_id)
+            output = generate_counter_sale_pdf(inv_id, path, is_duplicate=is_dup)
             QMessageBox.information(self, "PDF Saved", f"A6 Cash Memo PDF saved to:\n{output}")
             try:
                 import os
@@ -10073,10 +10173,19 @@ class CounterSalePage(QWidget):
             QMessageBox.information(self, "Print Sale", "Please select a bill to print.")
             return
         try:
-            dlg = CounterSaleBillA6PreviewDialog(inv_id, parent=self)
+            is_dup = self._history_is_duplicate_flag(inv_id)
+            dlg = CounterSaleBillA6PreviewDialog(inv_id, parent=self, is_duplicate=is_dup)
             dlg.exec()
         except Exception as exc:
             QMessageBox.critical(self, "Print Sale", f"Failed to preview/print A6 bill:\n{exc}")
+
+    def _on_reprint(self):
+        """Reprint the selected saved bill stamped as DUPLICATE without re-billing."""
+        inv_id = self._selected_history_id()
+        if not inv_id:
+            QMessageBox.information(self, "Reprint Sale", "Please select a bill to reprint.")
+            return
+        print_saved_bill_safely(inv_id, parent=self, is_duplicate=True)
 
     def _open_sale_dialog(self, invoice: dict | None = None):
         """Backwards-compatible entry point â€” the sale area is inline now.

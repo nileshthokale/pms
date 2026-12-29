@@ -610,6 +610,8 @@ def init_database():
                 credit_amount   REAL    DEFAULT NULL,
                 net_amount      REAL    DEFAULT 0.0,
                 is_composition  INTEGER NOT NULL DEFAULT 0,
+                print_count     INTEGER DEFAULT 0,
+                last_printed_at TEXT    DEFAULT '',
                 remarks         TEXT    DEFAULT ''
             )
             """
@@ -1318,6 +1320,8 @@ def init_database():
                 ("card_amount", "REAL DEFAULT NULL"),
                 ("credit_amount", "REAL DEFAULT NULL"),
                 ("is_composition", "INTEGER NOT NULL DEFAULT 0"),
+                ("print_count", "INTEGER DEFAULT 0"),
+                ("last_printed_at", "TEXT DEFAULT ''"),
             )),
             ("purchase_invoice_items", (
                 ("hsn_code", "TEXT DEFAULT ''"),

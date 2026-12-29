@@ -539,7 +539,7 @@ class PatientHistoryBillWisePage(QWidget):
             QMessageBox.information(self, "Print Bill", "Please select a bill to print.")
             return
         try:
-            dlg = CounterSaleBillA6PreviewDialog(inv_id, parent=self)
+            dlg = CounterSaleBillA6PreviewDialog(inv_id, parent=self, is_duplicate=True)
             dlg.exec()
         except Exception as exc:
             QMessageBox.critical(self, "Print Bill", f"Failed to preview/print A6 bill:\n{exc}")
@@ -559,7 +559,7 @@ class PatientHistoryBillWisePage(QWidget):
         if not path:
             return
         try:
-            output = generate_counter_sale_pdf(inv_id, path)
+            output = generate_counter_sale_pdf(inv_id, path, is_duplicate=True)
             QMessageBox.information(self, "PDF Saved", f"A6 Cash Memo PDF saved to:\n{output}")
         except Exception as exc:
             QMessageBox.critical(self, "Save PDF", f"Failed to save PDF:\n{exc}")

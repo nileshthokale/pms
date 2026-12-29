@@ -781,7 +781,10 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
 
     # Meta Row 1
     _draw_shrink_to_fit_bold(painter, x0, ry(meta_y1), left_w, rh(meta_h), name_str, max_pt=fonts["meta"], min_pt=7.0, align="left", scale=scale, regular_prefix="Name : ")
-    _draw_cut_to_fit_bold(painter, right_x, ry(meta_y1), right_w, rh(meta_h), memo_str, fonts["meta"], "right", scale=scale, regular_prefix=f"{memo_label} : ")
+    if show_duplicate:
+        _draw_shrink_to_fit_bold(painter, right_x, ry(meta_y1), right_w, rh(meta_h), memo_str, max_pt=fonts["meta"], min_pt=5.5, align="right", scale=scale, regular_prefix=f"{memo_label} : ")
+    else:
+        _draw_cut_to_fit_bold(painter, right_x, ry(meta_y1), right_w, rh(meta_h), memo_str, fonts["meta"], "right", scale=scale, regular_prefix=f"{memo_label} : ")
 
     # Meta Row 2
     _draw_cut_to_fit_bold(painter, x0, ry(meta_y2), left_w, rh(meta_h), doc_str, fonts["meta"], "left", scale=scale, regular_prefix="Doctor : ")

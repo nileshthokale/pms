@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 
 from database.connection import get_connection
 from database import duplicate_a6_cash_memo as memo_a6
+from database.sales_dao import SalesDAO
 from database.settings_dao import is_composition_sale_record
 
 # ── Report File Path ──────────────────────────────────────────────────
@@ -150,22 +151,35 @@ def get_counter_sale_data(invoice_id: int) -> tuple[dict[str, Any], list[dict[st
         conn.close()
 
 
-def paginate_counter_sale_bill(invoice_id: int) -> list[dict[str, Any]]:
+def paginate_counter_sale_bill(
+    invoice_id: int,
+    *,
+    is_duplicate: bool | None = None,
+) -> list[dict[str, Any]]:
     """Paginate real counter sale bill into fixed-size A6 pages."""
     log_loaded_report_path()
     head, items = get_counter_sale_data(invoice_id)
+    if is_duplicate is None:
+        show_dup = int(head.get("print_count") or 0) >= 1
+    else:
+        show_dup = bool(is_duplicate)
     return memo_a6.paginate_items(
         head=head,
         items=items,
-        show_duplicate=False,
+        show_duplicate=show_dup,
         report_file=REAL_RPT_FILE_PATH,
         watermark=None,
     )
 
 
-def generate_counter_sale_pdf(invoice_id: int, output_path: str | None = None) -> str:
+def generate_counter_sale_pdf(
+    invoice_id: int,
+    output_path: str | None = None,
+    *,
+    is_duplicate: bool | None = None,
+) -> str:
     """Generate exact A6 Landscape PDF for Real Counter Sale Bill."""
-    pages = paginate_counter_sale_bill(invoice_id)
+    pages = paginate_counter_sale_bill(invoice_id, is_duplicate=is_duplicate)
     if not output_path:
         b_no = pages[0]["head"].get("bill_no") or invoice_id
         output_path = os.path.join(os.getcwd(), f"sales_bill_{b_no}.pdf")
@@ -176,16 +190,18 @@ def print_counter_sale_bill(
     invoice_id: int,
     parent=None,
     show_dialog: bool = True,
+    *,
+    is_duplicate: bool | None = None,
 ) -> bool:
     """Print Real Counter Sale Bill on A6 Landscape (Canon LBP2900)."""
-    pages = paginate_counter_sale_bill(invoice_id)
+    pages = paginate_counter_sale_bill(invoice_id, is_duplicate=is_duplicate)
     head = pages[0]["head"]
     if is_composition_sale_record(head):
         memo_title = "Bill of Supply"
     else:
         b_type = str(head.get("sale_type") or "Cash").strip()
         memo_title = "Credit Memo" if b_type.lower() == "credit" else "Cash Memo"
-    return memo_a6.print_a6_cash_memo(
+    printed = memo_a6.print_a6_cash_memo(
         pages=pages,
         parent=parent,
         title=memo_title,
@@ -193,6 +209,9 @@ def print_counter_sale_bill(
         rotate_for_feed=memo_a6.ROTATE_FOR_FEED,
         rotate_direction=memo_a6.ROTATE_DIRECTION,
     )
+    if printed:
+        SalesDAO.record_bill_printed(invoice_id)
+    return printed
 
 
 class CounterSaleBillA6PreviewDialog(QDialog):
@@ -205,16 +224,24 @@ class CounterSaleBillA6PreviewDialog(QDialog):
     - Print button and viewer print icon both trigger shared Canon LBP2900 print routine.
     """
 
-    def __init__(self, invoice_id: int, parent: QWidget | None = None):
+    def __init__(
+        self,
+        invoice_id: int,
+        parent: QWidget | None = None,
+        *,
+        is_duplicate: bool | None = None,
+    ):
         super().__init__(parent)
         self._invoice_id = invoice_id
-        self._pages = paginate_counter_sale_bill(invoice_id)
+        self._is_duplicate = is_duplicate
+        self._pages = paginate_counter_sale_bill(invoice_id, is_duplicate=is_duplicate)
         self._current_page_idx = 0
         self._zoom_factor = 1.0  # default 100% zoom (150 DPI preview base)
         self._base_dpi = 150.0
 
         b_no = self._pages[0]["head"].get("bill_no") or invoice_id if self._pages else invoice_id
-        self.setWindowTitle(f"Counter Sale Bill #{b_no} - A6 Cash Memo (148 x 105 mm)")
+        dup_suffix = " [DUPLICATE]" if self._pages and self._pages[0].get("show_duplicate") else ""
+        self.setWindowTitle(f"Counter Sale Bill #{b_no}{dup_suffix} - A6 Cash Memo (148 x 105 mm)")
         self.resize(980, 720)
         self.setModal(True)
 
@@ -351,11 +378,18 @@ class CounterSaleBillA6PreviewDialog(QDialog):
         self.lbl_stat_curr = QLabel("Current Page No.: 1")
         self.lbl_stat_total = QLabel(f"Total Page No.: {total}")
         self.lbl_stat_zoom = QLabel("Zoom Factor: 100%")
-        self.lbl_stat_zoom.setStyleSheet("border-right: none;")
+        is_dup_page = bool(self._pages and self._pages[0].get("show_duplicate"))
+        self.lbl_stat_copy = QLabel("Copy: DUPLICATE" if is_dup_page else "Copy: ORIGINAL")
+        self.lbl_stat_copy.setStyleSheet(
+            "border-right: none; font-weight: bold; color: #b71c1c;"
+            if is_dup_page
+            else "border-right: none; color: #2e7d32;"
+        )
 
         sb_layout.addWidget(self.lbl_stat_curr)
         sb_layout.addWidget(self.lbl_stat_total)
         sb_layout.addWidget(self.lbl_stat_zoom)
+        sb_layout.addWidget(self.lbl_stat_copy)
         sb_layout.addStretch()
         root.addWidget(sb)
 
@@ -469,12 +503,32 @@ class CounterSaleBillA6PreviewDialog(QDialog):
                 QMessageBox.information(self, "Find", f"No matches found for '{text}'.")
 
     def _on_print(self):
-        try:
-            success = print_counter_sale_bill(self._invoice_id, parent=self, show_dialog=True)
-            if success:
-                self.accept()
-        except Exception as exc:
-            QMessageBox.critical(self, "Print Error", f"Failed to print A6 Cash Memo:\n{exc}")
+        dup_flag = self._is_duplicate
+        while True:
+            try:
+                success = print_counter_sale_bill(
+                    self._invoice_id,
+                    parent=self,
+                    show_dialog=True,
+                    is_duplicate=dup_flag,
+                )
+                if success:
+                    self.accept()
+                return
+            except Exception as exc:
+                logging.warning("Print failed for invoice %s: %s", self._invoice_id, exc)
+                msg_box = QMessageBox(self)
+                msg_box.setIcon(QMessageBox.Warning)
+                msg_box.setWindowTitle("Print Failed")
+                msg_box.setText("Bill saved, print failed — Reprint")
+                msg_box.setInformativeText(f"Do not re-bill. You can retry printing or export PDF.\n\nError: {exc}")
+                reprint_btn = msg_box.addButton("Reprint", QMessageBox.AcceptRole)
+                msg_box.addButton("Close", QMessageBox.RejectRole)
+                msg_box.exec()
+                if msg_box.clickedButton() is reprint_btn:
+                    dup_flag = True
+                    continue
+                return
 
     def _on_export_pdf(self):
         b_no = self._pages[0]["head"].get("bill_no") or self._invoice_id if self._pages else self._invoice_id
@@ -483,7 +537,7 @@ class CounterSaleBillA6PreviewDialog(QDialog):
         if not path:
             return
         try:
-            out = generate_counter_sale_pdf(self._invoice_id, path)
+            out = generate_counter_sale_pdf(self._invoice_id, path, is_duplicate=self._is_duplicate)
             QMessageBox.information(self, "PDF Saved", f"A6 Cash Memo PDF saved to:\n{out}")
             # Automatically open the PDF file for user inspection if supported
             try:

@@ -2087,7 +2087,60 @@ class SalesDAO:
         return SalesDAO.search_sales_history(**kwargs)
 
     @staticmethod
+    def record_bill_printed(invoice_id: int) -> dict:
+        """Increment print_count and stamp last_printed_at for a saved bill.
+
+        Metadata-only update: never modifies amounts, stock, or accounting.
+        """
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn = get_connection()
+        try:
+            conn.execute(
+                """
+                UPDATE sales_invoices
+                SET print_count = COALESCE(print_count, 0) + 1,
+                    last_printed_at = ?
+                WHERE id = ?
+                """,
+                (stamp, int(invoice_id)),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT id, bill_no, COALESCE(print_count, 0) AS print_count, "
+                "COALESCE(last_printed_at, '') AS last_printed_at "
+                "FROM sales_invoices WHERE id = ?",
+                (int(invoice_id),),
+            ).fetchone()
+            return dict(row) if row else {}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def is_bill_reprint(invoice_id: int) -> bool:
+        """Return True when the saved invoice has already been printed at least once."""
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT COALESCE(print_count, 0) AS print_count "
+                "FROM sales_invoices WHERE id = ?",
+                (int(invoice_id),),
+            ).fetchone()
+            return bool(row and int(row["print_count"] or 0) >= 1)
+        finally:
+            conn.close()
+
+    @staticmethod
     def search_patient_names(search: str, limit: int = 25) -> list[str]:
         """Alias for get_matching_patient_names."""
         return SalesDAO.get_matching_patient_names(search, limit=limit)
+
+
+def record_bill_printed(invoice_id: int) -> dict:
+    """Module-level helper to record a successful print of *invoice_id*."""
+    return SalesDAO.record_bill_printed(invoice_id)
+
+
+def is_bill_reprint(invoice_id: int) -> bool:
+    """Module-level helper returning True if *invoice_id* has been printed before."""
+    return SalesDAO.is_bill_reprint(invoice_id)
 

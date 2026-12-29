@@ -399,7 +399,9 @@ def sale_item_companies(invoice_id: int) -> dict[int, str]:
 def build_layout(record: dict[str, Any], items: list[dict[str, Any]],
                  companies: dict[int, str] | None = None,
                  units: dict[int, str] | None = None,
-                 profile: PaperProfile = PHARMACY_A6) -> list[Block]:
+                 profile: PaperProfile = PHARMACY_A6,
+                 *,
+                 is_duplicate: bool | None = None) -> list[Block]:
     """Build the A6 receipt as ordered layout blocks (millimetres, origin top-left).
 
     Gaps are folded into the height of the block that follows them so that
@@ -458,6 +460,13 @@ def build_layout(record: dict[str, Any], items: list[dict[str, Any]],
                     bold=True, align="center", kind="header"))
     if is_comp:
         emit(line_block("Composition Taxable Person", SUBTITLE_PT, align="center", kind="header"))
+
+    if is_duplicate is None:
+        dup_flag = bool(record.get("is_duplicate")) or int(record.get("print_count") or 0) >= 1
+    else:
+        dup_flag = bool(is_duplicate)
+    if dup_flag:
+        emit(line_block("DUPLICATE COPY", SUBTITLE_PT, bold=True, align="center", kind="header"))
 
     # ── Customer block: Name / Doctor on the left, Cash Memo / Date on the right ──
     customer = _text(record.get("patient_name")) or _text(record.get("customer_name"))
@@ -1020,11 +1029,16 @@ def overlapping_runs(page_blocks: list[Block], *, pad_mm: float = 0.08) -> list[
 
 
 def build_sale_pages(invoice_id: int, title: str = "Sales Bill",
-                     profile: PaperProfile = PHARMACY_A6) -> tuple[list[list[Block]], dict]:
+                     profile: PaperProfile = PHARMACY_A6,
+                     *,
+                     is_duplicate: bool | None = None) -> tuple[list[list[Block]], dict]:
     record, items = load_sale(invoice_id, title)
     companies = sale_item_companies(invoice_id)
     units = sale_item_units(invoice_id)
-    pages = paginate(build_layout(record, items, companies, units, profile), profile)
+    pages = paginate(
+        build_layout(record, items, companies, units, profile, is_duplicate=is_duplicate),
+        profile,
+    )
     page_profile = content_profile(pages, profile)
     validate_pages(pages, page_profile)
     return pages, record
@@ -1053,11 +1067,13 @@ def pages_to_preview_text(pages: list[list[Block]]) -> str:
 
 def generate_pharmacy_a6_bill(invoice_id: int, output_path: str | os.PathLike[str],
                               title: str = "Sales Bill",
-                              profile: PaperProfile = PHARMACY_A6) -> str:
+                              profile: PaperProfile = PHARMACY_A6,
+                              *,
+                              is_duplicate: bool | None = None) -> str:
     """Write a sales/counter-sale receipt PDF on a content-sized A6 page."""
     from pathlib import Path
 
-    pages, _record = build_sale_pages(invoice_id, title, profile)
+    pages, _record = build_sale_pages(invoice_id, title, profile, is_duplicate=is_duplicate)
     page_profile = content_profile(pages, profile)
     path = Path(output_path)
     if path.suffix.casefold() != ".pdf":
@@ -1070,8 +1086,10 @@ def generate_pharmacy_a6_bill(invoice_id: int, output_path: str | os.PathLike[st
     return str(path)
 
 
-def preview_pharmacy_a6_bill(invoice_id: int, title: str = "Sales Bill") -> str:
-    pages, _record = build_sale_pages(invoice_id, title)
+def preview_pharmacy_a6_bill(invoice_id: int, title: str = "Sales Bill",
+                             *,
+                             is_duplicate: bool | None = None) -> str:
+    pages, _record = build_sale_pages(invoice_id, title, is_duplicate=is_duplicate)
     return pages_to_preview_text(pages)
 
 
@@ -1172,7 +1190,9 @@ def draw_pages_on_painter(painter, pages: list[list[Block]], rect,
 
 def print_pharmacy_a6_bill(invoice_id: int, parent=None, title: str = "Sales Bill",
                             profile: PaperProfile = PHARMACY_A6,
-                            show_dialog: bool = True) -> bool:
+                            show_dialog: bool = True,
+                            *,
+                            is_duplicate: bool | None = None) -> bool:
     """Print a sales/counter-sale receipt on A6 through the Windows print system.
 
     The Windows default printer is used unless the user picks another one in the
@@ -1183,7 +1203,7 @@ def print_pharmacy_a6_bill(invoice_id: int, parent=None, title: str = "Sales Bil
     except ImportError as exc:
         raise ReceiptPrintError("Printer support requires PySide6; use Save PDF instead.") from exc
 
-    pages, _record = build_sale_pages(invoice_id, title, profile)
+    pages, _record = build_sale_pages(invoice_id, title, profile, is_duplicate=is_duplicate)
     page_profile = content_profile(pages, profile)
     printer = QPrinter(QPrinter.HighResolution)
     layout = qt_page_layout(page_profile)
@@ -1210,6 +1230,7 @@ def print_pharmacy_a6_bill(invoice_id: int, parent=None, title: str = "Sales Bil
     finally:
         if painter is not None and painter.isActive():
             painter.end()
+    SalesDAO.record_bill_printed(invoice_id)
     return True
 
 

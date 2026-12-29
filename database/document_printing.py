@@ -1914,7 +1914,7 @@ def _landscape_pdf_bytes(pages: list[list[str]], title: str) -> bytes:
     return bytes(output)
 
 
-def generate_pharmacy_a6_bill(invoice_id: int, output_path: str | os.PathLike[str] | None = None, title: str = "Sales Bill") -> str:
+def generate_pharmacy_a6_bill(invoice_id: int, output_path: str | os.PathLike[str] | None = None, title: str = "Sales Bill", *, is_duplicate: bool | None = None) -> str:
     """Write a sales/counter-sale receipt on true A6 paper (105 x 148 mm).
 
     Shares one layout engine with ``print_pharmacy_a6_bill`` so the exported PDF
@@ -1924,22 +1924,22 @@ def generate_pharmacy_a6_bill(invoice_id: int, output_path: str | os.PathLike[st
     if output_path is None:
         output_path = Path.cwd() / f"pharmacy_a6_bill_{title.lower().replace(' ', '_')}_{invoice_id}.pdf"
     try:
-        return a6.generate_pharmacy_a6_bill(invoice_id, output_path, title)
+        return a6.generate_pharmacy_a6_bill(invoice_id, output_path, title, is_duplicate=is_duplicate)
     except a6.ReceiptPrintError as exc:
         raise DocumentPrintError(str(exc)) from exc
 
 
-def print_pharmacy_a6_bill(invoice_id: int, parent=None, title: str = "Sales Bill", show_dialog: bool = True) -> bool:
+def print_pharmacy_a6_bill(invoice_id: int, parent=None, title: str = "Sales Bill", show_dialog: bool = True, *, is_duplicate: bool | None = None) -> bool:
     """Print a sales/counter-sale receipt on A6 via the normal Windows print dialog."""
     try:
-        return a6.print_pharmacy_a6_bill(invoice_id, parent, title, show_dialog=show_dialog)
+        return a6.print_pharmacy_a6_bill(invoice_id, parent, title, show_dialog=show_dialog, is_duplicate=is_duplicate)
     except a6.ReceiptPrintError as exc:
         raise DocumentPrintError(str(exc)) from exc
 
 
-def preview_pharmacy_a6_bill(invoice_id: int, title: str = "Sales Bill") -> str:
+def preview_pharmacy_a6_bill(invoice_id: int, title: str = "Sales Bill", *, is_duplicate: bool | None = None) -> str:
     """Plain-text A6 layout preview for a stored sale."""
-    return a6.preview_pharmacy_a6_bill(invoice_id, title)
+    return a6.preview_pharmacy_a6_bill(invoice_id, title, is_duplicate=is_duplicate)
 
 
 def a6_profile():
@@ -1962,12 +1962,12 @@ def supported_page_size_mm(printer_name: str) -> list[tuple[float, float]]:
     return a6.supported_page_size_mm(printer_name)
 
 
-def generate_sales_bill(invoice_id: int, output_path: str | os.PathLike[str] | None = None) -> str:
-    return generate_pharmacy_a6_bill(invoice_id, output_path, "Sales Bill")
+def generate_sales_bill(invoice_id: int, output_path: str | os.PathLike[str] | None = None, *, is_duplicate: bool | None = None) -> str:
+    return generate_pharmacy_a6_bill(invoice_id, output_path, "Sales Bill", is_duplicate=is_duplicate)
 
 
-def generate_counter_sale_bill(invoice_id: int, output_path: str | os.PathLike[str] | None = None) -> str:
-    return generate_pharmacy_a6_bill(invoice_id, output_path, "Counter Sale Bill")
+def generate_counter_sale_bill(invoice_id: int, output_path: str | os.PathLike[str] | None = None, *, is_duplicate: bool | None = None) -> str:
+    return generate_pharmacy_a6_bill(invoice_id, output_path, "Counter Sale Bill", is_duplicate=is_duplicate)
 
 
 def generate_purchase_invoice(invoice_id: int, output_path: str | os.PathLike[str] | None = None) -> str:
