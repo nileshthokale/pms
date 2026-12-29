@@ -6715,9 +6715,24 @@ class _SalePanel(QWidget):
         Save, so the review popup can never be the step that skips a rule.
         """
         self._commit_table_edits()
+        sale_date_str = self.sale_date.date().toString("yyyy-MM-dd")
+        from database.date_lock import DateLockError, validate_transaction_date
+        try:
+            validate_transaction_date(
+                sale_date_str,
+                module="SALES",
+                action="EDIT" if self._invoice else "NEW",
+                old_date=self._invoice.get("sale_date") if self._invoice else None,
+                actor=auth.session.user,
+            )
+        except (DateLockError, auth.PermissionDenied) as exc:
+            self.sale_date.setFocus()
+            QMessageBox.warning(self, "Date Lock", str(exc))
+            return False
+
         if not fy_view.confirm_transaction_date(
             self,
-            self.sale_date.date().toString("yyyy-MM-dd"),
+            sale_date_str,
             action="sale",
         ):
             self.sale_date.setFocus()
@@ -9888,6 +9903,15 @@ class CounterSalePage(QWidget):
         if not inv:
             QMessageBox.warning(self, "Edit Sale", "Could not load bill data.")
             return None
+        from database.date_lock import is_date_closed
+        if is_date_closed(inv.get("sale_date")):
+            QMessageBox.warning(
+                self,
+                "Day End Closed",
+                f"Day End is closed for {inv.get('sale_date')}. "
+                "Editing this sale is blocked until an Admin unlocks that date in Day End.",
+            )
+            return None
 
         # Snapshot current active draft so reservations stay up to date
         try:
@@ -9931,6 +9955,15 @@ class CounterSalePage(QWidget):
         if not inv:
             QMessageBox.warning(self, "Delete Sale", "This bill no longer exists.")
             self._refresh_history()
+            return
+        from database.date_lock import is_date_closed
+        if is_date_closed(inv.get("sale_date")):
+            QMessageBox.warning(
+                self,
+                "Day End Closed",
+                f"Day End is closed for {inv.get('sale_date')}. "
+                "Deleting this sale is blocked until an Admin unlocks that date in Day End.",
+            )
             return
         bill_label = (inv.get("bill_no") or "").strip() or f"WALKIN (#{inv_id})"
         patient_label = (inv.get("patient_name") or "").strip() or "WALKIN"

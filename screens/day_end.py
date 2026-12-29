@@ -4,10 +4,12 @@ from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDateEdit,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -16,7 +18,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from database import document_printing
+from database import auth, document_printing
+from database.date_lock import DateLockError
 from database.day_end_dao import DayEndDAO, DayEndError
 from ui.theme import date_subcontrols, palette
 
@@ -77,6 +80,71 @@ def _format_value(value) -> str:
     if isinstance(value, float):
         return f"{value:,.2f}"
     return str(value)
+
+
+class _UnlockDayEndDialog(QDialog):
+    """Admin-only confirmation dialog requiring a non-empty unlock reason."""
+
+    def __init__(self, day: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Unlock Day End — {day}")
+        self.setModal(True)
+        self.setMinimumWidth(440)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        info = QLabel(
+            f"Unlocking Day End for <b>{day}</b> will allow new bills, edits, "
+            "and deletions on that date again until re-closed.\n"
+            "This action will be recorded in the immutable audit log."
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet(_LABEL_STYLE)
+        layout.addWidget(info)
+
+        prompt = QLabel("Reason for unlocking (mandatory):")
+        prompt.setStyleSheet(_LABEL_STYLE + " font-weight: bold;")
+        layout.addWidget(prompt)
+
+        self.reason_edit = QLineEdit()
+        self.reason_edit.setPlaceholderText("Enter mandatory reason to unlock...")
+        self.reason_edit.setStyleSheet(
+            f"QLineEdit {{ background-color: {_SURFACE}; color: {_TEXT};"
+            f"  border: 1px solid {_BORDER}; border-radius: 2px;"
+            f"  padding: 5px 8px; font-size: 14px; font-family: 'Segoe UI'; }}"
+        )
+        self.reason_edit.returnPressed.connect(self._on_confirm)
+        layout.addWidget(self.reason_edit)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setStyleSheet(_BTN_SECONDARY)
+        cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(cancel_btn)
+
+        confirm_btn = QPushButton("Unlock Day")
+        confirm_btn.setStyleSheet(_BTN_PRIMARY)
+        confirm_btn.clicked.connect(self._on_confirm)
+        btns.addWidget(confirm_btn)
+        layout.addLayout(btns)
+        self.reason_edit.setFocus()
+
+    def _on_confirm(self):
+        if not self.reason_edit.text().strip():
+            QMessageBox.warning(
+                self,
+                "Reason Required",
+                "A non-empty reason is mandatory to unlock a closed Day End date.",
+            )
+            self.reason_edit.setFocus()
+            return
+        self.accept()
+
+    def reason(self) -> str:
+        return self.reason_edit.text().strip()
 
 
 class DayEndPage(QWidget):
@@ -159,7 +227,25 @@ class DayEndPage(QWidget):
         generate_btn.setStyleSheet(_BTN_PRIMARY)
         generate_btn.clicked.connect(self._refresh)
         cl.addWidget(generate_btn)
+
+        self._status_badge = QLabel("OPEN")
+        self._status_badge.setStyleSheet(
+            f"color: {_TEXT}; font-size: 13px; font-weight: bold;"
+            f"background: transparent; font-family: 'Segoe UI'; padding: 2px 8px;"
+        )
+        cl.addWidget(self._status_badge)
         cl.addStretch()
+
+        self._close_day_btn = QPushButton("Close Day")
+        self._close_day_btn.setStyleSheet(_BTN_SECONDARY)
+        self._close_day_btn.clicked.connect(self._on_close_day)
+        cl.addWidget(self._close_day_btn)
+
+        self._unlock_day_btn = QPushButton("Unlock Day")
+        self._unlock_day_btn.setStyleSheet(_BTN_PRIMARY)
+        self._unlock_day_btn.clicked.connect(self._on_unlock_day)
+        cl.addWidget(self._unlock_day_btn)
+
         root.addWidget(controls)
 
         # ── Table ────────────────────────────────────────────────
@@ -270,6 +356,99 @@ class DayEndPage(QWidget):
         if empty:
             text += "  ·  No transactions found for the selected date."
         self._summary.setText(text)
+        self._update_lock_controls(report["date"])
+
+    def _update_lock_controls(self, day: str | None = None) -> None:
+        target_day = day or self._day()
+        try:
+            status = DayEndDAO.get_closing_status(target_day)
+        except Exception:
+            status = None
+        is_closed = bool(status and status.get("is_closed"))
+        is_admin = auth.session.is_admin()
+
+        if is_closed:
+            who = (status.get("closed_by") or "user").strip()
+            when = (status.get("closed_at") or "").strip()
+            label = f"CLOSED ({who}{' @ ' + when if when else ''})"
+            self._status_badge.setText(label)
+            self._status_badge.setStyleSheet(
+                "color: #ffffff; background-color: #b91c1c; font-size: 12px;"
+                "font-weight: bold; border-radius: 3px; padding: 3px 8px;"
+                "font-family: 'Segoe UI';"
+            )
+        else:
+            self._status_badge.setText("OPEN")
+            self._status_badge.setStyleSheet(
+                "color: #ffffff; background-color: #15803d; font-size: 12px;"
+                "font-weight: bold; border-radius: 3px; padding: 3px 8px;"
+                "font-family: 'Segoe UI';"
+            )
+
+        self._close_day_btn.setEnabled(not is_closed)
+        self._unlock_day_btn.setVisible(is_closed and is_admin)
+        self._unlock_day_btn.setEnabled(is_closed and is_admin)
+        if is_closed and not is_admin:
+            self._unlock_day_btn.setToolTip("Owner (ADMIN) permission required to unlock.")
+        else:
+            self._unlock_day_btn.setToolTip("")
+
+    def refresh_permissions(self) -> None:
+        self._update_lock_controls()
+
+    def _on_close_day(self) -> None:
+        day = self._day()
+        if DayEndDAO.is_date_closed(day):
+            QMessageBox.information(self, "Day End", f"Day End for {day} is already closed.")
+            self._update_lock_controls(day)
+            return
+        answer = QMessageBox.question(
+            self,
+            "Close Day End",
+            f"Close Day End for {day}?\n\n"
+            "Once closed, no new bills, edits, or deletions will be allowed on "
+            f"{day} until an Admin unlocks it with a mandatory reason.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            DayEndDAO.close_day(day, actor=auth.session.user)
+        except (DateLockError, auth.PermissionDenied, Exception) as exc:
+            QMessageBox.warning(self, "Day End", str(exc))
+            return
+        self._update_lock_controls(day)
+        QMessageBox.information(self, "Day End Closed", f"Day End for {day} is now CLOSED.")
+
+    def _on_unlock_day(self) -> None:
+        day = self._day()
+        if not auth.session.is_admin():
+            QMessageBox.warning(
+                self,
+                "Permission denied",
+                "Owner (ADMIN) permission required to unlock a closed Day End date.",
+            )
+            return
+        if not DayEndDAO.is_date_closed(day):
+            QMessageBox.information(self, "Day End", f"Day End for {day} is not closed.")
+            self._update_lock_controls(day)
+            return
+        dlg = _UnlockDayEndDialog(day, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        reason = dlg.reason()
+        try:
+            DayEndDAO.unlock_day(day, reason=reason, actor=auth.session.user)
+        except (DateLockError, auth.PermissionDenied, Exception) as exc:
+            QMessageBox.warning(self, "Unlock Failed", str(exc))
+            return
+        self._update_lock_controls(day)
+        QMessageBox.information(
+            self,
+            "Day End Unlocked",
+            f"Day End for {day} has been unlocked and logged in the audit log.",
+        )
 
     def _print(self):
         try:

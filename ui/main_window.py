@@ -171,6 +171,80 @@ class _DrugLicenceAlertBanner(QFrame):
         self.dismiss_btn.setStyleSheet(btn_style)
 
 
+class _SystemDateDriftBanner(QFrame):
+    """Non-blocking, dismissible warning banner when PC date differs from last bill date."""
+
+    dismiss_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("SystemDateDriftBanner")
+        self.setFrameShape(QFrame.StyledPanel)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 6, 12, 6)
+        layout.setSpacing(10)
+
+        self.badge_label = QLabel("SYSTEM DATE CHECK")
+        self.badge_label.setObjectName("DateDriftBadge")
+        layout.addWidget(self.badge_label)
+
+        self.message_label = QLabel("")
+        self.message_label.setObjectName("DateDriftMessageLabel")
+        self.message_label.setWordWrap(True)
+        self.message_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.message_label, 1)
+
+        self.dismiss_btn = QPushButton("Dismiss")
+        self.dismiss_btn.setObjectName("DateDriftDismissButton")
+        self.dismiss_btn.setCursor(Qt.PointingHandCursor)
+        self.dismiss_btn.clicked.connect(self.dismiss_requested.emit)
+        layout.addWidget(self.dismiss_btn)
+
+        self.hide()
+        self.refresh_theme()
+
+    def set_drift(self, drift: dict | None) -> None:
+        if not drift or not drift.get("has_drift"):
+            self.message_label.setText("")
+            self.setToolTip("")
+            self.hide()
+            return
+        msg = str(drift.get("message") or "").strip()
+        self.message_label.setText(msg)
+        self.setToolTip(msg)
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        p = theme.theme_manager.palette()
+        is_dark = p["bg"] == "#000000"
+        bg = "#3b2508" if is_dark else "#fff3e0"
+        border = "#f59e0b" if is_dark else "#d97706"
+        fg = "#fde68a" if is_dark else "#78350f"
+        badge_bg = "#d97706" if is_dark else "#b45309"
+
+        self.setStyleSheet(
+            f"QFrame#SystemDateDriftBanner {{ background-color: {bg}; "
+            f"border-bottom: 1px solid {border}; border-top: 1px solid {border}; }}"
+        )
+        self.badge_label.setStyleSheet(
+            f"background-color: {badge_bg}; color: #ffffff; font-weight: bold; "
+            f"font-size: 11px; border-radius: 3px; padding: 2px 8px; "
+            f"font-family: {theme.FONT_FAMILY};"
+        )
+        self.message_label.setStyleSheet(
+            f"color: {fg}; background: transparent; font-size: 12px; "
+            f"font-weight: 600; font-family: {theme.FONT_FAMILY};"
+        )
+        self.dismiss_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {p['bg']}; color: {fg}; "
+            f"border: 1px solid {border}; border-radius: 3px; "
+            f"padding: 2px 10px; font-size: 11px; font-weight: bold; "
+            f"font-family: {theme.FONT_FAMILY}; }}"
+            f"QPushButton:hover {{ background-color: {p['surface']}; }}"
+        )
+
+
 class MainWindowShortcutFilter(QObject):
     """Application-wide hotkey filter for PMS navigation shortcuts."""
 
@@ -301,6 +375,11 @@ class PharmacyMainWindow(QMainWindow):
         self._dl_banner.dismiss_requested.connect(self._on_dismiss_dl_banner)
         root_layout.addWidget(self._dl_banner)
 
+        self._date_drift_dismissed = False
+        self._date_drift_banner = _SystemDateDriftBanner(self)
+        self._date_drift_banner.dismiss_requested.connect(self._on_dismiss_date_drift_banner)
+        root_layout.addWidget(self._date_drift_banner)
+
         self._stack = QStackedWidget()
         root_layout.addWidget(self._stack, 1)
 
@@ -320,6 +399,7 @@ class PharmacyMainWindow(QMainWindow):
         self._show_pending_fy_notifications()
         self.refresh_permissions()
         self.refresh_drug_licence_banner()
+        self.refresh_system_date_drift_banner()
 
     def _show_pending_fy_notifications(self):
         for err in financial_year.consume_rollover_errors():
@@ -918,6 +998,38 @@ class PharmacyMainWindow(QMainWindow):
         if hasattr(self, "_dl_banner"):
             self._dl_banner.hide()
 
+    def refresh_system_date_drift_banner(
+        self,
+        *,
+        force_show: bool = False,
+        today=None,
+    ) -> dict:
+        """Check PC date vs latest bill date and show a non-blocking banner if > 1 day."""
+        if not hasattr(self, "_date_drift_banner"):
+            return {"has_drift": False}
+        from database.date_lock import check_system_date_drift
+
+        try:
+            drift = check_system_date_drift(today=today)
+        except Exception:
+            drift = {"has_drift": False}
+
+        if force_show:
+            self._date_drift_dismissed = False
+
+        if drift.get("has_drift") and not self._date_drift_dismissed:
+            self._date_drift_banner.set_drift(drift)
+            self._date_drift_banner.show()
+        else:
+            self._date_drift_banner.set_drift(drift)
+            self._date_drift_banner.hide()
+        return drift
+
+    def _on_dismiss_date_drift_banner(self) -> None:
+        self._date_drift_dismissed = True
+        if hasattr(self, "_date_drift_banner"):
+            self._date_drift_banner.hide()
+
     def _open_shop_settings_from_dl_banner(self) -> None:
         self._on_menu_action("Master", "Shop & GST Settings")
 
@@ -961,8 +1073,10 @@ class PharmacyMainWindow(QMainWindow):
             return
         self._nav.refresh_user()
         self._dl_banner_dismissed = False
+        self._date_drift_dismissed = False
         self.refresh_permissions()
         self.refresh_drug_licence_banner()
+        self.refresh_system_date_drift_banner()
         self.setWindowTitle(_get_window_title())
         self.prompt_initial_shop_settings_if_needed()
 
@@ -979,6 +1093,8 @@ class PharmacyMainWindow(QMainWindow):
         )
         if hasattr(self, "_dl_banner"):
             self._dl_banner.refresh_theme()
+        if hasattr(self, "_date_drift_banner"):
+            self._date_drift_banner.refresh_theme()
 
     def _on_theme_changed(self, mode: str):
         # In-place refresh: every existing page keeps its state (bill

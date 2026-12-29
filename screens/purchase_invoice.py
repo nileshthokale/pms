@@ -3295,6 +3295,19 @@ class _InvoiceDialog(QDialog):
 
     def _on_save(self):
         v_date_str = self.voucher_date.date().toString("yyyy-MM-dd")
+        from database.date_lock import DateLockError, validate_transaction_date
+        try:
+            validate_transaction_date(
+                v_date_str,
+                module="PURCHASE",
+                action="EDIT" if self._invoice else "NEW",
+                old_date=self._invoice.get("voucher_date") if self._invoice else None,
+                actor=auth.session.user,
+            )
+        except (DateLockError, auth.PermissionDenied) as exc:
+            self.voucher_date.setFocus()
+            QMessageBox.warning(self, "Date Lock", str(exc))
+            return
         if not confirm_transaction_date(self, v_date_str, action="purchase invoice"):
             return
         sid = self.supplier_combo.currentData()
@@ -3743,6 +3756,15 @@ class PurchaseInvoicePage(QWidget):
         if not inv:
             QMessageBox.warning(self, "Edit Purchase", "Could not load invoice data.")
             return
+        from database.date_lock import is_date_closed
+        if is_date_closed(inv.get("voucher_date")):
+            QMessageBox.warning(
+                self,
+                "Day End Closed",
+                f"Day End is closed for {inv.get('voucher_date')}. "
+                "Editing this purchase is blocked until an Admin unlocks that date in Day End.",
+            )
+            return
         self._open_invoice_dialog(invoice=inv)
 
     def _on_print(self):
@@ -3778,6 +3800,15 @@ class PurchaseInvoicePage(QWidget):
         if not invoice:
             QMessageBox.warning(self, "Delete Purchase", "This purchase no longer exists.")
             self._refresh_history(); return
+        from database.date_lock import is_date_closed
+        if is_date_closed(invoice.get("voucher_date")):
+            QMessageBox.warning(
+                self,
+                "Day End Closed",
+                f"Day End is closed for {invoice.get('voucher_date')}. "
+                "Deleting this purchase is blocked until an Admin unlocks that date in Day End.",
+            )
+            return
         summary = (
             f"Voucher: {invoice.get('voucher_no', '')}\n"
             f"Supplier: {invoice.get('supplier_name', '')}\n"

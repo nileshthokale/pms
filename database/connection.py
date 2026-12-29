@@ -1457,6 +1457,22 @@ def init_database():
             """
         )
 
+        # ── Day End Closed Dates Lock ──
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS day_end_closings (
+                business_date TEXT PRIMARY KEY,
+                is_closed     INTEGER NOT NULL DEFAULT 1,
+                closed_by     TEXT NOT NULL DEFAULT '',
+                closed_at     TEXT NOT NULL DEFAULT '',
+                close_note    TEXT NOT NULL DEFAULT '',
+                unlocked_by   TEXT NOT NULL DEFAULT '',
+                unlocked_at   TEXT NOT NULL DEFAULT '',
+                unlock_reason TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+
         conn.commit()
 
         # Runs after the commit above so that no transaction is open: PRAGMA

@@ -886,7 +886,10 @@ class SalesDAO:
                        card_amount: float | None = None,
                        credit_amount: float | None = None,
                        enforce_schedule_rules: bool = True,
-                       is_composition: bool | None = None) -> int:
+                       is_composition: bool | None = None,
+                       actor: dict | None = None,
+                       reason: str = "",
+                       allow_future_date: bool = False) -> int:
         """Insert sales invoice + items + stock deduction in a single transaction.
 
         Each dict in *items* must contain:
@@ -917,6 +920,19 @@ class SalesDAO:
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
+
+            from database.date_lock import (
+                record_backdated_audit,
+                validate_transaction_date,
+            )
+            date_check = validate_transaction_date(
+                sale_date,
+                module="SALES",
+                action="NEW",
+                actor=actor,
+                cur=cur,
+                allow_future_date=allow_future_date,
+            )
 
             inter_state = (
                 False if eff_comp else _resolve_sale_inter_state(cur, customer_id)
@@ -1068,6 +1084,19 @@ class SalesDAO:
             # Accounting posting joins THIS transaction (atomic with save).
             posting_engine.post_counter_sale(invoice_id, cur=cur)
 
+            if date_check["is_backdated"] and date_check["effective_user"] is not None:
+                record_backdated_audit(
+                    module="SALES",
+                    doc_id=invoice_id,
+                    doc_no=bill_no,
+                    doc_date=date_check["date"],
+                    action="NEW",
+                    amount=float(net_amount or 0.0),
+                    reason=reason,
+                    actor=actor,
+                    cur=cur,
+                )
+
             conn.commit()
             return invoice_id
         except Exception:
@@ -1099,7 +1128,8 @@ class SalesDAO:
                        reason: str = "",
                        actor: dict | None = None,
                        enforce_schedule_rules: bool = True,
-                       is_composition: bool | None = None) -> str:
+                       is_composition: bool | None = None,
+                       allow_future_date: bool = False) -> str:
         """Update sale header/items, adjust stock, and repost accounting.
 
         Bill-number transitions:
@@ -1144,6 +1174,21 @@ class SalesDAO:
             old_bill_no = str(old_row["bill_no"] or "").strip() if old_row else ""
             old_sale_date = str(old_row["sale_date"] or "").strip() if old_row else sale_date
             old_net_amount = float(old_row["net_amount"] or 0.0) if old_row else 0.0
+
+            from database.date_lock import (
+                record_backdated_audit,
+                validate_transaction_date,
+            )
+            date_check = validate_transaction_date(
+                sale_date,
+                module="SALES",
+                action="EDIT",
+                old_date=old_sale_date if old_row is not None else None,
+                actor=actor,
+                cur=cur,
+                allow_future_date=allow_future_date,
+            )
+
             if is_composition is not None:
                 eff_comp = bool(is_composition)
             elif old_row and old_row["is_composition"]:
@@ -1353,6 +1398,19 @@ class SalesDAO:
                     actor=actor,
                     cur=cur,
                 )
+                if date_check["is_backdated"] and date_check["effective_user"] is not None:
+                    record_backdated_audit(
+                        module="SALES",
+                        doc_id=invoice_id,
+                        doc_no=final_bill_no or old_bill_no,
+                        doc_date=date_check["date"],
+                        action="EDIT",
+                        amount=float(net_amount or 0.0),
+                        old_amount=old_net_amount,
+                        reason=reason,
+                        actor=actor,
+                        cur=cur,
+                    )
 
             conn.commit()
             return final_bill_no
@@ -1382,9 +1440,19 @@ class SalesDAO:
             cur.execute("BEGIN")
 
             old_row = cur.execute(
-                "SELECT id, bill_no, net_amount FROM sales_invoices WHERE id = ?",
+                "SELECT id, bill_no, sale_date, net_amount FROM sales_invoices WHERE id = ?",
                 (invoice_id,),
             ).fetchone()
+
+            if old_row is not None and old_row["sale_date"]:
+                from database.date_lock import validate_transaction_date
+                validate_transaction_date(
+                    old_row["sale_date"],
+                    module="SALES",
+                    action="DELETE",
+                    actor=actor,
+                    cur=cur,
+                )
 
             # Restore stock for each item
             cur.execute(

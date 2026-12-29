@@ -157,3 +157,46 @@ class DayEndDAO:
     def default_date() -> str:
         start, end = active_date_range(); today = datetime.now().strftime("%Y-%m-%d")
         return today if start <= today <= end else end
+
+    # ------------------------------------------------------------------
+    # Day-end date locking & admin unlock helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def get_closing_status(day: str) -> dict[str, Any] | None:
+        from database.date_lock import get_day_end_status
+        return get_day_end_status(day)
+
+    @staticmethod
+    def is_date_closed(day: str) -> bool:
+        from database.date_lock import is_date_closed
+        return is_date_closed(day)
+
+    @staticmethod
+    def close_day(
+        day: str,
+        *,
+        note: str = "",
+        actor: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        from database.date_lock import close_day_end
+        return close_day_end(day, note=note, actor=actor)
+
+    @staticmethod
+    def unlock_day_end(
+        day: str,
+        *,
+        reason: str,
+        actor: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        from database.date_lock import unlock_day_end
+        return unlock_day_end(day, reason=reason, actor=actor)
+
+    @staticmethod
+    def unlock_day(
+        day: str,
+        *,
+        reason: str,
+        actor: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return DayEndDAO.unlock_day_end(day, reason=reason, actor=actor)

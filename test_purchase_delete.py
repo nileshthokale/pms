@@ -134,7 +134,7 @@ class PurchaseDeleteTests(unittest.TestCase):
     def test_27_admin_session_allowed(self):
         auth.session.user = self.admin; invoice = self.purchase(); PurchaseDAO.delete_invoice(invoice); auth.session.user = None
     def test_28_staff_session_denied(self):
-        auth.session.user = self.staff; invoice = self.purchase()
+        invoice = self.purchase(); auth.session.user = self.staff
         with self.assertRaises(auth.PermissionDenied): PurchaseDAO.delete_invoice(invoice)
         auth.session.user = None
     def test_29_zero_line_reversal(self):

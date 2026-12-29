@@ -10,6 +10,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -293,7 +294,7 @@ class StaffPermissionsFullTests(unittest.TestCase):
 
         inv_id = SalesDAO.insert_invoice(
             bill_no=None,
-            sale_date="2026-12-29",
+            sale_date=date.today().isoformat(),
             sale_time="10:00",
             sale_type="Cash",
             customer_id=None,

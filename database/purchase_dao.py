@@ -586,7 +586,10 @@ class PurchaseDAO:
                        sgst_amount: float | None = None,
                        igst_amount: float | None = None,
                        record_gst_split: bool = True,
-                       is_composition: bool | None = None) -> int:
+                       is_composition: bool | None = None,
+                       actor: dict | None = None,
+                       reason: str = "",
+                       allow_future_date: bool = False) -> int:
         """Insert invoice + items + stock in a single transaction.
 
         Each dict in *items* must contain at least: item_id, batch_no,
@@ -606,6 +609,19 @@ class PurchaseDAO:
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
+
+            from database.date_lock import (
+                record_backdated_audit,
+                validate_transaction_date,
+            )
+            date_check = validate_transaction_date(
+                voucher_date,
+                module="PURCHASE",
+                action="NEW",
+                actor=actor,
+                cur=cur,
+                allow_future_date=allow_future_date,
+            )
 
             inter_state = _resolve_purchase_inter_state(cur, supplier_id) if record_gst_split else False
 
@@ -747,6 +763,19 @@ class PurchaseDAO:
             # Accounting posting joins THIS transaction (atomic with save).
             posting_engine.post_purchase_invoice(invoice_id, cur=cur)
 
+            if date_check["is_backdated"] and date_check["effective_user"] is not None:
+                record_backdated_audit(
+                    module="PURCHASE",
+                    doc_id=invoice_id,
+                    doc_no=voucher_no,
+                    doc_date=date_check["date"],
+                    action="NEW",
+                    amount=float(net_amount or 0.0),
+                    reason=reason,
+                    actor=actor,
+                    cur=cur,
+                )
+
             conn.commit()
             return invoice_id
         except Exception:
@@ -774,7 +803,8 @@ class PurchaseDAO:
                        record_gst_split: bool = True,
                        reason: str = "",
                        actor: dict | None = None,
-                       is_composition: bool | None = None) -> None:
+                       is_composition: bool | None = None,
+                       allow_future_date: bool = False) -> None:
         """Update invoice + replace items + adjust stock in a single transaction.
 
         Stock from old items is reversed; stock from new items is applied.
@@ -785,11 +815,27 @@ class PurchaseDAO:
             cur.execute("BEGIN")
 
             old_row = cur.execute(
-                "SELECT id, voucher_no, net_amount, COALESCE(is_composition, 0) AS is_composition FROM purchase_invoices WHERE id = ?",
+                "SELECT id, voucher_no, voucher_date, net_amount, COALESCE(is_composition, 0) AS is_composition FROM purchase_invoices WHERE id = ?",
                 (invoice_id,),
             ).fetchone()
             old_vno = str(old_row["voucher_no"] or "") if old_row else ""
+            old_voucher_date = str(old_row["voucher_date"] or "") if old_row else ""
             old_net_amount = float(old_row["net_amount"] or 0.0) if old_row else 0.0
+
+            from database.date_lock import (
+                record_backdated_audit,
+                validate_transaction_date,
+            )
+            date_check = validate_transaction_date(
+                voucher_date,
+                module="PURCHASE",
+                action="EDIT",
+                old_date=old_voucher_date or None,
+                actor=actor,
+                cur=cur,
+                allow_future_date=allow_future_date,
+            )
+
             if is_composition is not None:
                 eff_comp = bool(is_composition)
             elif old_row and old_row["is_composition"]:
@@ -1000,6 +1046,19 @@ class PurchaseDAO:
                     actor=actor,
                     cur=cur,
                 )
+                if date_check["is_backdated"] and date_check["effective_user"] is not None:
+                    record_backdated_audit(
+                        module="PURCHASE",
+                        doc_id=invoice_id,
+                        doc_no=str(voucher_no or old_vno),
+                        doc_date=date_check["date"],
+                        action="EDIT",
+                        amount=float(net_amount or 0.0),
+                        old_amount=old_net_amount,
+                        reason=reason,
+                        actor=actor,
+                        cur=cur,
+                    )
 
             conn.commit()
         except Exception:
@@ -1049,11 +1108,21 @@ class PurchaseDAO:
             cur.execute("BEGIN")
 
             invoice = cur.execute(
-                "SELECT id, voucher_no, net_amount FROM purchase_invoices WHERE id = ?",
+                "SELECT id, voucher_no, voucher_date, net_amount FROM purchase_invoices WHERE id = ?",
                 (invoice_id,),
             ).fetchone()
             if invoice is None:
                 raise PostingError(f"Purchase invoice {invoice_id} was not found or is already deleted.")
+
+            if invoice["voucher_date"]:
+                from database.date_lock import validate_transaction_date
+                validate_transaction_date(
+                    invoice["voucher_date"],
+                    module="PURCHASE",
+                    action="DELETE",
+                    actor=actor,
+                    cur=cur,
+                )
 
             # Reverse the accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_PURCHASE_INVOICE, invoice_id, cur=cur)

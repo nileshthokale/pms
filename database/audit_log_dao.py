@@ -9,8 +9,15 @@ from typing import Any
 from database import auth
 from database.connection import get_connection
 
-VALID_MODULES = ("SALES", "PURCHASE", "CREDIT_NOTE", "DEBIT_NOTE")
-VALID_ACTIONS = ("EDIT", "DELETE")
+VALID_MODULES = ("SALES", "PURCHASE", "CREDIT_NOTE", "DEBIT_NOTE", "DAY_END")
+VALID_ACTIONS = (
+    "EDIT",
+    "DELETE",
+    "BACKDATED_SAVE",
+    "BACKDATED_EDIT",
+    "DAY_END_CLOSE",
+    "DAY_END_UNLOCK",
+)
 
 
 class AuditLogDAO:

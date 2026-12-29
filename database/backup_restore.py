@@ -50,6 +50,7 @@ EXPECTED_TABLES = [
     "customer_receipt_allocations",
     "customer_receipts",
     "customers",
+    "day_end_closings",
     "debit_note_items",
     "debit_note_settlements",
     "debit_notes",
@@ -79,7 +80,12 @@ EXPECTED_TABLES = [
 
 # Tables added in later schema upgrades; older backups created prior to
 # their introduction remain valid on restore and are auto-created on init.
-_COMPAT_OPTIONAL_TABLES = frozenset({"app_settings", "bill_audit_log", "gst_mode_logs"})
+_COMPAT_OPTIONAL_TABLES = frozenset({
+    "app_settings",
+    "bill_audit_log",
+    "day_end_closings",
+    "gst_mode_logs",
+})
 
 BACKUP_NAME_FORMAT = "pharmacy_backup_%Y%m%d_%H%M%S.db"
 SAFETY_NAME_FORMAT = "pharmacy_pre_restore_%Y%m%d_%H%M%S.db"
