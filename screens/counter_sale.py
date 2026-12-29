@@ -47,7 +47,12 @@ from PySide6.QtGui import QColor, QFontMetrics, QPalette, QStandardItem, QStanda
 from database.customer_dao import CustomerDAO, PatientOption
 from database.doctor_dao import DoctorDAO
 from database.item_dao import ItemDAO, is_item_tax_empty
-from database.sales_dao import SalesDAO, is_walkin_name
+from database.sales_dao import (
+    H1NrxValidationError,
+    SalesDAO,
+    is_walkin_name,
+    validate_h1_nrx_sale_requirements,
+)
 from database.payment_split import (
     PaymentSplitError,
     default_split_for_mode,
@@ -5543,6 +5548,60 @@ class _SalePanel(QWidget):
         it = ItemDAO.get_by_id(item_id)
         return is_schedule_nrx(it.get("scheduled")) if it else False
 
+    def _selected_doctor_id(self) -> int | None:
+        combo = getattr(self, "doctor_combo", None)
+        if combo is None:
+            return None
+        text = combo.currentText().strip()
+        if not text or text.upper() in ("-- NONE --", "NONE", "-- SELECT --"):
+            return None
+        idx = combo.currentIndex()
+        if idx >= 0 and combo.itemText(idx).strip().casefold() == text.casefold():
+            return combo.itemData(idx)
+        matched = combo.findText(text, Qt.MatchFixedString)
+        if matched >= 0:
+            return combo.itemData(matched)
+        name_matches = [
+            combo.itemData(i)
+            for i in range(combo.count())
+            if combo.itemData(i) is not None
+            and combo.itemText(i).split(" - ", 1)[0].strip().casefold() == text.casefold()
+        ]
+        if len(name_matches) == 1:
+            return name_matches[0]
+        return None
+
+    def _focus_schedule_requirement_field(self, field: str) -> None:
+        if field == "doctor":
+            widget = getattr(self, "doctor_combo", None)
+            if widget is not None:
+                if hasattr(widget, "lineEdit") and widget.lineEdit():
+                    widget.lineEdit().setFocus()
+                else:
+                    widget.setFocus()
+            return
+        widget = getattr(self, "patient_name_edit", None)
+        if widget is not None:
+            target = widget.lineEdit() if hasattr(widget, "lineEdit") and widget.lineEdit() else widget
+            target.setFocus()
+            if hasattr(target, "selectAll") and hasattr(target, "text") and target.text():
+                target.selectAll()
+
+    def _validate_h1_nrx_requirements(self) -> bool:
+        pat_name = self.patient_name_edit.text() if hasattr(self, "patient_name_edit") else ""
+        cid = self.customer_combo.currentData() if hasattr(self, "customer_combo") else None
+        did = self._selected_doctor_id()
+        try:
+            validate_h1_nrx_sale_requirements(
+                self._item_rows, cid, pat_name, did
+            )
+        except H1NrxValidationError as exc:
+            self._focus_schedule_requirement_field(exc.field)
+            QMessageBox.warning(self, "Validation", str(exc))
+            self._focus_schedule_requirement_field(exc.field)
+            return False
+        return True
+
     def _delete_item(self, idx: int):
         self._commit_table_edits()
         if 0 <= idx < len(self._item_rows):
@@ -6341,6 +6400,10 @@ class _SalePanel(QWidget):
             idx = self.doctor_combo.findData(did)
             if idx >= 0:
                 self.doctor_combo.setCurrentIndex(idx)
+        else:
+            idx_none = self.doctor_combo.findData(None)
+            if idx_none >= 0:
+                self.doctor_combo.setCurrentIndex(idx_none)
 
         items = SalesDAO.get_invoice_items(inv["id"])
         items_by_id = getattr(getattr(self, "_entry_bar", None), "_items_by_id", {})
@@ -6645,31 +6708,14 @@ class _SalePanel(QWidget):
         if not self._validate_sale_items():
             return False
 
-        # Patient name validation: only required on final save (inside review popup)
-        # AND only when the bill contains Schedule H1 or NRX medicines!
+        # Patient & Doctor validation: required on final save (inside review popup)
+        # when the bill contains Schedule H1 or NRX medicines!
         # When only non-H1 / non-NRX medicines are in the bill, saving without name (WALKIN) is permitted.
         if check_patient is None:
             check_patient = bool(self._in_review_popup)
 
-        if check_patient and self._has_scheduled_h1_or_nrx_items():
-            pat_name = self.patient_name_edit.text().strip() if hasattr(self, "patient_name_edit") else ""
-            if not pat_name:
-                if hasattr(self, "patient_name_edit"):
-                    if hasattr(self.patient_name_edit, "lineEdit") and self.patient_name_edit.lineEdit():
-                        self.patient_name_edit.lineEdit().setFocus()
-                    else:
-                        self.patient_name_edit.setFocus()
-                QMessageBox.warning(self, "Validation", "Patient name is required before saving.")
-                return False
-
-            if is_walkin_name(pat_name):
-                if hasattr(self, "patient_name_edit"):
-                    if hasattr(self.patient_name_edit, "lineEdit") and self.patient_name_edit.lineEdit():
-                        self.patient_name_edit.lineEdit().setFocus()
-                    else:
-                        self.patient_name_edit.setFocus()
-                QMessageBox.warning(self, "Validation", "Patient name cannot be WALKIN. Name is required.")
-                return False
+        if check_patient and not self._validate_h1_nrx_requirements():
+            return False
 
         sale_time = self.sale_time_edit.text().strip()
         time_valid = False
@@ -6756,26 +6802,15 @@ class _SalePanel(QWidget):
             sale_date = self.sale_date.date().toString("yyyy-MM-dd")
             sale_time = self.sale_time_edit.text().strip()
             sale_type = resolved_sale_type
-            pat_text = self.patient_name_edit.text().strip() if hasattr(self, "patient_name_edit") else ""
-            # Patient name is required only when the bill contains Schedule H1 or NRX medicines
-            if self._has_scheduled_h1_or_nrx_items() and (not pat_text or is_walkin_name(pat_text)):
-                if hasattr(self, "patient_name_edit"):
-                    if hasattr(self.patient_name_edit, "lineEdit") and self.patient_name_edit.lineEdit():
-                        self.patient_name_edit.lineEdit().setFocus()
-                    else:
-                        self.patient_name_edit.setFocus()
+            if not self._validate_h1_nrx_requirements():
                 self._commit_locked = False
-                QMessageBox.warning(
-                    self, "Validation",
-                    "Patient name cannot be WALKIN. Name is required."
-                    if pat_text else "Patient name is required before saving."
-                )
                 return
 
+            pat_text = self.patient_name_edit.text().strip() if hasattr(self, "patient_name_edit") else ""
             patient_was_walkin = is_walkin_name(pat_text)
             patient_name = pat_text if pat_text else "WALKIN"
             cid = self.customer_combo.currentData()
-            did = self.doctor_combo.currentData()
+            did = self._selected_doctor_id()
             if cid is None:
                 cid = CustomerDAO.get_or_create_walkin()
 
@@ -6897,7 +6932,7 @@ class _SalePanel(QWidget):
             "patient_name": self.patient_name_edit.text(),
             "address": self.address_edit.text() if hasattr(self, "address_edit") else "",
             "mobile": self.mobile_edit.get_digits() if hasattr(self, "mobile_edit") else "",
-            "doctor_id": self.doctor_combo.currentData(),
+            "doctor_id": self._selected_doctor_id(),
             "bill_discount": self.bill_disc_edit.text(),
             "paid_amount": self.paid_edit.text(),
             "cash_amount": self.cash_edit.text(),

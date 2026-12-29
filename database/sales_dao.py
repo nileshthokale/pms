@@ -35,6 +35,195 @@ def is_walkin_name(name: object) -> bool:
     return is_walkin_customer_name(name)
 
 
+def is_schedule_h1(scheduled_val: object) -> bool:
+    """Return True if classification represents Schedule H1 (e.g. '2' or 'H1')."""
+    if not scheduled_val:
+        return False
+    s = str(scheduled_val).strip().upper()
+    return s in ("2", "H1", "H-1") or "H1" in s or "H-1" in s
+
+
+def is_schedule_nrx(scheduled_val: object) -> bool:
+    """Return True if classification represents NRX (e.g. '4' or 'NRX')."""
+    if not scheduled_val:
+        return False
+    s = str(scheduled_val).strip().upper()
+    return s in ("4", "NRX", "N-RX") or "NRX" in s or "N-RX" in s
+
+
+def is_schedule_h1_or_nrx(scheduled_val: object) -> bool:
+    """Return True if classification represents Schedule H1 or NRX."""
+    return is_schedule_h1(scheduled_val) or is_schedule_nrx(scheduled_val)
+
+
+class H1NrxValidationError(ValueError):
+    """Raised when a Schedule H1/NRX sale lacks a valid patient name or doctor."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str,
+        drug_names: list[str] | None = None,
+        schedule_types: list[str] | None = None,
+    ):
+        super().__init__(message)
+        self.field = field
+        self.drug_names = list(drug_names or [])
+        self.schedule_types = list(schedule_types or [])
+
+
+def _is_empty_doctor(doctor_id: object) -> bool:
+    if doctor_id is None or isinstance(doctor_id, bool):
+        return True
+    if isinstance(doctor_id, (int, float)):
+        return int(doctor_id) <= 0
+    s = str(doctor_id).strip()
+    if not s:
+        return True
+    if s.isdigit():
+        return int(s) <= 0
+    return False
+
+
+def _extract_item_field(item: object, key: str, default: object = None) -> object:
+    if isinstance(item, dict):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def _schedule_label(scheduled_val: object) -> str:
+    h1 = is_schedule_h1(scheduled_val)
+    nrx = is_schedule_nrx(scheduled_val)
+    if h1 and nrx:
+        return "H1/NRX"
+    if h1:
+        return "H1"
+    if nrx:
+        return "NRX"
+    return ""
+
+
+def validate_h1_nrx_sale_requirements(
+    items: list[dict] | list[object] | None,
+    customer_id: int | None,
+    patient_name: object,
+    doctor_id: int | None,
+    *,
+    cur: sqlite3.Cursor | None = None,
+) -> None:
+    """Validate statutory patient & doctor rules for Schedule H1/NRX sales.
+
+    If ANY bill item has Schedule H1 or NRX:
+    - Patient Name must not be empty, whitespace, or WALKIN (via ``is_walkin_name``).
+    - Doctor selection must not be empty (``None`` / unselected).
+
+    Raises :class:`H1NrxValidationError` (a ``ValueError`` subclass with
+    ``field='patient'`` or ``field='doctor'``) when a requirement is missing.
+    """
+    del customer_id  # Patient Name itself is mandatory regardless of customer account
+    if not items:
+        return
+
+    item_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for itm in items:
+        raw_id = _extract_item_field(itm, "item_id")
+        if raw_id is not None:
+            try:
+                iid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if iid > 0 and iid not in seen_ids:
+                seen_ids.add(iid)
+                item_ids.append(iid)
+
+    db_items: dict[int, dict] = {}
+    if item_ids:
+        own_conn = None
+        cursor = cur
+        if cursor is None:
+            own_conn = get_connection()
+            cursor = own_conn.cursor()
+        try:
+            for start in range(0, len(item_ids), 500):
+                chunk = item_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = cursor.execute(
+                    f"SELECT id, item_name, scheduled FROM items WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    db_items[int(row["id"])] = {
+                        "item_name": row["item_name"],
+                        "scheduled": row["scheduled"],
+                    }
+        finally:
+            if own_conn is not None:
+                own_conn.close()
+
+    flagged_drugs: list[tuple[str, str]] = []
+    seen_drugs: set[tuple[str, str]] = set()
+    for itm in items:
+        raw_id = _extract_item_field(itm, "item_id")
+        try:
+            iid = int(raw_id) if raw_id is not None else None
+        except (TypeError, ValueError):
+            iid = None
+        db_row = db_items.get(iid) if iid is not None else None
+
+        raw_sched = _extract_item_field(itm, "scheduled", "")
+        raw_name = str(_extract_item_field(itm, "item_name", "") or "").strip()
+
+        if db_row is not None:
+            sched = db_row.get("scheduled", "")
+            name = raw_name or str(db_row.get("item_name") or "").strip() or f"Item #{iid}"
+        else:
+            sched = raw_sched
+            name = raw_name or (f"Item #{iid}" if iid is not None else "Unknown Drug")
+
+        label = _schedule_label(sched)
+        if label:
+            key = (name.upper(), label)
+            if key not in seen_drugs:
+                seen_drugs.add(key)
+                flagged_drugs.append((name, label))
+
+    if not flagged_drugs:
+        return
+
+    drug_names = [nm for nm, _lbl in flagged_drugs]
+    schedule_types = list(dict.fromkeys(lbl for _nm, lbl in flagged_drugs))
+    drugs_desc = ", ".join(f"{nm} ({lbl})" for nm, lbl in flagged_drugs)
+
+    pat_text = "" if patient_name is None else str(patient_name)
+    pat_stripped = pat_text.strip()
+    if not pat_stripped:
+        raise H1NrxValidationError(
+            f"Patient name is required before saving. "
+            f"Patient Name cannot be empty or WALKIN for Schedule H1/NRX drug(s): {drugs_desc}.",
+            field="patient",
+            drug_names=drug_names,
+            schedule_types=schedule_types,
+        )
+    if is_walkin_name(pat_stripped):
+        raise H1NrxValidationError(
+            f"Patient name cannot be WALKIN. Name is required. "
+            f"Patient Name cannot be empty or WALKIN for Schedule H1/NRX drug(s): {drugs_desc}.",
+            field="patient",
+            drug_names=drug_names,
+            schedule_types=schedule_types,
+        )
+    if _is_empty_doctor(doctor_id):
+        raise H1NrxValidationError(
+            f"Doctor selection is compulsory for Schedule H1/NRX drug(s): {drugs_desc}. "
+            f"Please select a Doctor before saving.",
+            field="doctor",
+            drug_names=drug_names,
+            schedule_types=schedule_types,
+        )
+
+
 def _extract_bill_seq(
     cur: sqlite3.Cursor, bill_no: str, transaction_date: str | None = None
 ) -> tuple[str, int, int] | None:
@@ -661,7 +850,8 @@ class SalesDAO:
                        cash_amount: float | None = None,
                        upi_amount: float | None = None,
                        card_amount: float | None = None,
-                       credit_amount: float | None = None) -> int:
+                       credit_amount: float | None = None,
+                       enforce_schedule_rules: bool = True) -> int:
         """Insert sales invoice + items + stock deduction in a single transaction.
 
         Each dict in *items* must contain:
@@ -669,6 +859,7 @@ class SalesDAO:
         mrp, sale_qty, discount_amount, amount.
         Returns the new invoice id.
         """
+        raw_patient_name = patient_name
         patient_was_walkin = is_walkin_name(patient_name)
         pat = (patient_name or "").strip()
         patient_name = pat if pat else "WALKIN"
@@ -707,6 +898,11 @@ class SalesDAO:
                 igst_amount=igst_amount,
                 total_gst_amount=total_gst_amount,
             )
+
+            if enforce_schedule_rules:
+                validate_h1_nrx_sale_requirements(
+                    items, customer_id, raw_patient_name, doctor_id, cur=cur
+                )
 
             split_amounts, resolved_paid, resolved_sale_type = resolve_invoice_split(
                 sale_type=sale_type,
@@ -855,7 +1051,8 @@ class SalesDAO:
                        card_amount: float | None = None,
                        credit_amount: float | None = None,
                        reason: str = "",
-                       actor: dict | None = None) -> str:
+                       actor: dict | None = None,
+                       enforce_schedule_rules: bool = True) -> str:
         """Update sale header/items, adjust stock, and repost accounting.
 
         Bill-number transitions:
@@ -881,6 +1078,7 @@ class SalesDAO:
         """
         from database import financial_year as _fy
 
+        raw_patient_name = patient_name
         pat = (patient_name or "").strip()
         new_is_walkin = is_walkin_name(pat)
         patient_name = pat if pat else "WALKIN"
@@ -935,6 +1133,11 @@ class SalesDAO:
                 igst_amount=igst_amount,
                 total_gst_amount=total_gst_amount,
             )
+
+            if enforce_schedule_rules:
+                validate_h1_nrx_sale_requirements(
+                    items, customer_id, raw_patient_name, doctor_id, cur=cur
+                )
 
             split_amounts, resolved_paid, resolved_sale_type = resolve_invoice_split(
                 sale_type=sale_type,

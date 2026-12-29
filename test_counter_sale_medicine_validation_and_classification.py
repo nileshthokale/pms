@@ -27,6 +27,7 @@ from database.account_roles import ensure_system_ledgers
 from database.company_dao import CompanyDAO
 from database.connection import get_connection, init_database
 from database.customer_dao import CustomerDAO
+from database.doctor_dao import DoctorDAO
 from database.item_dao import ItemDAO
 from database.purchase_dao import PurchaseDAO
 from database.sales_dao import SalesDAO
@@ -658,8 +659,11 @@ class TestCounterSaleMedicineValidationAndClassification(unittest.TestCase):
         self.assertFalse(valid)
         self.assertTrue(any("Patient name cannot be WALKIN. Name is required." in msg for _, msg in self.warning_calls))
 
-        # 3. Valid name succeeds
+        # 3. Valid name + doctor succeeds
         self.warning_calls.clear()
+        doc_id = DoctorDAO.insert("DR. TEST NRX")
+        panel.doctor_combo.addItem("DR. TEST NRX", doc_id)
+        panel.doctor_combo.setCurrentIndex(panel.doctor_combo.findData(doc_id))
         panel.patient_name_edit.setText("Patient NRX")
         valid = panel._validate_for_commit()
         self.assertTrue(valid)
@@ -689,8 +693,11 @@ class TestCounterSaleMedicineValidationAndClassification(unittest.TestCase):
         self.assertFalse(dlg._panel.was_saved)
         self.assertTrue(any("Patient name is required before saving." in msg for _, msg in self.warning_calls))
 
-        # In review dialog, enter name and save succeeds
+        # In review dialog, enter name and select doctor -> save succeeds
         self.warning_calls.clear()
+        doc_id = DoctorDAO.insert("DR. TEST H1")
+        dlg._panel.doctor_combo.addItem("DR. TEST H1", doc_id)
+        dlg._panel.doctor_combo.setCurrentIndex(dlg._panel.doctor_combo.findData(doc_id))
         dlg._panel.patient_name_edit.setText("Valid Patient")
         dlg._on_final_save()
         _app.processEvents()
