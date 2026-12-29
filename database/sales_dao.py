@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -17,6 +18,109 @@ from database.tax_structures import (
 
 def _r2(val: Decimal) -> Decimal:
     return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+_SEQ_HWM_PREFIX = "sales_bill_seq_hwm:"
+_FY_BILL_RE = re.compile(r"^(\d{4}-\d{4}-)(\d+)(?:#.*)?$")
+_CS_BILL_RE = re.compile(r"^(CS-)(\d+)$")
+
+
+def is_walkin_name(name: object) -> bool:
+    """Return True if the name is empty or represents WALKIN / walk-in customer."""
+    if not name:
+        return True
+    s = str(name).strip().upper()
+    if not s:
+        return True
+    cleaned = s.replace("-", "").replace(" ", "").replace("_", "")
+    return cleaned in ("WALKIN", "WALKINCUSTOMER") or s in (
+        "WALKIN",
+        "WALK-IN",
+        "WALK IN",
+        "WALKIN CUSTOMER",
+    )
+
+
+def _extract_bill_seq(
+    cur: sqlite3.Cursor, bill_no: str, transaction_date: str | None = None
+) -> tuple[str, int, int] | None:
+    """Return ``(prefix, seq_num, width)`` for a sequential bill number, or None."""
+    val = str(bill_no or "").strip()
+    if not val:
+        return None
+    try:
+        from database import financial_year
+
+        fy_name = financial_year.resolve_fy_name(cur, transaction_date=transaction_date)
+    except Exception:
+        fy_name = ""
+    if fy_name:
+        prefix = f"{fy_name}-"
+        if val.startswith(prefix):
+            suffix = val[len(prefix) :]
+            if "#" in suffix:
+                suffix = suffix.split("#", 1)[0].strip()
+            if suffix.isdigit():
+                return prefix, int(suffix), 3
+    m = _FY_BILL_RE.match(val)
+    if m:
+        return m.group(1), int(m.group(2)), 3
+    m = _CS_BILL_RE.match(val)
+    if m:
+        return m.group(1), int(m.group(2)), 4
+    return None
+
+
+def _get_seq_hwm(cur: sqlite3.Cursor, prefix: str) -> int:
+    """Return the highest previously issued (and cleared) sequence number for *prefix*."""
+    try:
+        row = cur.execute(
+            "SELECT value FROM app_settings WHERE key = ?",
+            (f"{_SEQ_HWM_PREFIX}{prefix}",),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return 0
+        raise
+    if not row:
+        return 0
+    raw = str(row[0] or "").strip()
+    return int(raw) if raw.isdigit() else 0
+
+
+def _record_seq_hwm(
+    cur: sqlite3.Cursor, bill_no: str, transaction_date: str | None = None
+) -> None:
+    """Persist a high-water mark so a cleared bill number is never reused."""
+    parsed = _extract_bill_seq(cur, bill_no, transaction_date=transaction_date)
+    if parsed is None:
+        return
+    prefix, seq_num, _width = parsed
+    if seq_num <= _get_seq_hwm(cur, prefix):
+        return
+    key = f"{_SEQ_HWM_PREFIX}{prefix}"
+    sql = """
+        INSERT INTO app_settings (key, value, updated_at)
+        VALUES (?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = CURRENT_TIMESTAMP
+    """
+    try:
+        cur.execute(sql, (key, str(seq_num)))
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key         TEXT PRIMARY KEY,
+                value       TEXT DEFAULT '',
+                updated_at  TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cur.execute(sql, (key, str(seq_num)))
 
 
 def _resolve_sale_inter_state(cur: sqlite3.Cursor, customer_id: int | None) -> bool:
@@ -261,22 +365,47 @@ class SalesDAO:
 
             fy_name = financial_year.resolve_fy_name(cur, transaction_date=transaction_date)
             if fy_name:
-                return financial_year.next_fy_sequence_number(
+                prefix = f"{fy_name}-"
+                width = 3
+                candidate = financial_year.next_fy_sequence_number(
                     cur,
                     "sales_invoices",
                     "bill_no",
-                    f"{fy_name}-",
-                    width=3,
+                    prefix,
+                    width=width,
                     allow_collision_suffix=True,
                 )
-            # Isolated fallback only when no active financial year is configured
-            return financial_year.next_fy_sequence_number(
-                cur,
-                "sales_invoices",
-                "bill_no",
-                "CS-",
-                width=4,
-            )
+            else:
+                # Isolated fallback only when no active financial year is configured
+                prefix = "CS-"
+                width = 4
+                candidate = financial_year.next_fy_sequence_number(
+                    cur,
+                    "sales_invoices",
+                    "bill_no",
+                    prefix,
+                    width=width,
+                )
+
+            hwm = _get_seq_hwm(cur, prefix)
+            if hwm > 0:
+                suffix = candidate[len(prefix) :] if candidate.startswith(prefix) else ""
+                cand_num = int(suffix) if suffix.isdigit() else 0
+                if hwm >= cand_num:
+                    next_num = hwm + 1
+                    candidate = f"{prefix}{next_num:0{width}d}"
+                    guard = 0
+                    while guard < 10000:
+                        exists = cur.execute(
+                            "SELECT 1 FROM sales_invoices WHERE bill_no = ? LIMIT 1",
+                            (candidate,),
+                        ).fetchone()
+                        if exists is None:
+                            break
+                        next_num += 1
+                        candidate = f"{prefix}{next_num:0{width}d}"
+                        guard += 1
+            return candidate
         finally:
             if should_close:
                 cur.connection.close()
@@ -542,7 +671,7 @@ class SalesDAO:
         mrp, sale_qty, discount_amount, amount.
         Returns the new invoice id.
         """
-        patient_was_empty = not (patient_name or "").strip()
+        patient_was_walkin = is_walkin_name(patient_name)
         pat = (patient_name or "").strip()
         patient_name = pat if pat else "WALKIN"
 
@@ -553,7 +682,7 @@ class SalesDAO:
         from database import financial_year as _fy
 
         raw_bno = None if bill_no is None else str(bill_no).strip()
-        explicit_blank = (raw_bno == "") or (bill_no is None and patient_was_empty)
+        explicit_blank = (raw_bno == "") or (bill_no is None and patient_was_walkin)
 
         conn = get_connection()
         try:
@@ -706,31 +835,64 @@ class SalesDAO:
                        cgst_amount: float | None = None,
                        sgst_amount: float | None = None,
                        igst_amount: float | None = None,
-                       total_gst_amount: float | None = None) -> None:
+                       total_gst_amount: float | None = None) -> str:
         """Update sale header/items, adjust stock, and repost accounting.
+
+        Bill-number transitions:
+            * Walk-in (blank bill_no) edited to a named patient -> assigns the
+              next sequential bill number atomically inside the transaction.
+            * Named bill edited back to walk-in (empty / WALKIN) -> clears
+              ``bill_no`` to ``""`` and records a sequence high-water mark so
+              the cleared number is never reused.
+            * Named bill edited to the same or another real name -> keeps its
+              existing ``bill_no`` unchanged.
 
         Runs in ONE transaction:
             1. Reverse the previous accounting posting (no-op if the
                sale was never posted).
             2. Reverse the previous stock deduction.
             3. Replace the item rows.
-            4. Update the header.
+            4. Update the header (including any bill_no transition).
             5. Insert new items and deduct stock (same checks as
                insert_invoice).
             6. Post the updated accounting effect.
         Any failure rolls back everything (sale, stock, accounting).
+        Returns the final stored ``bill_no``.
         """
+        from database import financial_year as _fy
+
         pat = (patient_name or "").strip()
+        new_is_walkin = is_walkin_name(pat)
         patient_name = pat if pat else "WALKIN"
-        # Existing invoices keep the bill number they were saved with.  A
-        # blank number stays blank (editing must never invent a number for an
-        # unnamed sale), and genuine historical numbers are preserved.
-        bill_no = (bill_no or "").strip()
+        passed_bno = (bill_no or "").strip()
 
         conn = get_connection()
         try:
             cur = conn.cursor()
-            cur.execute("BEGIN")
+            cur.execute("BEGIN IMMEDIATE")
+
+            old_row = cur.execute(
+                "SELECT bill_no, sale_date FROM sales_invoices WHERE id = ?",
+                (invoice_id,),
+            ).fetchone()
+            old_bill_no = str(old_row["bill_no"] or "").strip() if old_row else ""
+            old_sale_date = str(old_row["sale_date"] or "").strip() if old_row else sale_date
+
+            needs_generate = False
+            if new_is_walkin:
+                final_bill_no = ""
+                if old_bill_no:
+                    _record_seq_hwm(cur, old_bill_no, transaction_date=old_sale_date)
+            elif not old_bill_no:
+                if passed_bno:
+                    final_bill_no = passed_bno
+                else:
+                    final_bill_no = SalesDAO.generate_next_bill_no(
+                        cur=cur, transaction_date=sale_date
+                    )
+                    needs_generate = True
+            else:
+                final_bill_no = passed_bno or old_bill_no
 
             inter_state = _resolve_sale_inter_state(cur, customer_id)
             prepared_items, (
@@ -775,30 +937,48 @@ class SalesDAO:
                 (invoice_id,),
             )
 
-            # Update header
-            cur.execute(
-                """
-                UPDATE sales_invoices SET
-                    bill_no = ?, sale_date = ?, sale_time = ?, sale_type = ?,
-                    customer_id = ?, patient_name = ?, doctor_id = ?,
-                    discount = ?, paid_amount = ?, total_amount = ?,
-                    round_off = ?, cn_amount = ?, dr_amount = ?,
-                    net_amount = ?, remarks = ?,
-                    taxable_amount = ?, cgst_amount = ?, sgst_amount = ?,
-                    igst_amount = ?, total_gst_amount = ?
-                WHERE id = ?
-                """,
-                (
-                    bill_no, sale_date, sale_time, sale_type,
-                    customer_id, patient_name, doctor_id,
-                    discount, paid_amount, total_amount, round_off,
-                    cn_amount, dr_amount,
-                    net_amount, remarks,
-                    hdr_taxable, hdr_cgst, hdr_sgst,
-                    hdr_igst, hdr_total_gst,
-                    invoice_id,
-                ),
-            )
+            # Update header (retry with regenerated number if concurrently claimed)
+            max_attempts = 5 if needs_generate else 1
+            for attempt in range(max_attempts):
+                if attempt > 0:
+                    final_bill_no = SalesDAO.generate_next_bill_no(
+                        cur=cur, transaction_date=sale_date
+                    )
+                try:
+                    cur.execute(
+                        """
+                        UPDATE sales_invoices SET
+                            bill_no = ?, sale_date = ?, sale_time = ?, sale_type = ?,
+                            customer_id = ?, patient_name = ?, doctor_id = ?,
+                            discount = ?, paid_amount = ?, total_amount = ?,
+                            round_off = ?, cn_amount = ?, dr_amount = ?,
+                            net_amount = ?, remarks = ?,
+                            taxable_amount = ?, cgst_amount = ?, sgst_amount = ?,
+                            igst_amount = ?, total_gst_amount = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            final_bill_no, sale_date, sale_time, sale_type,
+                            customer_id, patient_name, doctor_id,
+                            discount, paid_amount, total_amount, round_off,
+                            cn_amount, dr_amount,
+                            net_amount, remarks,
+                            hdr_taxable, hdr_cgst, hdr_sgst,
+                            hdr_igst, hdr_total_gst,
+                            invoice_id,
+                        ),
+                    )
+                    break
+                except sqlite3.IntegrityError as exc:
+                    if (
+                        needs_generate
+                        and _fy.is_number_column_integrity_error(
+                            exc, "bill_no", index_name="ux_sales_invoices_bill_no_nonblank"
+                        )
+                        and attempt + 1 < max_attempts
+                    ):
+                        continue
+                    raise
 
             # Reverse and re-apply credit note settlements
             from database.credit_note_dao import CreditNoteDAO
@@ -860,6 +1040,7 @@ class SalesDAO:
             posting_engine.post_counter_sale(invoice_id, cur=cur)
 
             conn.commit()
+            return final_bill_no
         except Exception:
             conn.rollback()
             raise
