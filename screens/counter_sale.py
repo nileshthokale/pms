@@ -47,7 +47,7 @@ from PySide6.QtGui import QColor, QFontMetrics, QPalette, QStandardItem, QStanda
 from database.customer_dao import CustomerDAO, PatientOption
 from database.doctor_dao import DoctorDAO
 from database.item_dao import ItemDAO, is_item_tax_empty
-from database.sales_dao import SalesDAO
+from database.sales_dao import SalesDAO, is_walkin_name
 from database.settings_dao import SettingsDAO
 from database.tax_structures import (
     compute_gst_split,
@@ -1992,16 +1992,6 @@ def is_schedule_h1_or_nrx(scheduled_val: object) -> bool:
     """Return True if classification represents Schedule H1 or NRX."""
     return is_schedule_h1(scheduled_val) or is_schedule_nrx(scheduled_val)
 
-
-def is_walkin_name(name: object) -> bool:
-    """Return True if the name is empty or represents WALKIN / walk-in customer."""
-    if not name:
-        return True
-    s = str(name).strip().upper()
-    if not s:
-        return True
-    cleaned = s.replace("-", "").replace(" ", "").replace("_", "")
-    return cleaned in ("WALKIN", "WALKINCUSTOMER") or s in ("WALKIN", "WALK-IN", "WALK IN", "WALKIN CUSTOMER")
 
 class _BillItemRow:
     """One line item in the current bill."""
@@ -4764,7 +4754,8 @@ class _SalePanel(QWidget):
 
         full_bno = getattr(self, "_full_bill_no", None)
         if full_bno and getattr(self, "_invoice", None) is not None:
-            disp = _display_bill_no(full_bno, patient_name=text)
+            disp_pat = "" if is_walkin_name(text) else text
+            disp = _display_bill_no(full_bno, patient_name=disp_pat)
             self.bill_no_edit.blockSignals(True)
             self.bill_no_edit.setText(disp)
             self.bill_no_edit.blockSignals(False)
@@ -6432,7 +6423,7 @@ class _SalePanel(QWidget):
                 )
                 return
 
-            patient_was_empty = not pat_text
+            patient_was_walkin = is_walkin_name(pat_text)
             patient_name = pat_text if pat_text else "WALKIN"
             cid = self.customer_combo.currentData()
             did = self.doctor_combo.currentData()
@@ -6440,12 +6431,19 @@ class _SalePanel(QWidget):
                 cid = CustomerDAO.get_or_create_walkin()
 
             if self._invoice:
-                bill_no = getattr(self, "_full_bill_no", None)
-                if not bill_no:
-                    bill_no = (self._invoice.get("bill_no") or "").strip()
-                bill_no = str(bill_no).strip()
-            elif patient_was_empty:
-                # An unnamed sale without H1/NRX keeps a blank Bill No
+                if patient_was_walkin:
+                    # Named bill reverted to WALKIN clears its bill_no in DAO
+                    # and records a high-water mark so the number is not reused.
+                    bill_no = ""
+                else:
+                    bill_no = (
+                        getattr(self, "_full_bill_no", None)
+                        or self._invoice.get("bill_no")
+                        or ""
+                    )
+                    bill_no = str(bill_no).strip()
+            elif patient_was_walkin:
+                # An unnamed / WALKIN sale without H1/NRX keeps a blank Bill No
                 bill_no = ""
             else:
                 raw_cand = getattr(self, "_full_bill_no", None) or SalesDAO.generate_next_bill_no()
@@ -6463,9 +6461,10 @@ class _SalePanel(QWidget):
             items_data = [r.to_dict() for r in self._item_rows]
 
             if self._invoice:
-                # Edit: update in place — stock is adjusted and the
-                # accounting posting is reversed + re-posted atomically.
-                SalesDAO.update_invoice(
+                # Edit: update in place — stock is adjusted, bill_no transitions
+                # atomically (blank->named assigns next sequence, named->walkin
+                # clears to ""), and accounting is reversed + re-posted atomically.
+                assigned_bno = SalesDAO.update_invoice(
                     invoice_id=self._invoice["id"],
                     bill_no=bill_no, sale_date=sale_date,
                     sale_time=sale_time, sale_type=sale_type,
@@ -6476,6 +6475,18 @@ class _SalePanel(QWidget):
                     remarks=remarks, items=items_data,
                     cn_amount=cn_amount, dr_amount=dr_amount,
                     settlements=settlements,
+                )
+                self._full_bill_no = assigned_bno or ""
+                self._invoice["bill_no"] = assigned_bno or ""
+                disp_bno = _display_bill_no(
+                    assigned_bno or "",
+                    patient_name="" if patient_was_walkin else patient_name,
+                )
+                self.bill_no_edit.blockSignals(True)
+                self.bill_no_edit.setText(disp_bno)
+                self.bill_no_edit.blockSignals(False)
+                self.bill_no_edit.setToolTip(
+                    f"Full Bill No: {assigned_bno}" if disp_bno and assigned_bno else ""
                 )
             else:
                 SalesDAO.insert_invoice(

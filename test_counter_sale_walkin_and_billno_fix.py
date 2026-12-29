@@ -304,7 +304,7 @@ class TestCounterSaleWalkinAndBillNoFix(unittest.TestCase):
         page.close()
 
     def test_07_bill_number_stability_on_reopen_and_edit(self):
-        """Reopening and editing an existing bill preserves its Bill No stably."""
+        """Editing a named bill keeps its Bill No; clearing name clears Bill No without reusing it."""
         # Insert a bill directly
         today = datetime.now().strftime("%Y-%m-%d")
         bno = SalesDAO.generate_next_bill_no()
@@ -347,8 +347,24 @@ class TestCounterSaleWalkinAndBillNoFix(unittest.TestCase):
         expected_disp = format_document_number(bno)
         self.assertEqual(page._sale_panel.bill_no_edit.text(), expected_disp)
 
-        # Clearing the name hides the legacy number while editing; the stored
-        # number itself is never rewritten.
+        # Updating a named bill to another real name keeps the stored Bill No.
+        page._sale_panel.patient_name_edit.setText("Renamed Patient")
+        _app.processEvents()
+        page._sale_panel._commit_sale()
+        _app.processEvents()
+
+        conn = get_connection()
+        try:
+            renamed = conn.execute("SELECT bill_no, patient_name FROM sales_invoices WHERE id = ?", (inv_id,)).fetchone()
+            self.assertEqual(renamed["bill_no"], bno, "Stored Bill No must remain unchanged when still named")
+            self.assertEqual(renamed["patient_name"], "Renamed Patient")
+        finally:
+            conn.close()
+
+        # Reopen and clear the name back to WALKIN: bill_no clears to "" and
+        # the cleared number is not reused by the next named bill.
+        page._sale_panel.load_invoice(SalesDAO.get_by_id(inv_id))
+        _app.processEvents()
         page._sale_panel.patient_name_edit.setText("")
         _app.processEvents()
         self.assertEqual(page._sale_panel.bill_no_edit.text(), "")
@@ -357,18 +373,18 @@ class TestCounterSaleWalkinAndBillNoFix(unittest.TestCase):
         _app.processEvents()
         self.assertEqual(page._sale_panel.bill_no_edit.text(), "")
 
-        # Save the edited bill: the stored number is preserved unchanged and
-        # the cleared patient is stored as WALKIN.
         page._sale_panel._commit_sale()
         _app.processEvents()
 
         conn = get_connection()
         try:
             updated = conn.execute("SELECT bill_no, patient_name FROM sales_invoices WHERE id = ?", (inv_id,)).fetchone()
-            self.assertEqual(updated["bill_no"], bno, "Stored Bill No must remain unchanged after edit")
+            self.assertEqual(updated["bill_no"], "", "Clearing patient name back to WALKIN must clear Bill No")
             self.assertEqual(updated["patient_name"], "WALKIN", "Cleared patient must become WALKIN")
         finally:
             conn.close()
+
+        self.assertNotEqual(SalesDAO.generate_next_bill_no(), bno, "Cleared Bill No must not be reused")
 
         page.close()
 
