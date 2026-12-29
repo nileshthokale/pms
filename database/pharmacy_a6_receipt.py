@@ -436,8 +436,12 @@ def build_layout(record: dict[str, Any], items: list[dict[str, Any]],
                                           content_w, text, size, bold, align)],
                      height_mm=line_height_mm(size))
 
+    from database.settings_dao import is_composition_sale_record
+
     profile_data = store_profile()
-    title = _text(record.get("document_title") or record.get("title") or "Sales Bill")
+    is_comp = is_composition_sale_record(record)
+    raw_title = _text(record.get("document_title") or record.get("title") or "Sales Bill")
+    title = "Bill of Supply" if is_comp and raw_title in {"Sales Bill", "Counter Sale Bill", "Bill of Supply"} else raw_title
 
     # ── Header: pharmacy name + address, exactly as stored ──
     # Nothing is invented: when no store profile is configured the receipt
@@ -452,6 +456,8 @@ def build_layout(record: dict[str, Any], items: list[dict[str, Any]],
                 emit(line_block(address_line, SUBTITLE_PT, align="center", kind="header"))
     emit(line_block(title, TITLE_PT if not profile_data.get("name") else SUBTITLE_PT,
                     bold=True, align="center", kind="header"))
+    if is_comp:
+        emit(line_block("Composition Taxable Person", SUBTITLE_PT, align="center", kind="header"))
 
     # ── Customer block: Name / Doctor on the left, Cash Memo / Date on the right ──
     customer = _text(record.get("patient_name")) or _text(record.get("customer_name"))
@@ -535,7 +541,7 @@ def build_layout(record: dict[str, Any], items: list[dict[str, Any]],
 
     # ── Totals (held back to the final page) ──
     pending_gap = 1.0
-    if record.get("taxable_amount") is not None:
+    if not is_comp and record.get("taxable_amount") is not None:
         taxable_amt = float(record.get("taxable_amount") or 0.0)
         cgst_amt = float(record.get("cgst_amount") or 0.0)
         sgst_amt = float(record.get("sgst_amount") or 0.0)

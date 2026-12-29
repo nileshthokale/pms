@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 
 from database.connection import get_connection
 from database import duplicate_a6_cash_memo as memo_a6
+from database.settings_dao import is_composition_sale_record
 
 # ── Report File Path ──────────────────────────────────────────────────
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -178,8 +179,12 @@ def print_counter_sale_bill(
 ) -> bool:
     """Print Real Counter Sale Bill on A6 Landscape (Canon LBP2900)."""
     pages = paginate_counter_sale_bill(invoice_id)
-    b_type = str(pages[0]["head"].get("sale_type") or "Cash").strip()
-    memo_title = "Credit Memo" if b_type.lower() == "credit" else "Cash Memo"
+    head = pages[0]["head"]
+    if is_composition_sale_record(head):
+        memo_title = "Bill of Supply"
+    else:
+        b_type = str(head.get("sale_type") or "Cash").strip()
+        memo_title = "Credit Memo" if b_type.lower() == "credit" else "Cash Memo"
     return memo_a6.print_a6_cash_memo(
         pages=pages,
         parent=parent,

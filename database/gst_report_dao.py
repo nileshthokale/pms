@@ -122,6 +122,7 @@ class GSTReportDAO:
                     pii.igst_amount                        AS igst_amount,
                     pii.gst_amount                         AS gst_amount,
                     pii.amount                             AS amount,
+                    COALESCE(pi.is_composition, 0)         AS is_composition,
                     pi.bill_discount                       AS bill_discount,
                     pi.gst_amount                          AS bill_gst_amount,
                     pi.net_amount                          AS bill_net_amount
@@ -173,6 +174,8 @@ class GSTReportDAO:
             r["gst_amount"] = _r2(r["gst_amount"])
             r["amount"] = _r2(r["amount"])
             r["hsn_code"] = normalize_hsn_code(r.get("hsn_code", ""))
+            r["is_composition"] = bool(r.get("is_composition"))
+            r["itc_eligible"] = not r["is_composition"]
             rows.append(r)
 
         return {"rows": rows, "summary": GSTReportDAO._summarize(rows)}
@@ -999,12 +1002,17 @@ class GSTReportDAO:
             "igst": _r2(s_sum["total_igst"] - cn_sum["total_igst"]),
             "total_gst": _r2(s_sum["total_gst"] - cn_sum["total_gst"]),
         }
+        eligible_p_taxable = p_sum.get("eligible_taxable", p_sum["total_taxable"])
+        eligible_p_cgst = p_sum.get("eligible_cgst", p_sum["total_cgst"])
+        eligible_p_sgst = p_sum.get("eligible_sgst", p_sum["total_sgst"])
+        eligible_p_igst = p_sum.get("eligible_igst", p_sum["total_igst"])
+        eligible_p_gst = p_sum.get("eligible_gst", p_sum["total_gst"])
         net_input = {
-            "taxable": _r2(p_sum["total_taxable"] - dn_sum["total_taxable"]),
-            "cgst": _r2(p_sum["total_cgst"] - dn_sum["total_cgst"]),
-            "sgst": _r2(p_sum["total_sgst"] - dn_sum["total_sgst"]),
-            "igst": _r2(p_sum["total_igst"] - dn_sum["total_igst"]),
-            "total_gst": _r2(p_sum["total_gst"] - dn_sum["total_gst"]),
+            "taxable": _r2(eligible_p_taxable - dn_sum["total_taxable"]),
+            "cgst": _r2(eligible_p_cgst - dn_sum["total_cgst"]),
+            "sgst": _r2(eligible_p_sgst - dn_sum["total_sgst"]),
+            "igst": _r2(eligible_p_igst - dn_sum["total_igst"]),
+            "total_gst": _r2(eligible_p_gst - dn_sum["total_gst"]),
             "unsplit_gst_amount": _r2(p_sum["unsplit_gst_amount"]),
         }
 
@@ -1025,11 +1033,11 @@ class GSTReportDAO:
             },
             "net_output": net_output,
             "gross_input": {
-                "taxable": p_sum["total_taxable"],
-                "cgst": p_sum["total_cgst"],
-                "sgst": p_sum["total_sgst"],
-                "igst": p_sum["total_igst"],
-                "total_gst": p_sum["total_gst"],
+                "taxable": eligible_p_taxable,
+                "cgst": eligible_p_cgst,
+                "sgst": eligible_p_sgst,
+                "igst": eligible_p_igst,
+                "total_gst": eligible_p_gst,
                 "unsplit_gst_amount": p_sum["unsplit_gst_amount"],
             },
             "less_debit_notes": {
@@ -1071,11 +1079,11 @@ class GSTReportDAO:
             cnr = cn_map.get(rate, {})
             dnr = dn_map.get(rate, {})
 
-            in_tax = _r2((pr.get("taxable_amount") or 0.0) - (dnr.get("taxable_amount") or 0.0))
-            in_c = _r2((pr.get("cgst_amount") or 0.0) - (dnr.get("cgst_amount") or 0.0))
-            in_s = _r2((pr.get("sgst_amount") or 0.0) - (dnr.get("sgst_amount") or 0.0))
-            in_i = _r2((pr.get("igst_amount") or 0.0) - (dnr.get("igst_amount") or 0.0))
-            in_tot = _r2((pr.get("total_gst") or 0.0) - (dnr.get("total_gst") or 0.0))
+            in_tax = _r2((pr.get("eligible_taxable_amount") if "eligible_taxable_amount" in pr else pr.get("taxable_amount") or 0.0) - (dnr.get("taxable_amount") or 0.0))
+            in_c = _r2((pr.get("eligible_cgst_amount") if "eligible_cgst_amount" in pr else pr.get("cgst_amount") or 0.0) - (dnr.get("cgst_amount") or 0.0))
+            in_s = _r2((pr.get("eligible_sgst_amount") if "eligible_sgst_amount" in pr else pr.get("sgst_amount") or 0.0) - (dnr.get("sgst_amount") or 0.0))
+            in_i = _r2((pr.get("eligible_igst_amount") if "eligible_igst_amount" in pr else pr.get("igst_amount") or 0.0) - (dnr.get("igst_amount") or 0.0))
+            in_tot = _r2((pr.get("eligible_total_gst") if "eligible_total_gst" in pr else pr.get("total_gst") or 0.0) - (dnr.get("total_gst") or 0.0))
 
             out_tax = _r2((sr.get("taxable_amount") or 0.0) - (cnr.get("taxable_amount") or 0.0))
             out_c = _r2((sr.get("cgst_amount") or 0.0) - (cnr.get("cgst_amount") or 0.0))
@@ -1810,20 +1818,28 @@ class GSTReportDAO:
         include_standard_slabs: bool = False,
         purchase_mode: bool = False,
     ) -> list[dict]:
+        def _empty_bucket(rate_val: Any) -> dict[str, Any]:
+            return {
+                "gst_percent": rate_val,
+                "taxable_amount": 0.0,
+                "cgst_amount": 0.0,
+                "sgst_amount": 0.0,
+                "igst_amount": 0.0,
+                "gst_amount": 0.0,
+                "total_gst": 0.0,
+                "eligible_taxable_amount": 0.0,
+                "eligible_cgst_amount": 0.0,
+                "eligible_sgst_amount": 0.0,
+                "eligible_igst_amount": 0.0,
+                "eligible_total_gst": 0.0,
+                "unsplit_gst_amount": 0.0,
+                "has_unrecorded_split": False,
+            }
+
         buckets: dict[float, dict] = {}
         if include_standard_slabs:
             for rate in STANDARD_GST_SLABS:
-                buckets[rate] = {
-                    "gst_percent": rate,
-                    "taxable_amount": 0.0,
-                    "cgst_amount": 0.0,
-                    "sgst_amount": 0.0,
-                    "igst_amount": 0.0,
-                    "gst_amount": 0.0,
-                    "total_gst": 0.0,
-                    "unsplit_gst_amount": 0.0,
-                    "has_unrecorded_split": False,
-                }
+                buckets[rate] = _empty_bucket(rate)
 
         for r in rows:
             rate = r.get("gst_percent")
@@ -1831,29 +1847,24 @@ class GSTReportDAO:
                 continue
             rate_f = float(rate)
             key = rate_f if rate_f in buckets else round(rate_f, 4)
-            entry = buckets.setdefault(
-                key,
-                {
-                    "gst_percent": rate,
-                    "taxable_amount": 0.0,
-                    "cgst_amount": 0.0,
-                    "sgst_amount": 0.0,
-                    "igst_amount": 0.0,
-                    "gst_amount": 0.0,
-                    "total_gst": 0.0,
-                    "unsplit_gst_amount": 0.0,
-                    "has_unrecorded_split": False,
-                },
-            )
+            entry = buckets.setdefault(key, _empty_bucket(rate))
             entry["taxable_amount"] += float(r.get("taxable_amount") or 0.0)
             if purchase_mode:
                 line_gst = float(r.get("gst_amount") or 0.0)
                 entry["gst_amount"] += line_gst
                 entry["total_gst"] += line_gst
+                itc_ok = bool(r.get("itc_eligible", True))
+                if itc_ok:
+                    entry["eligible_taxable_amount"] += float(r.get("taxable_amount") or 0.0)
+                    entry["eligible_total_gst"] += line_gst
                 if r.get("gst_split_recorded"):
                     entry["cgst_amount"] += float(r.get("cgst_amount") or 0.0)
                     entry["sgst_amount"] += float(r.get("sgst_amount") or 0.0)
                     entry["igst_amount"] += float(r.get("igst_amount") or 0.0)
+                    if itc_ok:
+                        entry["eligible_cgst_amount"] += float(r.get("cgst_amount") or 0.0)
+                        entry["eligible_sgst_amount"] += float(r.get("sgst_amount") or 0.0)
+                        entry["eligible_igst_amount"] += float(r.get("igst_amount") or 0.0)
                 else:
                     entry["has_unrecorded_split"] = True
                     entry["unsplit_gst_amount"] += line_gst
@@ -1876,6 +1887,11 @@ class GSTReportDAO:
                 "igst_amount": _r2(b["igst_amount"]),
                 "gst_amount": _r2(b["gst_amount"]),
                 "total_gst": _r2(b["total_gst"]),
+                "eligible_taxable_amount": _r2(b["eligible_taxable_amount"] if purchase_mode else b["taxable_amount"]),
+                "eligible_cgst_amount": _r2(b["eligible_cgst_amount"] if purchase_mode else b["cgst_amount"]),
+                "eligible_sgst_amount": _r2(b["eligible_sgst_amount"] if purchase_mode else b["sgst_amount"]),
+                "eligible_igst_amount": _r2(b["eligible_igst_amount"] if purchase_mode else b["igst_amount"]),
+                "eligible_total_gst": _r2(b["eligible_total_gst"] if purchase_mode else b["total_gst"]),
                 "unsplit_gst_amount": _r2(b["unsplit_gst_amount"]),
                 "has_unrecorded_split": bool(b["has_unrecorded_split"]),
             })
@@ -1892,6 +1908,12 @@ class GSTReportDAO:
         total_sgst = 0.0
         total_igst = 0.0
         total_gst = 0.0
+        eligible_taxable = 0.0
+        eligible_cgst = 0.0
+        eligible_sgst = 0.0
+        eligible_igst = 0.0
+        eligible_gst = 0.0
+        composition_gst_amount = 0.0
         unsplit_lines_count = 0
         unsplit_gst_amount = 0.0
 
@@ -1901,10 +1923,20 @@ class GSTReportDAO:
             line_gst = r["gst_amount"] or 0.0
             total_gst += line_gst
             pid = r["purchase_id"]
+            itc_ok = bool(r.get("itc_eligible", True))
+            if itc_ok:
+                eligible_taxable += r["taxable_amount"] or 0.0
+                eligible_gst += line_gst
+            else:
+                composition_gst_amount += line_gst
             if r.get("gst_split_recorded"):
                 total_cgst += r.get("cgst_amount") or 0.0
                 total_sgst += r.get("sgst_amount") or 0.0
                 total_igst += r.get("igst_amount") or 0.0
+                if itc_ok:
+                    eligible_cgst += r.get("cgst_amount") or 0.0
+                    eligible_sgst += r.get("sgst_amount") or 0.0
+                    eligible_igst += r.get("igst_amount") or 0.0
             else:
                 unsplit_lines_count += 1
                 unsplit_bills.add(pid)
@@ -1928,6 +1960,12 @@ class GSTReportDAO:
             "total_sgst": _r2(total_sgst),
             "total_igst": _r2(total_igst),
             "total_gst": _r2(total_gst),
+            "eligible_taxable": _r2(eligible_taxable),
+            "eligible_cgst": _r2(eligible_cgst),
+            "eligible_sgst": _r2(eligible_sgst),
+            "eligible_igst": _r2(eligible_igst),
+            "eligible_gst": _r2(eligible_gst),
+            "composition_gst_amount": _r2(composition_gst_amount),
             "total_bill_discount": _r2(total_bill_discount),
             "total_net": _r2(total_net),
             "unsplit_lines_count": unsplit_lines_count,

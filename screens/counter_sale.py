@@ -2019,7 +2019,8 @@ class _BillItemRow:
                  taxable_amount: float = 0.0, cgst_amount: float = 0.0,
                  sgst_amount: float = 0.0, igst_amount: float = 0.0,
                  gst_amount: float = 0.0, tax_missing: bool = False,
-                 hsn_code: str = ""):
+                 hsn_code: str = "",
+                 base_gst_percent: float | None = None):
         self.item_id = item_id
         self.item_name = item_name
         self.scheduled = scheduled
@@ -2035,6 +2036,11 @@ class _BillItemRow:
         self.net_rate = net_rate
         self.purchase_rate = purchase_rate
         self.gst_percent = float(gst_percent or 0.0)
+        self._base_gst_percent = (
+            float(base_gst_percent)
+            if base_gst_percent is not None
+            else float(gst_percent or 0.0)
+        )
         self.taxable_amount = float(taxable_amount or 0.0)
         self.cgst_amount = float(cgst_amount or 0.0)
         self.sgst_amount = float(sgst_amount or 0.0)
@@ -3848,6 +3854,8 @@ class _SalePanel(QWidget):
 
         if invoice:
             self._populate_invoice(invoice)
+        elif self._is_composition_mode():
+            self._recalc_totals()
 
     # ------------------------------------------------------------------
     # Inline lifecycle helpers (reset / load)
@@ -5379,6 +5387,7 @@ class _SalePanel(QWidget):
             combined_gross = _round2(existing.sale_qty * unit_price)
             existing.amount = _round2(combined_gross - existing.discount_amount)
             existing.gst_percent = float(data.get("gst_percent", existing.gst_percent) or 0.0)
+            existing._base_gst_percent = float(data.get("gst_percent", existing._base_gst_percent) or 0.0)
             existing.tax_missing = bool(data.get("tax_missing", existing.tax_missing))
             if data.get("hsn_code"):
                 existing.hsn_code = normalize_hsn_code(data.get("hsn_code"))
@@ -5820,7 +5829,37 @@ class _SalePanel(QWidget):
             shop_gstin=shop.get("shop_gstin", ""),
         )
 
+    def _is_composition_mode(self) -> bool:
+        if getattr(self, "_invoice", None) is not None and self._invoice.get("is_composition"):
+            return True
+        try:
+            return bool(SettingsDAO.is_composition_mode())
+        except Exception:
+            return False
+
     def _recompute_line_gsts(self) -> tuple[float, float, float, float, float, list[str]]:
+        if self._is_composition_mode():
+            sum_amt = Decimal("0.00")
+            for r in self._item_rows:
+                amt = float(_d(float(getattr(r, "amount", 0.0) or 0.0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+                r.gst_percent = 0.0
+                r.taxable_amount = amt
+                r.cgst_amount = 0.0
+                r.sgst_amount = 0.0
+                r.igst_amount = 0.0
+                r.gst_amount = 0.0
+                sum_amt += _d(amt)
+            bill_disc_val = 0.0
+            if hasattr(self, "bill_disc_edit") and self.bill_disc_edit is not None:
+                bill_disc_val = max(0.0, _safe_float(self.bill_disc_edit.text()))
+            bill_disc = Decimal(str(bill_disc_val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            gross_dec = sum_amt.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if bill_disc > Decimal("0.00") and gross_dec > Decimal("0.00"):
+                hdr_taxable = max(Decimal("0.00"), (gross_dec - bill_disc).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            else:
+                hdr_taxable = gross_dec
+            return (float(hdr_taxable), 0.0, 0.0, 0.0, 0.0, [])
+
         inter_state = self._is_current_sale_inter_state()
         missing_names: list[str] = []
         seen_missing: set[str] = set()
@@ -5836,7 +5875,7 @@ class _SalePanel(QWidget):
                 if nm not in seen_missing:
                     seen_missing.add(nm)
                     missing_names.append(nm)
-            gst_pct = float(getattr(r, "gst_percent", 0.0) or 0.0)
+            gst_pct = float(getattr(r, "_base_gst_percent", getattr(r, "gst_percent", 0.0)) or 0.0)
             split = compute_gst_split(
                 float(getattr(r, "amount", 0.0) or 0.0),
                 gst_pct,
@@ -5903,6 +5942,13 @@ class _SalePanel(QWidget):
                            hdr_sgst: float, hdr_igst: float,
                            hdr_gst: float, missing_names: list[str]) -> None:
         if not hasattr(self, "_gst_info_row"):
+            return
+        if self._is_composition_mode():
+            self._tax_warning_label.clear()
+            self._tax_warning_label.setToolTip("")
+            self._tax_warning_label.setVisible(False)
+            self._gst_summary_label.setText("Composition Mode — Bill of Supply (No GST)")
+            self._gst_info_row.setVisible(True)
             return
         if not self._item_rows:
             self._tax_warning_label.clear()
@@ -6450,6 +6496,11 @@ class _SalePanel(QWidget):
                 gst_percent=eff_pct,
                 tax_missing=master_missing,
                 hsn_code=eff_hsn,
+                base_gst_percent=(
+                    float(master_pct)
+                    if (inv.get("is_composition") and master_pct is not None)
+                    else eff_pct
+                ),
             )
             self._item_rows.append(row)
             self._original_batch_qty[row.stock_batch_id] = (
@@ -6874,6 +6925,7 @@ class _SalePanel(QWidget):
                     upi_amount=split_amounts["upi_amount"],
                     card_amount=split_amounts["card_amount"],
                     credit_amount=split_amounts["credit_amount"],
+                    is_composition=self._is_composition_mode(),
                 )
                 self._full_bill_no = assigned_bno or ""
                 self._invoice["bill_no"] = assigned_bno or ""
@@ -6902,6 +6954,7 @@ class _SalePanel(QWidget):
                     upi_amount=split_amounts["upi_amount"],
                     card_amount=split_amounts["card_amount"],
                     credit_amount=split_amounts["credit_amount"],
+                    is_composition=self._is_composition_mode(),
                 )
             addr_text = self.address_edit.text().strip() if hasattr(self, "address_edit") else ""
             mobile_digits = self.mobile_edit.get_digits() if hasattr(self, "mobile_edit") else ""
@@ -6975,6 +7028,7 @@ class _SalePanel(QWidget):
                     "scheduled": getattr(r, "scheduled", ""),
                     "gst_percent": getattr(r, "gst_percent", 0.0),
                     "hsn_code": getattr(r, "hsn_code", ""),
+                    "base_gst_percent": getattr(r, "_base_gst_percent", getattr(r, "gst_percent", 0.0)),
                     "taxable_amount": getattr(r, "taxable_amount", 0.0),
                     "cgst_amount": getattr(r, "cgst_amount", 0.0),
                     "sgst_amount": getattr(r, "sgst_amount", 0.0),
@@ -7092,6 +7146,7 @@ class _SalePanel(QWidget):
                 scheduled=row.get("scheduled", ""),
                 gst_percent=float(row.get("gst_percent") or 0.0),
                 hsn_code=row.get("hsn_code", ""),
+                base_gst_percent=float(row.get("base_gst_percent", row.get("gst_percent") or 0.0) or 0.0),
                 taxable_amount=float(row.get("taxable_amount") or 0.0),
                 cgst_amount=float(row.get("cgst_amount") or 0.0),
                 sgst_amount=float(row.get("sgst_amount") or 0.0),
@@ -9170,6 +9225,15 @@ class CounterSalePage(QWidget):
             page = self_ref()
             if page is not None:
                 page._refresh_license_badge()
+                if hasattr(page, "_sale_panel") and page._sale_panel is not None:
+                    page._sale_panel._recalc_totals()
+                for dlg_attr in ("_edit_dialog",):
+                    dlg = getattr(page, dlg_attr, None)
+                    if dlg is not None and hasattr(dlg, "_panel"):
+                        dlg._panel._recalc_totals()
+                rev_dlg = getattr(getattr(page, "_sale_panel", None), "_review_dialog", None)
+                if rev_dlg is not None and hasattr(rev_dlg, "_panel"):
+                    rev_dlg._panel._recalc_totals()
 
         self._shop_profile_cb = _on_profile_changed
         SettingsDAO.register_shop_profile_listener(_on_profile_changed)

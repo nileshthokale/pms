@@ -354,6 +354,35 @@ def init_database():
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS gst_mode_logs (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_name   TEXT    NOT NULL DEFAULT '',
+                switched_at TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                old_mode    TEXT    NOT NULL,
+                new_mode    TEXT    NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_gst_mode_logs_no_update
+            BEFORE UPDATE ON gst_mode_logs
+            BEGIN
+                SELECT RAISE(ABORT, 'gst_mode_logs is immutable and append-only');
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_gst_mode_logs_no_delete
+            BEFORE DELETE ON gst_mode_logs
+            BEGIN
+                SELECT RAISE(ABORT, 'gst_mode_logs is immutable and append-only');
+            END
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS suppliers (
                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
                 supplier_name    TEXT    NOT NULL UNIQUE,
@@ -467,6 +496,7 @@ def init_database():
                 paid_amount         REAL    DEFAULT 0.0,
                 round_off           REAL    DEFAULT 0.0,
                 net_amount          REAL    DEFAULT 0.0,
+                is_composition      INTEGER NOT NULL DEFAULT 0,
                 remarks             TEXT    DEFAULT ''
             )
             """
@@ -547,6 +577,7 @@ def init_database():
                 card_amount     REAL    DEFAULT NULL,
                 credit_amount   REAL    DEFAULT NULL,
                 net_amount      REAL    DEFAULT 0.0,
+                is_composition  INTEGER NOT NULL DEFAULT 0,
                 remarks         TEXT    DEFAULT ''
             )
             """
@@ -1192,6 +1223,7 @@ def init_database():
                 ("upi_amount", "REAL DEFAULT NULL"),
                 ("card_amount", "REAL DEFAULT NULL"),
                 ("credit_amount", "REAL DEFAULT NULL"),
+                ("is_composition", "INTEGER NOT NULL DEFAULT 0"),
             )),
             ("purchase_invoice_items", (
                 ("hsn_code", "TEXT DEFAULT ''"),
@@ -1205,6 +1237,7 @@ def init_database():
                 ("cgst_amount", "REAL DEFAULT NULL"),
                 ("sgst_amount", "REAL DEFAULT NULL"),
                 ("igst_amount", "REAL DEFAULT NULL"),
+                ("is_composition", "INTEGER NOT NULL DEFAULT 0"),
             )),
             ("credit_note_items", (
                 ("is_pack_qty", "INTEGER DEFAULT 0"),
@@ -1648,7 +1681,8 @@ def _migrate_sales_invoices_blank_bill_no(conn: sqlite3.Connection) -> None:
             "paid_amount", "total_amount", "round_off", "cn_amount",
             "dr_amount", "taxable_amount", "cgst_amount", "sgst_amount",
             "igst_amount", "total_gst_amount", "cash_amount", "upi_amount",
-            "card_amount", "credit_amount", "net_amount", "remarks",
+            "card_amount", "credit_amount", "net_amount",
+            "is_composition", "remarks",
         )
         existing = {
             row["name"] for row in conn.execute("PRAGMA table_info(sales_invoices)")
@@ -1688,6 +1722,7 @@ def _migrate_sales_invoices_blank_bill_no(conn: sqlite3.Connection) -> None:
                     card_amount      REAL    DEFAULT NULL,
                     credit_amount    REAL    DEFAULT NULL,
                     net_amount       REAL    DEFAULT 0.0,
+                    is_composition   INTEGER NOT NULL DEFAULT 0,
                     remarks          TEXT    DEFAULT ''
                 )
                 """

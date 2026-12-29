@@ -340,7 +340,8 @@ class PurchaseDAO:
                        cgst_amount: float | None = None,
                        sgst_amount: float | None = None,
                        igst_amount: float | None = None,
-                       record_gst_split: bool = True) -> int:
+                       record_gst_split: bool = True,
+                       is_composition: bool | None = None) -> int:
         """Insert invoice + items + stock in a single transaction.
 
         Each dict in *items* must contain at least: item_id, batch_no,
@@ -350,6 +351,12 @@ class PurchaseDAO:
         """
         from database import financial_year
 
+        eff_comp = (
+            SettingsDAO.is_composition_mode()
+            if is_composition is None
+            else bool(is_composition)
+        )
+
         conn = get_connection()
         try:
             cur = conn.cursor()
@@ -358,17 +365,27 @@ class PurchaseDAO:
             inter_state = _resolve_purchase_inter_state(cur, supplier_id) if record_gst_split else False
 
             prepared_splits: list[tuple[float | None, float | None, float | None]] = []
+            prepared_net_rates: list[float] = []
             sum_cgst = 0.0
             sum_sgst = 0.0
             sum_igst = 0.0
             sum_line_taxable = 0.0
             for item in items:
+                line_amt = float(item.get("amount", 0.0) or 0.0)
+                line_gst = float(item.get("gst_amount") or 0.0)
                 line_tax_base = float(
                     item.get("taxable_amount")
                     if item.get("taxable_amount") is not None
-                    else item.get("amount", 0.0) or 0.0
+                    else line_amt
                 )
                 sum_line_taxable += line_tax_base
+                if eff_comp:
+                    qty_total = float(item.get("pay_qty") or 0.0) + float(item.get("free_qty") or 0.0)
+                    cost_net_rate = _round2_rate((line_amt + line_gst) / qty_total) if qty_total > 0 else float(item.get("net_rate") or 0.0)
+                    prepared_net_rates.append(cost_net_rate)
+                else:
+                    prepared_net_rates.append(float(item.get("net_rate") or 0.0))
+
                 if record_gst_split:
                     if (
                         item.get("cgst_amount") is not None
@@ -380,7 +397,7 @@ class PurchaseDAO:
                         l_igst = round(float(item.get("igst_amount") or 0.0), 2)
                     else:
                         l_cgst, l_sgst, l_igst = _split_purchase_gst(
-                            float(item.get("gst_amount") or 0.0),
+                            line_gst,
                             inter_state,
                         )
                     prepared_splits.append((l_cgst, l_sgst, l_igst))
@@ -428,8 +445,8 @@ class PurchaseDAO:
                         bill_discount, due_date, total_amount, taxable_amount,
                         cgst_amount, sgst_amount, igst_amount, gst_amount,
                         debit_note_amount, other_amount, paid_amount, round_off,
-                        net_amount, remarks
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        net_amount, is_composition, remarks
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cand_vno, voucher_date, voucher_time, purchase_type,
@@ -437,7 +454,7 @@ class PurchaseDAO:
                         bill_discount, due_date, total_amount, hdr_taxable,
                         hdr_cgst, hdr_sgst, hdr_igst, gst_amount,
                         debit_note_amount, other_amount, paid_amount, round_off,
-                        net_amount, remarks,
+                        net_amount, 1 if eff_comp else 0, remarks,
                     ),
                 )
                 return cur.lastrowid
@@ -452,7 +469,7 @@ class PurchaseDAO:
             )
 
             item_hsn_cache: dict[int, str] = {}
-            for item, (l_cgst, l_sgst, l_igst) in zip(items, prepared_splits):
+            for item, (l_cgst, l_sgst, l_igst), eff_net_rate in zip(items, prepared_splits, prepared_net_rates):
                 l_taxable = (
                     round(
                         float(
@@ -487,7 +504,7 @@ class PurchaseDAO:
                         item["expiry"], item["rate"], item["mrp"],
                         item["discount"], item["gst_percent"], l_hsn,
                         l_taxable, l_cgst, l_sgst, l_igst, item["gst_amount"],
-                        item["amount"], item["purchase_rate"], item["net_rate"],
+                        item["amount"], item["purchase_rate"], eff_net_rate,
                         item["pp"],
                     ),
                 )
@@ -514,7 +531,7 @@ class PurchaseDAO:
                         old_net_rate=old_net,
                         old_pack_size=batch["pack_size"],
                         incoming_qty=qty_to_add,
-                        incoming_net_rate=item["net_rate"],
+                        incoming_net_rate=eff_net_rate,
                         incoming_pack_size=item.get("pack_size", ""),
                     )
                     cur.execute(
@@ -532,7 +549,7 @@ class PurchaseDAO:
                         (
                             item["item_id"], item["batch_no"], item["expiry"],
                             item.get("pack_size", ""), item["mrp"],
-                            item["purchase_rate"], item["net_rate"], qty_to_add,
+                            item["purchase_rate"], eff_net_rate, qty_to_add,
                         ),
                     )
 
@@ -573,7 +590,8 @@ class PurchaseDAO:
                        igst_amount: float | None = None,
                        record_gst_split: bool = True,
                        reason: str = "",
-                       actor: dict | None = None) -> None:
+                       actor: dict | None = None,
+                       is_composition: bool | None = None) -> None:
         """Update invoice + replace items + adjust stock in a single transaction.
 
         Stock from old items is reversed; stock from new items is applied.
@@ -584,11 +602,17 @@ class PurchaseDAO:
             cur.execute("BEGIN")
 
             old_row = cur.execute(
-                "SELECT id, voucher_no, net_amount FROM purchase_invoices WHERE id = ?",
+                "SELECT id, voucher_no, net_amount, COALESCE(is_composition, 0) AS is_composition FROM purchase_invoices WHERE id = ?",
                 (invoice_id,),
             ).fetchone()
             old_vno = str(old_row["voucher_no"] or "") if old_row else ""
             old_net_amount = float(old_row["net_amount"] or 0.0) if old_row else 0.0
+            if is_composition is not None:
+                eff_comp = bool(is_composition)
+            elif old_row and old_row["is_composition"]:
+                eff_comp = True
+            else:
+                eff_comp = SettingsDAO.is_composition_mode()
 
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_PURCHASE_INVOICE, invoice_id, cur=cur)
@@ -660,17 +684,26 @@ class PurchaseDAO:
             inter_state = _resolve_purchase_inter_state(cur, supplier_id) if record_gst_split else False
 
             prepared_splits: list[tuple[float | None, float | None, float | None]] = []
+            prepared_net_rates: list[float] = []
             sum_cgst = 0.0
             sum_sgst = 0.0
             sum_igst = 0.0
             sum_line_taxable = 0.0
             for item in items:
+                line_amt = float(item.get("amount", 0.0) or 0.0)
+                line_gst = float(item.get("gst_amount") or 0.0)
                 line_tax_base = float(
                     item.get("taxable_amount")
                     if item.get("taxable_amount") is not None
-                    else item.get("amount", 0.0) or 0.0
+                    else line_amt
                 )
                 sum_line_taxable += line_tax_base
+                if eff_comp:
+                    qty_total = float(item.get("pay_qty") or 0.0) + float(item.get("free_qty") or 0.0)
+                    cost_net_rate = _round2_rate((line_amt + line_gst) / qty_total) if qty_total > 0 else float(item.get("net_rate") or 0.0)
+                    prepared_net_rates.append(cost_net_rate)
+                else:
+                    prepared_net_rates.append(float(item.get("net_rate") or 0.0))
                 if record_gst_split:
                     if (
                         item.get("cgst_amount") is not None
@@ -682,7 +715,7 @@ class PurchaseDAO:
                         l_igst = round(float(item.get("igst_amount") or 0.0), 2)
                     else:
                         l_cgst, l_sgst, l_igst = _split_purchase_gst(
-                            float(item.get("gst_amount") or 0.0),
+                            line_gst,
                             inter_state,
                         )
                     prepared_splits.append((l_cgst, l_sgst, l_igst))
@@ -731,7 +764,7 @@ class PurchaseDAO:
                     bill_discount = ?, due_date = ?, total_amount = ?,
                     taxable_amount = ?, cgst_amount = ?, sgst_amount = ?, igst_amount = ?,
                     gst_amount = ?, debit_note_amount = ?, other_amount = ?,
-                    paid_amount = ?, round_off = ?, net_amount = ?, remarks = ?
+                    paid_amount = ?, round_off = ?, net_amount = ?, is_composition = ?, remarks = ?
                 WHERE id = ?
                 """,
                 (
@@ -740,13 +773,13 @@ class PurchaseDAO:
                     bill_discount, due_date, total_amount, hdr_taxable,
                     hdr_cgst, hdr_sgst, hdr_igst,
                     gst_amount, debit_note_amount, other_amount, paid_amount,
-                    round_off, net_amount, remarks, invoice_id,
+                    round_off, net_amount, 1 if eff_comp else 0, remarks, invoice_id,
                 ),
             )
 
             # Insert new items + apply stock
             item_hsn_cache: dict[int, str] = {}
-            for item, (l_cgst, l_sgst, l_igst) in zip(items, prepared_splits):
+            for item, (l_cgst, l_sgst, l_igst), eff_net_rate in zip(items, prepared_splits, prepared_net_rates):
                 l_taxable = (
                     round(
                         float(
@@ -781,7 +814,7 @@ class PurchaseDAO:
                         item["expiry"], item["rate"], item["mrp"],
                         item["discount"], item["gst_percent"], l_hsn,
                         l_taxable, l_cgst, l_sgst, l_igst, item["gst_amount"],
-                        item["amount"], item["purchase_rate"], item["net_rate"],
+                        item["amount"], item["purchase_rate"], eff_net_rate,
                         item["pp"],
                     ),
                 )
@@ -807,7 +840,7 @@ class PurchaseDAO:
                         old_net_rate=old_net,
                         old_pack_size=batch["pack_size"],
                         incoming_qty=qty_to_add,
-                        incoming_net_rate=item["net_rate"],
+                        incoming_net_rate=eff_net_rate,
                         incoming_pack_size=item.get("pack_size", ""),
                     )
                     cur.execute(
@@ -825,7 +858,7 @@ class PurchaseDAO:
                         (
                             item["item_id"], item["batch_no"], item["expiry"],
                             item.get("pack_size", ""), item["mrp"],
-                            item["purchase_rate"], item["net_rate"], qty_to_add,
+                            item["purchase_rate"], eff_net_rate, qty_to_add,
                         ),
                     )
 

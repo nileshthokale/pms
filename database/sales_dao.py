@@ -372,6 +372,7 @@ def _prepare_sale_items_and_gst(
     sgst_amount: float | None = None,
     igst_amount: float | None = None,
     total_gst_amount: float | None = None,
+    is_composition: bool = False,
 ) -> tuple[list[dict], tuple[float, float, float, float, float]]:
     """Validate items and compute MRP-inclusive line + header GST breakup."""
     if not items:
@@ -402,33 +403,39 @@ def _prepare_sale_items_and_gst(
             if has_line_hsn
             else normalize_hsn_code(row_check["hsn_code"])
         )
-
-        gst_pct = _resolve_item_gst_percent(itm.get("gst_percent"), row_check)
         amt = float(itm.get("amount") or 0.0)
         amt_dec = _r2(Decimal(str(amt)))
         sum_line_amt += amt_dec
 
-        has_explicit_split = (
-            itm.get("taxable_amount") is not None
-            and (
-                itm.get("cgst_amount") is not None
-                or itm.get("sgst_amount") is not None
-                or itm.get("igst_amount") is not None
-            )
-        )
-        if has_explicit_split:
-            l_taxable = float(_r2(Decimal(str(float(itm.get("taxable_amount") or 0.0)))))
-            l_cgst = float(_r2(Decimal(str(float(itm.get("cgst_amount") or 0.0)))))
-            l_sgst = float(_r2(Decimal(str(float(itm.get("sgst_amount") or 0.0)))))
-            l_igst = float(_r2(Decimal(str(float(itm.get("igst_amount") or 0.0)))))
+        if is_composition:
+            gst_pct = 0.0
+            l_taxable = float(amt_dec)
+            l_cgst = 0.0
+            l_sgst = 0.0
+            l_igst = 0.0
         else:
-            split = compute_gst_split(
-                amt, gst_pct, inclusive=True, inter_state=inter_state
+            gst_pct = _resolve_item_gst_percent(itm.get("gst_percent"), row_check)
+            has_explicit_split = (
+                itm.get("taxable_amount") is not None
+                and (
+                    itm.get("cgst_amount") is not None
+                    or itm.get("sgst_amount") is not None
+                    or itm.get("igst_amount") is not None
+                )
             )
-            l_taxable = split["taxable_amount"]
-            l_cgst = split["cgst_amount"]
-            l_sgst = split["sgst_amount"]
-            l_igst = split["igst_amount"]
+            if has_explicit_split:
+                l_taxable = float(_r2(Decimal(str(float(itm.get("taxable_amount") or 0.0)))))
+                l_cgst = float(_r2(Decimal(str(float(itm.get("cgst_amount") or 0.0)))))
+                l_sgst = float(_r2(Decimal(str(float(itm.get("sgst_amount") or 0.0)))))
+                l_igst = float(_r2(Decimal(str(float(itm.get("igst_amount") or 0.0)))))
+            else:
+                split = compute_gst_split(
+                    amt, gst_pct, inclusive=True, inter_state=inter_state
+                )
+                l_taxable = split["taxable_amount"]
+                l_cgst = split["cgst_amount"]
+                l_sgst = split["sgst_amount"]
+                l_igst = split["igst_amount"]
 
         enriched = dict(itm)
         enriched["hsn_code"] = l_hsn
@@ -443,6 +450,17 @@ def _prepare_sale_items_and_gst(
         sum_cgst += _r2(Decimal(str(l_cgst)))
         sum_sgst += _r2(Decimal(str(l_sgst)))
         sum_igst += _r2(Decimal(str(l_igst)))
+
+    if is_composition:
+        bill_disc_dec = _r2(Decimal(str(max(0.0, float(discount or 0.0)))))
+        gross_dec = _r2(Decimal(str(float(total_amount or 0.0))))
+        if gross_dec <= Decimal("0.00"):
+            gross_dec = sum_line_amt
+        if bill_disc_dec > Decimal("0.00") and gross_dec > Decimal("0.00"):
+            hdr_taxable = max(Decimal("0.00"), _r2(gross_dec - bill_disc_dec))
+        else:
+            hdr_taxable = sum_taxable
+        return prepared_items, (float(hdr_taxable), 0.0, 0.0, 0.0, 0.0)
 
     if (
         taxable_amount is not None
@@ -862,7 +880,8 @@ class SalesDAO:
                        upi_amount: float | None = None,
                        card_amount: float | None = None,
                        credit_amount: float | None = None,
-                       enforce_schedule_rules: bool = True) -> int:
+                       enforce_schedule_rules: bool = True,
+                       is_composition: bool | None = None) -> int:
         """Insert sales invoice + items + stock deduction in a single transaction.
 
         Each dict in *items* must contain:
@@ -883,13 +902,20 @@ class SalesDAO:
 
         raw_bno = None if bill_no is None else str(bill_no).strip()
         explicit_blank = (raw_bno == "") or (bill_no is None and patient_was_walkin)
+        eff_comp = (
+            SettingsDAO.is_composition_mode()
+            if is_composition is None
+            else bool(is_composition)
+        )
 
         conn = get_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
 
-            inter_state = _resolve_sale_inter_state(cur, customer_id)
+            inter_state = (
+                False if eff_comp else _resolve_sale_inter_state(cur, customer_id)
+            )
             prepared_items, (
                 hdr_taxable,
                 hdr_cgst,
@@ -908,6 +934,7 @@ class SalesDAO:
                 sgst_amount=sgst_amount,
                 igst_amount=igst_amount,
                 total_gst_amount=total_gst_amount,
+                is_composition=eff_comp,
             )
 
             if enforce_schedule_rules:
@@ -940,18 +967,18 @@ class SalesDAO:
                         customer_id, patient_name, doctor_id,
                         discount, paid_amount, total_amount, round_off,
                         cn_amount, dr_amount,
-                        net_amount, remarks,
+                        net_amount, is_composition, remarks,
                         taxable_amount, cgst_amount, sgst_amount,
                         igst_amount, total_gst_amount,
                         cash_amount, upi_amount, card_amount, credit_amount
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cand_bno, sale_date, sale_time, resolved_sale_type,
                         customer_id, patient_name, doctor_id,
                         discount, resolved_paid, total_amount, round_off,
                         cn_amount, dr_amount,
-                        net_amount, remarks,
+                        net_amount, 1 if eff_comp else 0, remarks,
                         hdr_taxable, hdr_cgst, hdr_sgst,
                         hdr_igst, hdr_total_gst,
                         split_amounts["cash_amount"],
@@ -1064,7 +1091,8 @@ class SalesDAO:
                        credit_amount: float | None = None,
                        reason: str = "",
                        actor: dict | None = None,
-                       enforce_schedule_rules: bool = True) -> str:
+                       enforce_schedule_rules: bool = True,
+                       is_composition: bool | None = None) -> str:
         """Update sale header/items, adjust stock, and repost accounting.
 
         Bill-number transitions:
@@ -1102,12 +1130,19 @@ class SalesDAO:
             cur.execute("BEGIN IMMEDIATE")
 
             old_row = cur.execute(
-                "SELECT bill_no, sale_date, net_amount FROM sales_invoices WHERE id = ?",
+                "SELECT bill_no, sale_date, net_amount, COALESCE(is_composition, 0) AS is_composition "
+                "FROM sales_invoices WHERE id = ?",
                 (invoice_id,),
             ).fetchone()
             old_bill_no = str(old_row["bill_no"] or "").strip() if old_row else ""
             old_sale_date = str(old_row["sale_date"] or "").strip() if old_row else sale_date
             old_net_amount = float(old_row["net_amount"] or 0.0) if old_row else 0.0
+            if is_composition is not None:
+                eff_comp = bool(is_composition)
+            elif old_row and old_row["is_composition"]:
+                eff_comp = True
+            else:
+                eff_comp = SettingsDAO.is_composition_mode()
 
             needs_generate = False
             if new_is_walkin:
@@ -1125,7 +1160,9 @@ class SalesDAO:
             else:
                 final_bill_no = passed_bno or old_bill_no
 
-            inter_state = _resolve_sale_inter_state(cur, customer_id)
+            inter_state = (
+                False if eff_comp else _resolve_sale_inter_state(cur, customer_id)
+            )
             prepared_items, (
                 hdr_taxable,
                 hdr_cgst,
@@ -1144,6 +1181,7 @@ class SalesDAO:
                 sgst_amount=sgst_amount,
                 igst_amount=igst_amount,
                 total_gst_amount=total_gst_amount,
+                is_composition=eff_comp,
             )
 
             if enforce_schedule_rules:
@@ -1199,7 +1237,7 @@ class SalesDAO:
                             customer_id = ?, patient_name = ?, doctor_id = ?,
                             discount = ?, paid_amount = ?, total_amount = ?,
                             round_off = ?, cn_amount = ?, dr_amount = ?,
-                            net_amount = ?, remarks = ?,
+                            net_amount = ?, is_composition = ?, remarks = ?,
                             taxable_amount = ?, cgst_amount = ?, sgst_amount = ?,
                             igst_amount = ?, total_gst_amount = ?,
                             cash_amount = ?, upi_amount = ?,
@@ -1211,7 +1249,7 @@ class SalesDAO:
                             customer_id, patient_name, doctor_id,
                             discount, resolved_paid, total_amount, round_off,
                             cn_amount, dr_amount,
-                            net_amount, remarks,
+                            net_amount, 1 if eff_comp else 0, remarks,
                             hdr_taxable, hdr_cgst, hdr_sgst,
                             hdr_igst, hdr_total_gst,
                             split_amounts["cash_amount"],

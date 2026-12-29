@@ -1158,6 +1158,9 @@ class PostingEngine:
             )
 
         net_r = round(net, 2)
+        is_comp_invoice = bool(
+            "is_composition" in invoice.keys() and invoice["is_composition"]
+        )
         cgst, sgst, igst, gst_total = self._extract_gst_split(
             invoice, f"Invoice {invoice['voucher_no']}"
         )
@@ -1166,7 +1169,13 @@ class PostingEngine:
                 f"Invoice {invoice['voucher_no']}: total GST ({gst_total:.2f}) "
                 f"cannot exceed net_amount ({net_r:.2f})."
             )
-        purchase_debit = round(net_r - gst_total, 2)
+        if is_comp_invoice:
+            # Composition taxable persons cannot claim Input Tax Credit (ITC):
+            # the entire purchase outlay (amount + supplier GST) goes into Purchase cost.
+            purchase_debit = net_r
+            cgst = sgst = igst = gst_total = 0.0
+        else:
+            purchase_debit = round(net_r - gst_total, 2)
 
         if not invoice["supplier_ledger_id"]:
             raise PostingError(

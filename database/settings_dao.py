@@ -19,6 +19,7 @@ preserve existing shop billing history and baseline purchase GST behavior
 
 from __future__ import annotations
 
+from datetime import datetime
 import sqlite3
 import threading
 from typing import Any, Callable
@@ -34,6 +35,10 @@ _MISSING = object()
 
 PLACEHOLDER_SHOP_NAME = "YOUR MEDICAL NAME"
 
+GST_MODE_REGULAR = "REGULAR"
+GST_MODE_COMPOSITION = "COMPOSITION"
+VALID_GST_MODES = (GST_MODE_REGULAR, GST_MODE_COMPOSITION)
+
 _DEFAULTS: dict[str, str] = {
     "shop_name": "",
     "shop_address": "",
@@ -46,6 +51,7 @@ _DEFAULTS: dict[str, str] = {
     # Keep "0" (Paid Qty only) as default so existing shop purchase GST behavior
     # does not change silently unless the owner explicitly switches to "1".
     "gst_on_free_qty": "0",
+    "gst_mode": GST_MODE_REGULAR,
 }
 
 _SHOP_KEY_ALIASES: dict[str, str] = {
@@ -83,6 +89,89 @@ def _ensure_table(conn: sqlite3.Connection) -> None:
         )
         """
     )
+
+
+def _ensure_mode_logs_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS gst_mode_logs (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_name   TEXT    NOT NULL DEFAULT '',
+            switched_at TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            old_mode    TEXT    NOT NULL,
+            new_mode    TEXT    NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_gst_mode_logs_no_update
+        BEFORE UPDATE ON gst_mode_logs
+        BEGIN
+            SELECT RAISE(ABORT, 'gst_mode_logs is immutable and append-only');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_gst_mode_logs_no_delete
+        BEFORE DELETE ON gst_mode_logs
+        BEGIN
+            SELECT RAISE(ABORT, 'gst_mode_logs is immutable and append-only');
+        END
+        """
+    )
+
+
+def normalize_gst_mode(raw: object) -> str:
+    """Normalize a GST registration mode string to 'REGULAR' or 'COMPOSITION'."""
+    text = str(raw or "").strip().upper()
+    if text in (GST_MODE_REGULAR, "REGULAR SCHEME", "REGULAR SCHEME (DEFAULT)"):
+        return GST_MODE_REGULAR
+    if text in (GST_MODE_COMPOSITION, "COMPOSITION SCHEME"):
+        return GST_MODE_COMPOSITION
+    raise ValueError(
+        f"Unsupported GST mode: {raw!r}. Expected 'REGULAR' or 'COMPOSITION'."
+    )
+
+
+def _resolve_mode_actor(user_name: str | None = None) -> str:
+    clean = str(user_name or "").strip()
+    if clean:
+        return clean
+    try:
+        from database import auth
+        if auth.session.user:
+            uname = str(auth.session.user.get("username") or "").strip()
+            if uname:
+                return uname
+    except Exception:
+        pass
+    return "system"
+
+
+def is_composition_sale_record(record: dict[str, Any] | None) -> bool:
+    """True when a sale record should be treated/printed as Composition Bill of Supply.
+
+    Respects the persisted ``is_composition`` flag on the invoice first; if
+    unset/0, treats the bill as Composition when the shop is currently in
+    Composition mode AND the bill has no positive recorded GST breakdown.
+    """
+    if record is not None:
+        flag = record.get("is_composition")
+        if flag in (1, True, "1", "true", "True"):
+            return True
+    try:
+        if not SettingsDAO.is_composition_mode():
+            return False
+    except Exception:
+        return False
+    if record is not None:
+        for k in ("cgst_amount", "sgst_amount", "igst_amount", "total_gst_amount"):
+            val = record.get(k)
+            if val is not None and float(val or 0.0) > 0.001:
+                return False
+    return True
 
 
 def _is_missing_table_error(exc: sqlite3.OperationalError) -> bool:
@@ -148,6 +237,9 @@ class SettingsDAO:
         clean_key = str(key or "").strip()
         if not clean_key:
             raise ValueError("Setting key cannot be empty.")
+        if clean_key == "gst_mode":
+            SettingsDAO.set_gst_mode(value)
+            return
         clean_val = "" if value is None else str(value)
         conn = get_connection()
         try:
@@ -193,32 +285,21 @@ class SettingsDAO:
     def update_many(data: dict[str, Any]) -> None:
         if not data:
             return
-        pairs: list[tuple[str, str]] = []
+        cleaned: dict[str, Any] = {}
         for raw_key, raw_val in data.items():
             clean_key = str(raw_key or "").strip()
             if not clean_key:
                 raise ValueError("Setting key cannot be empty.")
-            pairs.append((clean_key, "" if raw_val is None else str(raw_val)))
+            cleaned[clean_key] = raw_val
 
-        conn = get_connection()
-        try:
-            sql = """
-                INSERT INTO app_settings (key, value, updated_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(key) DO UPDATE SET
-                    value = excluded.value,
-                    updated_at = CURRENT_TIMESTAMP
-            """
-            try:
-                conn.executemany(sql, pairs)
-            except sqlite3.OperationalError as exc:
-                if not _is_missing_table_error(exc):
-                    raise
-                _ensure_table(conn)
-                conn.executemany(sql, pairs)
-            conn.commit()
-        finally:
-            conn.close()
+        if "gst_mode" in cleaned:
+            gst_mode_val = cleaned.pop("gst_mode")
+            if cleaned:
+                SettingsDAO._write_many(cleaned)
+            SettingsDAO.set_gst_mode(gst_mode_val)
+            return
+
+        SettingsDAO._write_many(cleaned)
         _notify_shop_profile_listeners()
 
     @staticmethod
@@ -243,6 +324,8 @@ class SettingsDAO:
         )
         licence = (stored.get("shop_licence") or "").strip()
         jurisdiction = (stored.get("shop_jurisdiction") or "").strip()
+        raw_mode = (stored.get("gst_mode") or "").strip().upper()
+        gst_mode = raw_mode if raw_mode in VALID_GST_MODES else GST_MODE_REGULAR
         return {
             "shop_name": name,
             "shop_address": address,
@@ -252,6 +335,7 @@ class SettingsDAO:
             "shop_state_code": state_code,
             "shop_licence": licence,
             "shop_jurisdiction": jurisdiction,
+            "gst_mode": gst_mode,
             # Aliases matching store_profile() consumers
             "name": name,
             "address": address,
@@ -295,6 +379,8 @@ class SettingsDAO:
     @staticmethod
     def save_shop_profile(
         profile: dict[str, Any] | None = None,
+        *,
+        user_name: str | None = None,
         **kwargs: Any,
     ) -> dict[str, str]:
         merged: dict[str, Any] = {}
@@ -304,8 +390,13 @@ class SettingsDAO:
             merged.update(kwargs)
 
         updates: dict[str, str] = {}
+        requested_gst_mode: object = _MISSING
         for raw_key, raw_val in merged.items():
-            canonical = _SHOP_KEY_ALIASES.get(str(raw_key or "").strip().lower())
+            key_lower = str(raw_key or "").strip().lower()
+            if key_lower == "gst_mode":
+                requested_gst_mode = raw_val
+                continue
+            canonical = _SHOP_KEY_ALIASES.get(key_lower)
             if not canonical:
                 continue
             val = "" if raw_val is None else str(raw_val).strip()
@@ -324,9 +415,120 @@ class SettingsDAO:
             if derived:
                 updates["shop_state_code"] = derived
 
-        if updates:
+        if requested_gst_mode is not _MISSING:
+            if updates:
+                SettingsDAO._write_many(updates)
+            SettingsDAO.set_gst_mode(requested_gst_mode, user_name=user_name)
+        elif updates:
             SettingsDAO.update_many(updates)
         return SettingsDAO.get_shop_profile()
+
+    @staticmethod
+    def _write_many(data: dict[str, Any]) -> None:
+        pairs = [
+            (str(k or "").strip(), "" if v is None else str(v))
+            for k, v in data.items()
+        ]
+        if not pairs:
+            return
+        conn = get_connection()
+        try:
+            sql = """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = CURRENT_TIMESTAMP
+            """
+            try:
+                conn.executemany(sql, pairs)
+            except sqlite3.OperationalError as exc:
+                if not _is_missing_table_error(exc):
+                    raise
+                _ensure_table(conn)
+                conn.executemany(sql, pairs)
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_gst_mode() -> str:
+        raw = SettingsDAO.get("gst_mode", GST_MODE_REGULAR).strip().upper()
+        return raw if raw in VALID_GST_MODES else GST_MODE_REGULAR
+
+    @staticmethod
+    def is_composition_mode() -> bool:
+        return SettingsDAO.get_gst_mode() == GST_MODE_COMPOSITION
+
+    @staticmethod
+    def set_gst_mode(new_mode: object, user_name: str | None = None) -> str:
+        """Persist GST registration mode and append an immutable audit row on change."""
+        target_mode = normalize_gst_mode(new_mode)
+        actor = _resolve_mode_actor(user_name)
+        switched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        conn = get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            _ensure_table(conn)
+            _ensure_mode_logs_table(conn)
+            row = cur.execute(
+                "SELECT value FROM app_settings WHERE key = 'gst_mode'"
+            ).fetchone()
+            raw_old = (str(row["value"] or "").strip().upper()) if row else GST_MODE_REGULAR
+            old_mode = raw_old if raw_old in VALID_GST_MODES else GST_MODE_REGULAR
+
+            cur.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES ('gst_mode', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (target_mode,),
+            )
+            if old_mode != target_mode:
+                cur.execute(
+                    """
+                    INSERT INTO gst_mode_logs (user_name, switched_at, old_mode, new_mode)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (actor, switched_at, old_mode, target_mode),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        _notify_shop_profile_listeners()
+        return target_mode
+
+    @staticmethod
+    def get_gst_mode_logs(limit: int = 100) -> list[dict[str, Any]]:
+        """Return past GST mode switch audit entries, newest first."""
+        conn = get_connection()
+        try:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, user_name, switched_at, old_mode, new_mode
+                    FROM gst_mode_logs
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return []
+                raise
+        finally:
+            conn.close()
 
     @staticmethod
     def is_gst_on_free_qty() -> bool:

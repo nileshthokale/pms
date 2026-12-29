@@ -663,7 +663,25 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
         )
 
     # Line 2: Shop Address (centered, 8.0 pt on A6 / 8.5 pt on A5)
+    from database.settings_dao import is_composition_sale_record
+
+    is_comp = is_composition_sale_record(head)
     shop_addr = store.get("address") or ""
+    if is_comp:
+        # Show Bill of Supply cleanly on top-left and subtitle near address without shifting geometry
+        _draw_bold_text(
+            painter,
+            x=x0,
+            y=ry(h_y_start),
+            w=rw(40.0),
+            h=rh(4.5),
+            text="Bill of Supply",
+            pt_size=fonts["meta"],
+            align="left",
+            scale=scale,
+        )
+        if not shop_addr:
+            shop_addr = "Composition Taxable Person"
     addr_y = h_y_start + (6.5 if paper_size == "A5" else 5.2)
     _draw_bold_text(
         painter,
@@ -901,7 +919,9 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
 
     net_amt_y = prof["net_amt_y_mm"]
     left_parts: list[str] = []
-    if is_last and head.get("taxable_amount") is not None:
+    if is_last and is_comp:
+        left_parts.append("Composition Taxable Person (Not eligible to collect tax)")
+    elif is_last and head.get("taxable_amount") is not None:
         taxable_val = float(head.get("taxable_amount") or 0.0)
         cgst_val = float(head.get("cgst_amount") or 0.0)
         sgst_val = float(head.get("sgst_amount") or 0.0)

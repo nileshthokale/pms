@@ -18,6 +18,7 @@ from database.customer_receipt_dao import CustomerReceiptDAO
 from database.debit_note_dao import DebitNoteDAO
 from database.purchase_dao import PurchaseDAO
 from database.sales_dao import SalesDAO
+from database.settings_dao import is_composition_sale_record
 from database.supplier_payment_dao import SupplierPaymentDAO
 
 
@@ -109,8 +110,10 @@ def _header(title: str, record: dict) -> list[str]:
 
 
 def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
-    lines = _header(title, record)
-    if title in {"Sales Bill", "Counter Sale Bill"}:
+    is_comp = title in {"Sales Bill", "Counter Sale Bill", "Bill of Supply"} and is_composition_sale_record(record)
+    display_title = "Bill of Supply" if is_comp else title
+    lines = _header(display_title, record)
+    if title in {"Sales Bill", "Counter Sale Bill", "Bill of Supply"}:
         shop_gstin = ""
         try:
             from database.settings_dao import SettingsDAO
@@ -121,8 +124,9 @@ def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
             _text(record.get("customer_gstin"))
             or _text(record.get("customer_ledger_tax_no"))
         ).strip()
-        has_gst_split = record.get("taxable_amount") is not None
+        has_gst_split = (not is_comp) and (record.get("taxable_amount") is not None)
         lines.extend([
+            *(["Composition Taxable Person"] if is_comp else []),
             f"Sale Type: {_text(record.get('sale_type'))}",
             f"Patient: {_text(record.get('patient_name'))}",
             f"Doctor: {_text(record.get('doctor_name'))}",
@@ -1953,7 +1957,7 @@ def generate_supplier_payment(payment_id: int, output_path: str | os.PathLike[st
 
 def preview_document(title: str, record: dict, items: list[dict]) -> str:
     """Return plain text preview data for environments without Qt printing."""
-    if title in {"Sales Bill", "Counter Sale Bill"}:
+    if title in {"Sales Bill", "Counter Sale Bill", "Bill of Supply"}:
         blocks = a6.build_layout(dict(record, document_title=title), items)
         return a6.pages_to_preview_text(a6.paginate(blocks))
     return "\n".join(_document_lines(title, record, items))

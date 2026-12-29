@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import re
+import weakref
 from datetime import datetime, date
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -1880,9 +1881,29 @@ class _InvoiceDialog(QDialog):
         # Wire totals auto-recalc for all modes (new + edit)
         self._wire_totals_recalc()
 
-        if invoice:
+        if self._invoice:
             self._populate_invoice(invoice)
+        else:
+            self._recalc_totals()
         subscribe_active_fy(self, self.refresh_active_financial_year)
+
+        dlg_ref = weakref.ref(self)
+
+        def _on_profile_changed() -> None:
+            dlg = dlg_ref()
+            if dlg is not None:
+                if dlg._item_rows:
+                    dlg._recalculate_all_row_gst()
+                else:
+                    dlg._recalc_totals()
+
+        self._shop_profile_cb = _on_profile_changed
+        SettingsDAO.register_shop_profile_listener(_on_profile_changed)
+
+        def _cleanup_profile_cb(*_args) -> None:
+            SettingsDAO.unregister_shop_profile_listener(_on_profile_changed)
+
+        self.destroyed.connect(_cleanup_profile_cb)
 
     def refresh_active_financial_year(self, fy: dict | None = None):
         if not getattr(self, "_invoice", None):
@@ -2927,6 +2948,14 @@ class _InvoiceDialog(QDialog):
             shop_gstin=prof.get("shop_gstin", ""),
         )
 
+    def _is_composition_mode(self) -> bool:
+        if getattr(self, "_invoice", None) is not None and self._invoice.get("is_composition"):
+            return True
+        try:
+            return bool(SettingsDAO.is_composition_mode())
+        except Exception:
+            return False
+
     def _is_gst_on_free_qty_enabled(self) -> bool:
         if hasattr(self, "gst_free_qty_btn"):
             return bool(self.gst_free_qty_btn.isChecked())
@@ -3005,8 +3034,17 @@ class _InvoiceDialog(QDialog):
         self.total_amount_label.setText(f"{total_amount:.2f}")
         self.gst_label.setText(f"{total_gst:.2f}")
         if hasattr(self, "gst_split_label"):
+            is_comp = self._is_composition_mode()
             if getattr(self, "_loaded_legacy_unsplit", False):
                 self.gst_split_label.setText("GST Breakup: Legacy invoice (split not recorded)")
+            elif is_comp:
+                if self._is_current_inter_state() or total_igst > 0:
+                    split_info = f"IGST: {total_igst:.2f}"
+                else:
+                    split_info = f"CGST: {total_cgst:.2f}  SGST: {total_sgst:.2f}"
+                self.gst_split_label.setText(
+                    f"Composition Mode — GST included in Cost (No ITC) | {split_info}"
+                )
             elif self._is_current_inter_state() or total_igst > 0:
                 self.gst_split_label.setText(f"Inter-State | IGST: {total_igst:.2f}")
             else:
@@ -3227,6 +3265,7 @@ class _InvoiceDialog(QDialog):
                     net_amount=net_amount, remarks=remarks,
                     items=items_data,
                     settlements=self._debit_note_settlements,
+                    is_composition=self._is_composition_mode(),
                 )
             else:
                 voucher_no = resolve_voucher_no_for_new_date(voucher_no, voucher_date)
@@ -3244,6 +3283,7 @@ class _InvoiceDialog(QDialog):
                     net_amount=net_amount, remarks=remarks,
                     items=items_data,
                     settlements=self._debit_note_settlements,
+                    is_composition=self._is_composition_mode(),
                 )
             self._saved = True
             self.accept()
