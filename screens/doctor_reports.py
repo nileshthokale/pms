@@ -554,12 +554,18 @@ class DoctorwiseItemSalePage(_BaseDoctorReportPage):
         rows = data["rows"]
         summary = data["summary"]
 
+        cnr_count = int(summary.get("cost_not_recorded_count") or 0)
         store_name, store_address = get_default_store_identity()
         header = ReportHeaderData(
             store_name=store_name,
             store_address=store_address,
             header_line_1=f"Doctorwise Item Sale from {fmt_date_dash(from_iso)} To {fmt_date_dash(to_iso)}",
             header_line_2=f"Doctor Name: {doctor_name}",
+            header_line_3=(
+                f"Cost not recorded: {cnr_count} line(s) excluded from profit"
+                if cnr_count > 0
+                else ""
+            ),
         )
 
         columns = ["SrNo", "Item Name", "Unit", "SalesQty", "Sales", "Purchase", "NetProfit"]
@@ -591,7 +597,7 @@ class DoctorwiseItemSalePage(_BaseDoctorReportPage):
                     fmt_qty(r["sales_qty"]),
                     fmt_amt(r["sales"]),
                     fmt_amt(r["purchase"]),
-                    fmt_amt(r["net_profit"]),
+                    "\u2014" if (r.get("cost_not_recorded") and float(r["purchase"]) == 0.0 and float(r["net_profit"]) == 0.0) else fmt_amt(r["net_profit"]),
                 ]
                 blocks.append(
                     ReportBlock(
@@ -616,6 +622,20 @@ class DoctorwiseItemSalePage(_BaseDoctorReportPage):
                     {"custom_cells": custom_cells},
                 )
             )
+
+            if cnr_count > 0:
+                blocks.append(
+                    ReportBlock(
+                        kind=BlockKind.SUMMARY_BOX,
+                        height=22.0,
+                        data={
+                            "text": (
+                                f"Cost not recorded: {cnr_count} line(s) excluded from profit "
+                                f"(sales ₹{float(summary.get('cost_not_recorded_sales', 0.0) or 0.0):,.2f})"
+                            )
+                        },
+                    )
+                )
 
         self._pages = paginate_doctor_report_blocks(header, blocks, table_header_block)
         self.viewer.set_pages(self._pages)

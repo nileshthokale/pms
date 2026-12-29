@@ -175,9 +175,13 @@ class DoctorReportsDAO:
             qty = float(r.get("sale_qty") or 0.0)
             amt = float(r.get("amount") or 0.0)
             rate = float(r.get("effective_rate") or 0.0)
-            factor = pack_factor(r.get("pack_size", "1"))
-            unit_cost = (rate / factor) if factor > 0 else rate
-            cost = qty * unit_cost
+            cost_unknown = rate <= 0.0
+            if cost_unknown:
+                cost = 0.0
+            else:
+                factor = pack_factor(r.get("pack_size", "1"))
+                unit_cost = (rate / factor) if factor > 0 else rate
+                cost = qty * unit_cost
 
             if item_id not in grouped:
                 grouped[item_id] = {
@@ -186,17 +190,24 @@ class DoctorReportsDAO:
                     "unit_name": r["unit_name"],
                     "sales_qty": 0.0,
                     "sales_amount": 0.0,
+                    "known_cost_sales": 0.0,
                     "purchase_cost": 0.0,
+                    "cost_not_recorded_count": 0,
                 }
             grouped[item_id]["sales_qty"] += qty
             grouped[item_id]["sales_amount"] += amt
-            grouped[item_id]["purchase_cost"] += cost
+            if cost_unknown:
+                grouped[item_id]["cost_not_recorded_count"] += 1
+            else:
+                grouped[item_id]["known_cost_sales"] += amt
+                grouped[item_id]["purchase_cost"] += cost
 
         rows: List[Dict[str, Any]] = []
         for g in sorted(grouped.values(), key=lambda x: str(x["item_name"]).upper()):
             sales_amt = round(g["sales_amount"], 2)
             purch_cost = round(g["purchase_cost"], 2)
-            profit = round(sales_amt - purch_cost, 2)
+            profit = round(g["known_cost_sales"] - purch_cost, 2)
+            cnr_count = int(g["cost_not_recorded_count"])
             rows.append({
                 "item_id": g["item_id"],
                 "item_name": g["item_name"],
@@ -205,14 +216,24 @@ class DoctorReportsDAO:
                 "sales": sales_amt,
                 "purchase": purch_cost,
                 "net_profit": profit,
+                "cost_not_recorded": cnr_count > 0,
+                "cost_not_recorded_count": cnr_count,
             })
 
+        total_cnr_lines = sum(r["cost_not_recorded_count"] for r in rows)
+        total_cnr_items = sum(1 for r in rows if r["cost_not_recorded"])
+        total_cnr_sales = round(
+            sum(g["sales_amount"] - g["known_cost_sales"] for g in grouped.values()), 2
+        )
         summary = {
             "total_items": len(rows),
             "total_qty": round(sum(r["sales_qty"] for r in rows), 2),
             "total_sales": round(sum(r["sales"] for r in rows), 2),
             "total_purchase": round(sum(r["purchase"] for r in rows), 2),
             "total_net_profit": round(sum(r["net_profit"] for r in rows), 2),
+            "cost_not_recorded_count": total_cnr_lines,
+            "cost_not_recorded_items": total_cnr_items,
+            "cost_not_recorded_sales": total_cnr_sales,
         }
         return {"rows": rows, "summary": summary}
 

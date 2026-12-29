@@ -1362,13 +1362,20 @@ class DailyProfitItemwisePage(_BaseSalesReportPage):
         rows = data.get("rows", [])
         summary = data.get("summary", {})
 
+        cnr_count = int(summary.get("cost_not_recorded_count") or 0)
+        line3 = (
+            f"Total Items: {summary.get('total_items', 0)}  |  "
+            f"Total Profit: ₹{summary.get('total_net_profit', 0.0):,.2f}"
+        )
+        if cnr_count > 0:
+            line3 += f"  |  Cost not recorded: {cnr_count}"
         store_name, store_address = get_default_store_identity()
         header = ReportHeaderData(
             store_name=store_name,
             store_address=store_address,
             header_line_1="DAILY PROFIT ITEMWISE REPORT",
             header_line_2=f"From: {fmt_date_dash(from_iso)} To: {fmt_date_dash(to_iso)}",
-            header_line_3=f"Total Items: {summary.get('total_items', 0)}  |  Total Profit: ₹{summary.get('total_net_profit', 0.0):,.2f}",
+            header_line_3=line3,
         )
 
         cols = [
@@ -1408,6 +1415,10 @@ class DailyProfitItemwisePage(_BaseSalesReportPage):
                 sales_amt = float(r.get("sales") or 0.0)
                 purch_cost = float(r.get("purchase") or 0.0)
                 profit = float(r.get("net_profit") or 0.0)
+                if r.get("cost_not_recorded") and purch_cost == 0.0 and profit == 0.0:
+                    profit_text = "\u2014"
+                else:
+                    profit_text = f"{profit:,.2f}"
 
                 cells = [
                     str(idx),
@@ -1416,7 +1427,7 @@ class DailyProfitItemwisePage(_BaseSalesReportPage):
                     fmt_qty(qty),
                     f"{sales_amt:,.2f}",
                     f"{purch_cost:,.2f}",
-                    f"{profit:,.2f}",
+                    profit_text,
                 ]
                 blocks.append(
                     ReportBlock(
@@ -1448,6 +1459,20 @@ class DailyProfitItemwisePage(_BaseSalesReportPage):
                     },
                 )
             )
+
+            if cnr_count > 0:
+                blocks.append(
+                    ReportBlock(
+                        kind=BlockKind.SUMMARY_BOX,
+                        height=22.0,
+                        data={
+                            "text": (
+                                f"Cost not recorded: {cnr_count} line(s) excluded from profit "
+                                f"(sales ₹{float(summary.get('cost_not_recorded_sales', 0.0) or 0.0):,.2f})"
+                            )
+                        },
+                    )
+                )
 
         pages = paginate_sales_blocks(header, blocks, table_header_block, orientation="portrait")
         self._pages = pages

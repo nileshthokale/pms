@@ -253,6 +253,11 @@ class DailyProfitCostReportWidget(QWidget):
 
                 p_item = QTableWidgetItem(f"{float(day['total_profit']):,.2f}")
                 p_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                day_cnr = int(day.get("cost_not_recorded_count") or 0)
+                if day_cnr > 0:
+                    p_item.setToolTip(
+                        f"{day_cnr} item(s) — cost not recorded (excluded from profit)"
+                    )
                 self.table.setItem(i, 3, p_item)
 
             # Last Row: Total of all days
@@ -272,19 +277,27 @@ class DailyProfitCostReportWidget(QWidget):
             tot_cost.setFont(QFont("Segoe UI", 10, QFont.Bold))
             self.table.setItem(tot_row_idx, 2, tot_cost)
 
+            cnr_total = int(totals.get("cost_not_recorded_count") or 0)
             tot_prof = QTableWidgetItem(f"{float(totals.get('total_profit', 0.0)):,.2f}")
             tot_prof.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             tot_prof.setFont(QFont("Segoe UI", 10, QFont.Bold))
+            if cnr_total > 0:
+                tot_prof.setToolTip(
+                    f"{cnr_total} item(s) — cost not recorded (excluded from profit)"
+                )
             self.table.setItem(tot_row_idx, 3, tot_prof)
             self.table.setRowHeight(tot_row_idx, 32)
 
-            self.lbl_summary.setText(
+            summary_text = (
                 f"Days: {len(daily_rows)}  |  "
                 f"Records: {len(rows)}  |  "
                 f"Total Net Sales: ₹{totals.get('total_net_sales', 0.0):,.2f}  |  "
                 f"Total Purchase Cost: ₹{totals.get('total_purchase_cost', 0.0):,.2f}  |  "
                 f"Total Profit: ₹{totals.get('total_profit', 0.0):,.2f}"
             )
+            if cnr_total > 0:
+                summary_text += f"  |  Cost not recorded: {cnr_total}"
+            self.lbl_summary.setText(summary_text)
         else:
             # Single day entered: show total row for that day
             self.table.setRowCount(1)
@@ -306,19 +319,27 @@ class DailyProfitCostReportWidget(QWidget):
             tot_cost.setFont(QFont("Segoe UI", 10, QFont.Bold))
             self.table.setItem(0, 2, tot_cost)
 
+            cnr_total = int(totals.get("cost_not_recorded_count") or 0)
             tot_prof = QTableWidgetItem(f"{float(totals.get('total_profit', 0.0)):,.2f}")
             tot_prof.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             tot_prof.setFont(QFont("Segoe UI", 10, QFont.Bold))
+            if cnr_total > 0:
+                tot_prof.setToolTip(
+                    f"{cnr_total} item(s) — cost not recorded (excluded from profit)"
+                )
             self.table.setItem(0, 3, tot_prof)
             self.table.setRowHeight(0, 36)
 
-            self.lbl_summary.setText(
+            summary_text = (
                 f"Date: {date_str}  |  "
                 f"Records: {len(rows)}  |  "
                 f"Total Net Sales: ₹{totals.get('total_net_sales', 0.0):,.2f}  |  "
                 f"Total Purchase Cost: ₹{totals.get('total_purchase_cost', 0.0):,.2f}  |  "
                 f"Total Profit: ₹{totals.get('total_profit', 0.0):,.2f}"
             )
+            if cnr_total > 0:
+                summary_text += f"  |  Cost not recorded: {cnr_total}"
+            self.lbl_summary.setText(summary_text)
 
         self._pages = self._build_report_pages(rows, totals, from_iso, to_iso, daily_rows)
         self.btn_print.setEnabled(bool(rows))
@@ -344,16 +365,20 @@ class DailyProfitCostReportWidget(QWidget):
             if is_multi_day
             else f"Date: {fmt_date_dash(from_iso)}"
         )
+        cnr_total = int(totals.get("cost_not_recorded_count") or 0)
+        line3 = (
+            f"Total Net Sales: ₹{float(totals.get('total_net_sales', 0.0) or 0.0):,.2f}  |  "
+            f"Total Purchase Cost: ₹{float(totals.get('total_purchase_cost', 0.0) or 0.0):,.2f}  |  "
+            f"Total Profit: ₹{float(totals.get('total_profit', 0.0) or 0.0):,.2f}"
+        )
+        if cnr_total > 0:
+            line3 += f"  |  Cost not recorded: {cnr_total}"
         header = ReportHeaderData(
             store_name=store_name,
             store_address=store_address,
             header_line_1="DAILY PROFIT CALCULATION",
             header_line_2=date_str,
-            header_line_3=(
-                f"Total Net Sales: ₹{float(totals.get('total_net_sales', 0.0) or 0.0):,.2f}  |  "
-                f"Total Purchase Cost: ₹{float(totals.get('total_purchase_cost', 0.0) or 0.0):,.2f}  |  "
-                f"Total Profit: ₹{float(totals.get('total_profit', 0.0) or 0.0):,.2f}"
-            ),
+            header_line_3=line3,
         )
 
         cols = [
@@ -422,6 +447,20 @@ class DailyProfitCostReportWidget(QWidget):
                     kind=BlockKind.GRAND_TOTAL,
                     height=24.0,
                     data={"custom_cells": custom_cells},
+                )
+            )
+
+        if cnr_total > 0:
+            blocks.append(
+                ReportBlock(
+                    kind=BlockKind.SUMMARY_BOX,
+                    height=22.0,
+                    data={
+                        "text": (
+                            f"Cost not recorded: {cnr_total} item(s) excluded from profit "
+                            f"(sales ₹{float(totals.get('cost_not_recorded_sales', 0.0) or 0.0):,.2f})"
+                        )
+                    },
                 )
             )
 
