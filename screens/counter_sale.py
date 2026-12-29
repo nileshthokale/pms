@@ -2048,6 +2048,10 @@ class _BillItemRow:
         }
 
 
+_UNKNOWN_COST_DISPLAY = "\u2014"
+_UNKNOWN_COST_TOOLTIP = "Cost rate not available"
+
+
 def _compute_line_profit(row: _BillItemRow) -> tuple[float, float]:
     """Calculate (customer_saving, yours_gross_profit) for a single bill line item.
 
@@ -2060,6 +2064,8 @@ def _compute_line_profit(row: _BillItemRow) -> tuple[float, float]:
       unit_cost = cost_rate / pack_factor
       line_cost = sale_qty * unit_cost
       profit = amount - line_cost
+    When both net_rate and purchase_rate are 0 / unavailable, yours_profit is 0.0
+    and ``row._cost_unknown`` is set to True so UI can show ``—`` with tooltip.
     """
     ps_str = str(getattr(row, "pack_size", "1") or "1").strip()
     pack_factor = 1
@@ -2094,23 +2100,42 @@ def _compute_line_profit(row: _BillItemRow) -> tuple[float, float]:
     if cost_rate > 0.0:
         line_cost = _round2(sale_qty * (cost_rate / pack_factor))
         yours_profit = _round2(amount - line_cost)
+        row._cost_unknown = False
     else:
-        # If cost rate is unavailable/0, do not invent a fake cost
-        yours_profit = amount
+        # Cost rate is unavailable/0: never treat full sale amount as profit
+        yours_profit = 0.0
+        row._cost_unknown = True
 
     return customer_saving, yours_profit
 
 
-def _compute_bill_savings_and_profit(item_rows, bill_discount: float) -> tuple[float, float]:
-    """Calculate (total_customer_saving, total_yours_profit) for the bill."""
+def _compute_bill_profit_summary(
+    item_rows, bill_discount: float
+) -> tuple[float, float, bool, int]:
+    """Return (total_customer_saving, total_yours_profit, has_unknown_cost, unknown_count)."""
     total_savings = 0.0
     total_profit = 0.0
+    unknown_count = 0
     for r in item_rows:
         sav, prof = _compute_line_profit(r)
         total_savings += sav
         total_profit += prof
+        if getattr(r, "_cost_unknown", False):
+            unknown_count += 1
     total_savings = _round2(total_savings + bill_discount)
-    total_profit = _round2(total_profit - bill_discount)
+    has_unknown = unknown_count > 0
+    if item_rows and unknown_count == len(item_rows):
+        total_profit = 0.0
+    else:
+        total_profit = _round2(total_profit - bill_discount)
+    return total_savings, total_profit, has_unknown, unknown_count
+
+
+def _compute_bill_savings_and_profit(item_rows, bill_discount: float) -> tuple[float, float]:
+    """Calculate (total_customer_saving, total_yours_profit) for the bill."""
+    total_savings, total_profit, _has_unknown, _unknown_count = _compute_bill_profit_summary(
+        item_rows, bill_discount
+    )
     return total_savings, total_profit
 
 
@@ -5850,16 +5875,31 @@ class _SalePanel(QWidget):
         self.net_amt_label.setText(f"{net:.2f}")
 
         # Compute Customer Saving and Yours (Gross Profit)
-        savings, yours = _compute_bill_savings_and_profit(self._item_rows, bill_disc)
+        savings, yours, has_unknown_cost, _unknown_count = _compute_bill_profit_summary(
+            self._item_rows, bill_disc
+        )
+        yours_text = _UNKNOWN_COST_DISPLAY if has_unknown_cost else f"{yours:.2f}"
+        yours_tip = _UNKNOWN_COST_TOOLTIP if has_unknown_cost else ""
+
         if hasattr(self, "customer_saving_label"):
             self.customer_saving_label.setText(f"{savings:.2f}")
         if hasattr(self, "yours_label"):
-            self.yours_label.setText(f"{yours:.2f}")
+            self.yours_label.setText(yours_text)
+            self.yours_label.setToolTip(yours_tip)
 
         if hasattr(self, "strip_saving_label"):
             self.strip_saving_label.setText(f"{savings:.2f}")
         if hasattr(self, "strip_yours_label"):
-            self.strip_yours_label.setText(f"{yours:.2f}")
+            self.strip_yours_label.setText(yours_text)
+            self.strip_yours_label.setToolTip(yours_tip)
+
+        if hasattr(self, "_table"):
+            for i, r in enumerate(self._item_rows):
+                amt_item = self._table.item(i, 9)
+                if amt_item is not None:
+                    amt_item.setToolTip(
+                        _UNKNOWN_COST_TOOLTIP if getattr(r, "_cost_unknown", False) else ""
+                    )
 
         self._emit_totals()
 
@@ -8722,8 +8762,10 @@ class CounterSalePage(QWidget):
         self._status_items_label.setText(f"Total Items: {items_cnt}")
         savings = self._sale_panel.customer_saving_label.text() if hasattr(self._sale_panel, "customer_saving_label") else "0.00"
         self._status_saving_label.setText(f"Customer Saving: {savings}")
-        yours = self._sale_panel.yours_label.text() if hasattr(self._sale_panel, "yours_label") else "0.00"
+        yours_lbl = getattr(self._sale_panel, "yours_label", None)
+        yours = yours_lbl.text() if yours_lbl is not None else "0.00"
         self._status_yours_label.setText(f"Yours: {yours}")
+        self._status_yours_label.setToolTip(yours_lbl.toolTip() if yours_lbl is not None else "")
 
         _, _, _, net = self._combined_open_bill_totals()
         self._status_bills_total_label.setText(f"Bill(s) Total: {net:.2f}")

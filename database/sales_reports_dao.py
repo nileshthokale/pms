@@ -435,9 +435,13 @@ class SalesReportsDAO:
             qty = float(r.get("sale_qty") or 0.0)
             amt = float(r.get("amount") or 0.0)
             rate = float(r.get("purchase_rate") or 0.0)
-            factor = pack_factor(r.get("pack_size", "1"))
-            unit_cost = (rate / factor) if factor > 0 else rate
-            cost = qty * unit_cost
+            cost_unknown = rate <= 0.0
+            if cost_unknown:
+                cost = 0.0
+            else:
+                factor = pack_factor(r.get("pack_size", "1"))
+                unit_cost = (rate / factor) if factor > 0 else rate
+                cost = qty * unit_cost
 
             if item_id not in grouped:
                 grouped[item_id] = {
@@ -446,17 +450,24 @@ class SalesReportsDAO:
                     "unit_name": r["unit_name"],
                     "sales_qty": 0.0,
                     "sales_amount": 0.0,
+                    "known_cost_sales": 0.0,
                     "purchase_cost": 0.0,
+                    "cost_not_recorded_count": 0,
                 }
             grouped[item_id]["sales_qty"] += qty
             grouped[item_id]["sales_amount"] += amt
-            grouped[item_id]["purchase_cost"] += cost
+            if cost_unknown:
+                grouped[item_id]["cost_not_recorded_count"] += 1
+            else:
+                grouped[item_id]["known_cost_sales"] += amt
+                grouped[item_id]["purchase_cost"] += cost
 
         rows: List[Dict[str, Any]] = []
         for g in sorted(grouped.values(), key=lambda x: str(x["item_name"]).upper()):
             sales_amt = round(g["sales_amount"], 2)
             purch_cost = round(g["purchase_cost"], 2)
-            profit = round(sales_amt - purch_cost, 2)
+            profit = round(g["known_cost_sales"] - purch_cost, 2)
+            cnr_count = int(g["cost_not_recorded_count"])
             rows.append({
                 "item_id": g["item_id"],
                 "item_name": g["item_name"],
@@ -465,14 +476,24 @@ class SalesReportsDAO:
                 "sales": sales_amt,
                 "purchase": purch_cost,
                 "net_profit": profit,
+                "cost_not_recorded": cnr_count > 0,
+                "cost_not_recorded_count": cnr_count,
             })
 
+        total_cnr_lines = sum(r["cost_not_recorded_count"] for r in rows)
+        total_cnr_items = sum(1 for r in rows if r["cost_not_recorded"])
+        total_cnr_sales = round(
+            sum(g["sales_amount"] - g["known_cost_sales"] for g in grouped.values()), 2
+        )
         summary = {
             "total_items": len(rows),
             "total_qty": round(sum(r["sales_qty"] for r in rows), 2),
             "total_sales": round(sum(r["sales"] for r in rows), 2),
             "total_purchase": round(sum(r["purchase"] for r in rows), 2),
             "total_net_profit": round(sum(r["net_profit"] for r in rows), 2),
+            "cost_not_recorded_count": total_cnr_lines,
+            "cost_not_recorded_items": total_cnr_items,
+            "cost_not_recorded_sales": total_cnr_sales,
         }
         return {"rows": rows, "summary": summary}
 
@@ -618,6 +639,7 @@ class SalesReportsDAO:
             # Compute purchase cost and profit for each group
             rows: List[Dict[str, Any]] = []
             cost_map: Dict[Tuple[int, str], float] = {}
+            cost_unknown_map: Dict[Tuple[int, str], bool] = {}
             sr_no = 1
             for key in sorted(grouped.keys(), key=lambda k: (grouped[k]["item_name"].upper(), grouped[k]["batch_no"].upper())):
                 g = grouped[key]
@@ -696,38 +718,55 @@ class SalesReportsDAO:
 
                     if total_received_units > 0:
                         net_purchase = total_gross - total_discount_amt + total_gst_amt
-                        actual_cost_per_tablet = round(net_purchase / total_received_units, 2)
+                        cost_unknown = net_purchase <= 0.0
+                        actual_cost_per_tablet = 0.0 if cost_unknown else round(net_purchase / total_received_units, 2)
                         purch_rate = round(total_gross / total_pay_units, 2) if total_pay_units > 0 else round(pr_rate / p_factor, 2)
                         purch_discount = round((total_discount_amt / total_gross) * 100.0, 2) if total_gross > 0 else 0.0
                         free_quantity = round(total_free_units, 2)
                     else:
                         pr_rate = float(p_records[0].get("rate") or p_records[0].get("purchase_rate") or 0.0)
+                        cost_unknown = pr_rate <= 0.0
                         purch_rate = round(pr_rate / factor, 2) if factor > 0 else round(pr_rate, 2)
-                        actual_cost_per_tablet = round(purch_rate * (1.0 + applied_gst_pct / 100.0), 2)
+                        actual_cost_per_tablet = 0.0 if cost_unknown else round(purch_rate * (1.0 + applied_gst_pct / 100.0), 2)
                         purch_discount = 0.0
                         free_quantity = 0.0
                 else:
                     # Fallback to stock_batch / item rate
                     gst_pct = float(item_gst_val) if item_gst_val is not None else 0.0
                     applied_gst_pct = gst_pct
-                    if g.get("sb_net_rate"):
+                    sb_net = float(g.get("sb_net_rate") or 0.0)
+                    sb_purch = float(g.get("sb_purchase_rate") or 0.0)
+                    base_rate = float(g.get("item_rate") or 0.0)
+                    if sb_net > 0.0:
                         # sb_net_rate already includes GST and free qty
-                        actual_cost_per_tablet = round(float(g["sb_net_rate"]) / factor, 2)
+                        cost_unknown = False
+                        actual_cost_per_tablet = round(sb_net / factor, 2)
                         purch_rate = actual_cost_per_tablet
-                    elif g.get("sb_purchase_rate"):
+                    elif sb_purch > 0.0:
                         # sb_purchase_rate already includes GST per paid pack
-                        actual_cost_per_tablet = round(float(g["sb_purchase_rate"]) / factor, 2)
+                        cost_unknown = False
+                        actual_cost_per_tablet = round(sb_purch / factor, 2)
                         purch_rate = actual_cost_per_tablet
-                    else:
-                        base_rate = float(g.get("item_rate") or 0.0)
+                    elif base_rate > 0.0:
+                        cost_unknown = False
                         actual_cost_per_tablet = round((base_rate * (1.0 + gst_pct / 100.0)) / factor, 2) if factor > 0 else round(base_rate * (1.0 + gst_pct / 100.0), 2)
                         purch_rate = round(base_rate / factor, 2) if factor > 0 else round(base_rate, 2)
+                    else:
+                        cost_unknown = True
+                        actual_cost_per_tablet = 0.0
+                        purch_rate = 0.0
                     purch_discount = 0.0
                     free_quantity = 0.0
 
-                cost_map[key] = actual_cost_per_tablet
-                total_purch_cost = round(sold_qty * actual_cost_per_tablet, 2)
-                profit = round(net_sales - total_purch_cost, 2)
+                cost_unknown_map[key] = cost_unknown
+                if cost_unknown:
+                    cost_map[key] = 0.0
+                    total_purch_cost = 0.0
+                    profit = 0.0
+                else:
+                    cost_map[key] = actual_cost_per_tablet
+                    total_purch_cost = round(sold_qty * actual_cost_per_tablet, 2)
+                    profit = round(net_sales - total_purch_cost, 2)
 
                 rows.append({
                     "sr_no": sr_no,
@@ -745,6 +784,7 @@ class SalesReportsDAO:
                     "total_net_sales": net_sales,
                     "total_purchase_cost": total_purch_cost,
                     "total_profit": profit,
+                    "cost_not_recorded": cost_unknown,
                 })
                 sr_no += 1
 
@@ -753,27 +793,39 @@ class SalesReportsDAO:
             for d in sorted(day_grouped.keys()):
                 d_net_sales = 0.0
                 d_purchase_cost = 0.0
+                d_profit = 0.0
+                d_cost_not_recorded = 0
                 for d_key, d_vals in day_grouped[d].items():
                     s_qty = d_vals["sale_qty"]
                     s_amt = d_vals["sales_amount"]
-                    c_tab = cost_map.get(d_key, 0.0)
-                    p_cost = s_qty * c_tab
                     d_net_sales += s_amt
-                    d_purchase_cost += p_cost
+                    if cost_unknown_map.get(d_key, False):
+                        if s_qty > 0:
+                            d_cost_not_recorded += 1
+                    else:
+                        c_tab = cost_map.get(d_key, 0.0)
+                        p_cost = s_qty * c_tab
+                        d_purchase_cost += p_cost
+                        d_profit += (s_amt - p_cost)
                 if d_net_sales > 0 or d_purchase_cost > 0:
                     daily_rows.append({
                         "date": d,
                         "total_net_sales": round(d_net_sales, 2),
                         "total_purchase_cost": round(d_purchase_cost, 2),
-                        "total_profit": round(d_net_sales - d_purchase_cost, 2),
+                        "total_profit": round(d_profit, 2),
+                        "cost_not_recorded_count": d_cost_not_recorded,
                     })
 
+            cnr_count = sum(1 for r in rows if r["cost_not_recorded"])
+            cnr_sales = round(sum(r["total_net_sales"] for r in rows if r["cost_not_recorded"]), 2)
             summary = {
                 "total_records": len(rows),
                 "total_sold_qty": round(sum(r["total_sold_qty"] for r in rows), 2),
                 "total_net_sales": round(sum(r["total_net_sales"] for r in rows), 2),
                 "total_purchase_cost": round(sum(r["total_purchase_cost"] for r in rows), 2),
                 "total_profit": round(sum(r["total_profit"] for r in rows), 2),
+                "cost_not_recorded_count": cnr_count,
+                "cost_not_recorded_sales": cnr_sales,
             }
             return {"rows": rows, "summary": summary, "daily_rows": daily_rows}
         finally:
