@@ -25,7 +25,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -148,6 +148,9 @@ class SalesHistoryPatientSearchTests(unittest.TestCase):
 
     def _make_page(self) -> SalesHistoryPage:
         page = SalesHistoryPage()
+        page._from_date.setDate(QDate(2026, 1, 1))
+        page._to_date.setDate(QDate(2026, 12, 31))
+        page._perform_search()
         page.show()
         self._pump()
         self.addCleanup(lambda: (page.hide(), page.deleteLater()))
@@ -214,8 +217,16 @@ class SalesHistoryPatientSearchTests(unittest.TestCase):
         self.assertEqual(self._search(page, "SANJAY"), ["MR SANJAY BANSODE"])
         self.assertEqual(self._search(page, "MIRA NOBODY"), [])
 
-        # Reset restores every saved bill.
+        # Reset clears patient text and resets From/To back to today.
         page._on_reset_clicked()
+        self._pump()
+        self.assertEqual(page._patient_edit.text(), "")
+        self.assertEqual(page._from_date.date(), QDate.currentDate())
+        self.assertEqual(page._to_date.date(), QDate.currentDate())
+        # Widening From/To back to 2026 shows every saved bill.
+        page._from_date.setDate(QDate(2026, 1, 1))
+        page._to_date.setDate(QDate(2026, 12, 31))
+        page._on_search_clicked()
         self._pump()
         self.assertEqual(page._table.rowCount(), len(self._PATIENTS))
 
@@ -296,8 +307,8 @@ class SalesHistoryPatientSearchTests(unittest.TestCase):
         # patient matches.
         page._patient_edit.setText("THORVE")
         page._date_check.setChecked(True)
-        page._from_date.setDate(page._from_date.date().addDays(1))
-        page._to_date.setDate(page._to_date.date().addDays(2))
+        page._from_date.setDate(QDate.currentDate().addDays(1))
+        page._to_date.setDate(QDate.currentDate().addDays(2))
         page._on_search_clicked()
         self._pump()
         self.assertEqual(self._table_names(page), [])

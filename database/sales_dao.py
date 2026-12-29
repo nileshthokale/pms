@@ -1030,6 +1030,49 @@ class SalesDAO:
         finally:
             conn.close()
 
+    _SALE_DATE_ISO_SQL = (
+        "CASE "
+        "WHEN trim(si.sale_date) GLOB '[0-9][0-9]/[0-9][0-9]/[0-9][0-9][0-9][0-9]*' "
+        "THEN substr(trim(si.sale_date), 7, 4) || '-' || substr(trim(si.sale_date), 4, 2) || '-' || substr(trim(si.sale_date), 1, 2) "
+        "WHEN trim(si.sale_date) GLOB '[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9][0-9]*' "
+        "THEN substr(trim(si.sale_date), 7, 4) || '-' || substr(trim(si.sale_date), 4, 2) || '-' || substr(trim(si.sale_date), 1, 2) "
+        "WHEN trim(si.sale_date) GLOB '[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]*' "
+        "THEN substr(trim(si.sale_date), 1, 4) || '-' || substr(trim(si.sale_date), 6, 2) || '-' || substr(trim(si.sale_date), 9, 2) "
+        "ELSE substr(trim(si.sale_date), 1, 10) "
+        "END"
+    )
+
+    @staticmethod
+    def _normalize_date_to_iso(value: str | None) -> str:
+        """Normalize ISO (YYYY-MM-DD / datetime) or legacy (DD/MM/YYYY, DD-MM-YYYY) dates to YYYY-MM-DD."""
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        date_part = raw.split("T", 1)[0].split(" ", 1)[0].strip()
+        if len(date_part) == 10 and date_part[4] == "-" and date_part[7] == "-":
+            return date_part
+        for sep in ("/", "-"):
+            parts = date_part.split(sep)
+            if (
+                len(parts) == 3
+                and len(parts[2]) == 4
+                and parts[0].isdigit()
+                and parts[1].isdigit()
+                and parts[2].isdigit()
+            ):
+                dd, mm, yyyy = parts
+                return f"{yyyy}-{mm.zfill(2)}-{dd.zfill(2)}"
+            if (
+                len(parts) == 3
+                and len(parts[0]) == 4
+                and parts[0].isdigit()
+                and parts[1].isdigit()
+                and parts[2].isdigit()
+            ):
+                yyyy, mm, dd = parts
+                return f"{yyyy}-{mm.zfill(2)}-{dd.zfill(2)}"
+        return date_part[:10]
+
     @staticmethod
     def search_sales_history(
         *,
@@ -1109,12 +1152,15 @@ class SalesDAO:
                 else:
                     clauses.append("si.bill_no LIKE ?")
                     params.append(f"{clean_bno}%")
-            if start_date and start_date.strip():
-                clauses.append("substr(si.sale_date, 1, 10) >= ?")
-                params.append(start_date.strip())
-            if end_date and end_date.strip():
-                clauses.append("substr(si.sale_date, 1, 10) <= ?")
-                params.append(end_date.strip())
+            date_expr = SalesDAO._SALE_DATE_ISO_SQL
+            start_iso = SalesDAO._normalize_date_to_iso(start_date)
+            end_iso = SalesDAO._normalize_date_to_iso(end_date)
+            if start_iso:
+                clauses.append(f"{date_expr} >= ?")
+                params.append(start_iso)
+            if end_iso:
+                clauses.append(f"{date_expr} <= ?")
+                params.append(end_iso)
             if doctor_id is not None:
                 clauses.append("si.doctor_id = ?")
                 params.append(doctor_id)
@@ -1143,7 +1189,7 @@ class SalesDAO:
                 LEFT JOIN customers c ON c.id = si.customer_id
                 LEFT JOIN doctors d ON d.id = si.doctor_id
                 {where}
-                ORDER BY si.sale_date DESC, si.id DESC
+                ORDER BY {date_expr} DESC, si.id DESC
                 LIMIT ? OFFSET ?
                 """,
                 (*params, limit, offset),
@@ -1277,13 +1323,16 @@ class SalesDAO:
                     clauses.append("si.patient_name LIKE ?")
                     params.append(f"%{word}%")
 
-            if start_date and start_date.strip():
-                clauses.append("substr(si.sale_date, 1, 10) >= ?")
-                params.append(start_date.strip())
+            date_expr = SalesDAO._SALE_DATE_ISO_SQL
+            start_iso = SalesDAO._normalize_date_to_iso(start_date)
+            end_iso = SalesDAO._normalize_date_to_iso(end_date)
+            if start_iso:
+                clauses.append(f"{date_expr} >= ?")
+                params.append(start_iso)
 
-            if end_date and end_date.strip():
-                clauses.append("substr(si.sale_date, 1, 10) <= ?")
-                params.append(end_date.strip())
+            if end_iso:
+                clauses.append(f"{date_expr} <= ?")
+                params.append(end_iso)
 
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
@@ -1307,7 +1356,7 @@ class SalesDAO:
                 FROM sales_invoices si
                 LEFT JOIN doctors d ON d.id = si.doctor_id
                 {where}
-                ORDER BY si.sale_date DESC, si.id DESC
+                ORDER BY {date_expr} DESC, si.id DESC
                 LIMIT ? OFFSET ?
                 """,
                 (*params, limit, offset),

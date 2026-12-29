@@ -17,7 +17,7 @@ from unittest import mock
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import QApplication
 
 from database.connection import get_connection, init_database
@@ -180,6 +180,8 @@ class TestPatientBillHistoryCrystalReportPrint(unittest.TestCase):
     def test_sales_history_page_print_and_pdf(self):
         """Verify SalesHistoryPage buttons trigger Counter Sale preview and PDF generator."""
         page = SalesHistoryPage()
+        page._from_date.setDate(QDate(2020, 1, 1))
+        page._to_date.setDate(QDate(2030, 12, 31))
         page._patient_edit.setText("SURESH PATIL")
         page._perform_search()
 

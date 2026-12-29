@@ -1155,7 +1155,8 @@ class SalesHistoryPage(QWidget):
         self._from_date.setCalendarPopup(True)
         self._from_date.setDisplayFormat("dd/MM/yyyy")
         self._from_date.setDate(QDate.currentDate())
-        self._from_date.setFixedWidth(115)
+        self._from_date.setFixedWidth(132)
+        self._from_date.userDateChanged.connect(self._on_user_date_changed)
         from_box.addWidget(self._from_date)
         row.addLayout(from_box)
 
@@ -1169,7 +1170,8 @@ class SalesHistoryPage(QWidget):
         self._to_date.setCalendarPopup(True)
         self._to_date.setDisplayFormat("dd/MM/yyyy")
         self._to_date.setDate(QDate.currentDate())
-        self._to_date.setFixedWidth(115)
+        self._to_date.setFixedWidth(132)
+        self._to_date.userDateChanged.connect(self._on_user_date_changed)
         to_box.addWidget(self._to_date)
         row.addLayout(to_box)
 
@@ -1190,9 +1192,11 @@ class SalesHistoryPage(QWidget):
         filter_layout.addLayout(row)
         layout.addWidget(self._filter_box)
 
-        # Retained as internal attributes for backwards compatibility
+        # Retained as internal attributes for backwards compatibility.
+        # Keep date filtering enabled by default so the visible From/To
+        # pickers (defaulting to today) always match the executed query.
         self._date_check = QCheckBox("Filter by Date:")
-        self._date_check.setChecked(False)
+        self._date_check.setChecked(True)
         self._fy_combo = QComboBox()
         self._fy_combo.addItem("All Financial Years", userData=None)
         self._fy_combo.currentIndexChanged.connect(self._on_fy_changed)
@@ -1308,7 +1312,7 @@ class SalesHistoryPage(QWidget):
         """Called by the main-window navigation bar when viewing a different FY."""
         self._history_financial_year = dict(year) if year else None
         if not year:
-            self._date_check.setChecked(False)
+            self._date_check.setChecked(True)
             self._set_default_dates()
             if hasattr(self, "_fy_combo"):
                 self._fy_combo.setCurrentIndex(0)
@@ -1344,6 +1348,14 @@ class SalesHistoryPage(QWidget):
         self._from_date.setEnabled(checked)
         self._to_date.setEnabled(checked)
 
+    def _on_user_date_changed(self, _date=None):
+        """Ensure manual From/To edits take priority over any hidden FY filter."""
+        if hasattr(self, "_fy_combo") and self._fy_combo.currentIndex() != 0:
+            self._fy_combo.blockSignals(True)
+            self._fy_combo.setCurrentIndex(0)
+            self._fy_combo.blockSignals(False)
+        self._date_check.setChecked(True)
+
     def _on_search_clicked(self):
         self._patient_edit.hide_suggestions()
         self._current_page = 1
@@ -1353,7 +1365,7 @@ class SalesHistoryPage(QWidget):
         self._patient_edit.clear_filter()
         if hasattr(self, "_fy_combo"):
             self._fy_combo.setCurrentIndex(0)
-        self._date_check.setChecked(False)
+        self._date_check.setChecked(True)
         self._set_default_dates()
         self._current_page = 1
         self._perform_search()
@@ -1364,7 +1376,11 @@ class SalesHistoryPage(QWidget):
 
         start_date = ""
         end_date = ""
-        if self._date_check.isChecked():
+        fy = self._fy_combo.currentData() if hasattr(self, "_fy_combo") else None
+        if fy:
+            start_date = fy.get("start_date") or ""
+            end_date = fy.get("end_date") or ""
+        elif self._date_check.isChecked():
             if self._from_date.date() > self._to_date.date():
                 QMessageBox.warning(
                     self,

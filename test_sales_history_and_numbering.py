@@ -347,6 +347,8 @@ class SalesHistoryAndNumberingTests(unittest.TestCase):
         )
 
         hist_page = SalesHistoryPage()
+        hist_page._from_date.setDate(QDate(2025, 1, 1))
+        hist_page._to_date.setDate(QDate(2026, 12, 31))
         hist_page.show()
         self._pump()
         self.addCleanup(lambda: (hist_page.hide(), hist_page.deleteLater()))
@@ -426,7 +428,16 @@ class SalesHistoryAndNumberingTests(unittest.TestCase):
         self.assertTrue(hasattr(hist_page, "_fy_combo"))
         self.assertEqual(hist_page._fy_combo.itemText(0), "All Financial Years")
 
-        # By default (All Financial Years), bills from all years appear
+        # By default, From/To = today and date filtering is active.
+        self.assertEqual(hist_page._from_date.date(), QDate.currentDate())
+        self.assertEqual(hist_page._to_date.date(), QDate.currentDate())
+        self.assertTrue(hist_page._date_check.isChecked())
+
+        # Widening From/To across all years shows bills from all years.
+        hist_page._from_date.setDate(QDate.fromString("2025-01-01", "yyyy-MM-dd"))
+        hist_page._to_date.setDate(QDate.fromString("2026-12-31", "yyyy-MM-dd"))
+        hist_page._on_search_clicked()
+        self._pump()
         all_bills = [hist_page._table.item(r, 0).text() for r in range(hist_page._table.rowCount())]
         self.assertIn("CS-FY-START", all_bills)
         self.assertIn("CS-FY-END", all_bills)
@@ -505,6 +516,8 @@ class SalesHistoryAndNumberingTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_10_day_and_night_mode_compatibility(self):
         hist_page = SalesHistoryPage()
+        hist_page._from_date.setDate(QDate(2025, 1, 1))
+        hist_page._to_date.setDate(QDate(2026, 12, 31))
         hist_page.show()
         self._pump()
         self.addCleanup(lambda: (hist_page.hide(), hist_page.deleteLater()))
@@ -621,6 +634,8 @@ class SalesHistoryAndNumberingTests(unittest.TestCase):
 
         # 3. Test SalesHistoryPage results table
         hist_page = SalesHistoryPage()
+        hist_page._from_date.setDate(QDate(2025, 1, 1))
+        hist_page._to_date.setDate(QDate(2026, 12, 31))
         hist_page.show()
         self._pump()
         self.addCleanup(lambda: (hist_page.hide(), hist_page.deleteLater()))

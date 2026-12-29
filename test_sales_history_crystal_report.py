@@ -215,7 +215,16 @@ class SalesHistoryCrystalReportTests(unittest.TestCase):
         self._pump()
         self.addCleanup(lambda: (page.hide(), page.deleteLater()))
 
-        # By default, all 3 bills appear
+        # By default, From/To = today and date filtering is active.
+        self.assertEqual(page._from_date.date(), QDate.currentDate())
+        self.assertEqual(page._to_date.date(), QDate.currentDate())
+        self.assertTrue(page._date_check.isChecked())
+
+        # Wide date range shows all 3 bills.
+        page._from_date.setDate(QDate(2026, 1, 1))
+        page._to_date.setDate(QDate(2026, 12, 31))
+        page._perform_search()
+        self._pump()
         all_ids = [
             page._table.item(r, 0).data(Qt.UserRole)
             for r in range(page._table.rowCount())
@@ -239,16 +248,13 @@ class SalesHistoryCrystalReportTests(unittest.TestCase):
         self.assertIn(id2, june_ids)
         self.assertNotIn(id3, june_ids)
 
-        # Reset returns all records
+        # Reset returns dates to today and clears patient filter.
         page._on_reset_clicked()
         self._pump()
-        reset_ids = [
-            page._table.item(r, 0).data(Qt.UserRole)
-            for r in range(page._table.rowCount())
-        ]
-        self.assertIn(id1, reset_ids)
-        self.assertIn(id2, reset_ids)
-        self.assertIn(id3, reset_ids)
+        self.assertEqual(page._patient_edit.text(), "")
+        self.assertEqual(page._from_date.date(), QDate.currentDate())
+        self.assertEqual(page._to_date.date(), QDate.currentDate())
+        self.assertTrue(page._date_check.isChecked())
 
     # ------------------------------------------------------------------
     # Test 3: Crystal Report page builder generates valid A4 landscape pages.
@@ -335,6 +341,8 @@ class SalesHistoryCrystalReportTests(unittest.TestCase):
     def test_05_page_open_report_action(self):
         self._insert_sale("B-301", "2026-06-12", "Action Patient")
         page = SalesHistoryPage()
+        page._from_date.setDate(QDate(2026, 6, 1))
+        page._to_date.setDate(QDate(2026, 6, 30))
         page.show()
         self._pump()
         self.addCleanup(lambda: (page.hide(), page.deleteLater()))
