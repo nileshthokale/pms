@@ -1703,18 +1703,22 @@ class DebitNotePage(QWidget):
             f"Are you sure you want to delete Debit Note {dn['voucher_no']}?\n\n"
             f"Supplier: {dn.get('supplier_name', '')}\n"
             f"Amount: {dn.get('total_amount', 0.0):.2f}\n\n"
-            "This will reverse stock deductions and any ledger accounting entries."
+            "This will reverse stock deductions and any ledger accounting entries, "
+            "and log this deletion in the audit log."
         )
-        res = QMessageBox.question(
+        from screens.audit_log_report import DeleteReasonDialog
+        dlg = DeleteReasonDialog(
             self,
-            "Confirm Delete",
-            msg,
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
+            title="Confirm Delete Debit Note",
+            summary=msg,
         )
-        if res == QMessageBox.Yes:
+        if dlg.exec() == QDialog.Accepted:
+            reason = dlg.reason()
+            if not reason:
+                QMessageBox.warning(self, "Delete Reason Required", "Please enter a non-empty reason.")
+                return
             try:
-                DebitNoteDAO.delete_debit_note(dn_id)
+                DebitNoteDAO.delete_debit_note(dn_id, reason=reason)
                 QMessageBox.information(self, "Deleted", f"Debit Note {dn['voucher_no']} deleted successfully.")
                 self._refresh_history()
             except Exception as e:

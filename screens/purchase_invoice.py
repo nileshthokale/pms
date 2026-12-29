@@ -3616,13 +3616,24 @@ class PurchaseInvoicePage(QWidget):
             f"Supplier: {invoice.get('supplier_name', '')}\n"
             f"Net Amount: {invoice.get('net_amount', 0.0):.2f}\n\n"
             "Deleting this purchase will reverse its stock effect, reverse its "
-            "accounting/ledger effect, and remove the source transaction.\n\n"
+            "accounting/ledger effect, remove the source transaction, and log "
+            "this deletion in the audit log.\n\n"
             "This action cannot be undone. Continue?"
         )
-        if QMessageBox.warning(self, "Confirm Purchase Delete", summary, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        from screens.audit_log_report import DeleteReasonDialog
+        dlg = DeleteReasonDialog(
+            self,
+            title="Confirm Purchase Delete",
+            summary=summary,
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+        reason = dlg.reason()
+        if not reason:
+            QMessageBox.warning(self, "Delete Reason Required", "Please enter a non-empty reason.")
             return
         try:
-            PurchaseDAO.delete_invoice(invoice_id, actor=auth.session.user)
+            PurchaseDAO.delete_invoice(invoice_id, actor=auth.session.user, reason=reason)
         except (auth.PermissionDenied, Exception) as exc:
             QMessageBox.critical(self, "Delete Purchase Failed", str(exc)); return
         self._hist_table.clearSelection()

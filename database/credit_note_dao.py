@@ -521,11 +521,25 @@ class CreditNoteDAO:
             conn.close()
 
     @staticmethod
-    def update_credit_note(cn_id: int, header: dict, items: list[dict]) -> bool:
+    def update_credit_note(
+        cn_id: int,
+        header: dict,
+        items: list[dict],
+        *,
+        reason: str = "",
+        actor: dict | None = None,
+    ) -> bool:
         conn = get_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
+
+            old_row = cur.execute(
+                "SELECT id, voucher_no, total_amount FROM credit_notes WHERE id = ?",
+                (cn_id,),
+            ).fetchone()
+            old_vno = str(old_row["voucher_no"] or "") if old_row else ""
+            old_total_amount = float(old_row["total_amount"] or 0.0) if old_row else 0.0
 
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_CREDIT_NOTE, cn_id, cur=cur)
@@ -670,6 +684,20 @@ class CreditNoteDAO:
             if add_to_ledger:
                 posting_engine.post_credit_note(cn_id, cur=cur)
 
+            if old_row is not None:
+                from database.audit_log_dao import AuditLogDAO
+                AuditLogDAO.record(
+                    module="CREDIT_NOTE",
+                    doc_id=cn_id,
+                    doc_no=old_vno or str(header.get("voucher_no") or ""),
+                    action="EDIT",
+                    old_amount=old_total_amount,
+                    new_amount=total_amount,
+                    reason=reason or str(header.get("audit_reason") or ""),
+                    actor=actor,
+                    cur=cur,
+                )
+
             conn.commit()
             return True
         except Exception:
@@ -679,14 +707,27 @@ class CreditNoteDAO:
             conn.close()
 
     @staticmethod
-    def delete_credit_note(cn_id: int) -> bool:
+    def delete_credit_note(
+        cn_id: int,
+        *,
+        reason: str = "",
+        actor: dict | None = None,
+    ) -> bool:
         from database import auth
-        if auth.session.user is not None:
+        if actor is not None:
+            if not auth.has_permission(actor, auth.PERM_DELETE_TRANSACTIONS):
+                raise auth.PermissionDenied("Permission required: delete_transactions")
+        elif auth.session.user is not None:
             auth.session.require(auth.PERM_DELETE_TRANSACTIONS)
         conn = get_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
+
+            old_row = cur.execute(
+                "SELECT id, voucher_no, total_amount FROM credit_notes WHERE id = ?",
+                (cn_id,),
+            ).fetchone()
 
             # Reverse the accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_CREDIT_NOTE, cn_id, cur=cur)
@@ -701,9 +742,9 @@ class CreditNoteDAO:
             ).fetchall()
             for it in items:
                 is_exp = SalesDAO.is_expired(it["expiry"] or "")
-                reason = (it["return_reason"] or "").strip()
+                reason_txt = (it["return_reason"] or "").strip()
                 is_unsellable = (
-                    reason in ("Breakage/Damage", "Expiry Return", "Quarantine")
+                    reason_txt in ("Breakage/Damage", "Expiry Return", "Quarantine")
                     or is_exp
                 )
                 if not is_unsellable:
@@ -717,6 +758,21 @@ class CreditNoteDAO:
                 (cn_id,),
             )
             cur.execute("DELETE FROM credit_notes WHERE id = ?", (cn_id,))
+
+            if old_row is not None:
+                from database.audit_log_dao import AuditLogDAO
+                AuditLogDAO.record(
+                    module="CREDIT_NOTE",
+                    doc_id=cn_id,
+                    doc_no=str(old_row["voucher_no"] or ""),
+                    action="DELETE",
+                    old_amount=float(old_row["total_amount"] or 0.0),
+                    new_amount=0.0,
+                    reason=reason,
+                    actor=actor,
+                    cur=cur,
+                )
+
             conn.commit()
             return True
         except Exception:

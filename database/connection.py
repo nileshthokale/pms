@@ -1361,6 +1361,51 @@ def init_database():
                 "ON legacy_id_map(entity, new_id)"
             )
 
+        # ── Immutable Bill Edit / Delete Audit Log ──
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bill_audit_log (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_name   TEXT    NOT NULL DEFAULT '',
+                user_role   TEXT    NOT NULL DEFAULT '',
+                event_time  TEXT    NOT NULL,
+                module      TEXT    NOT NULL,
+                doc_id      INTEGER NOT NULL,
+                doc_no      TEXT    NOT NULL DEFAULT '',
+                action      TEXT    NOT NULL,
+                old_amount  REAL    NOT NULL DEFAULT 0.0,
+                new_amount  REAL    NOT NULL DEFAULT 0.0,
+                reason      TEXT    NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bill_audit_log_time "
+            "ON bill_audit_log(event_time)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bill_audit_log_module_action "
+            "ON bill_audit_log(module, action)"
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_bill_audit_log_no_update
+            BEFORE UPDATE ON bill_audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'Audit log is immutable');
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_bill_audit_log_no_delete
+            BEFORE DELETE ON bill_audit_log
+            BEGIN
+                SELECT RAISE(ABORT, 'Audit log is immutable');
+            END
+            """
+        )
+
         conn.commit()
 
         # Runs after the commit above so that no transaction is open: PRAGMA

@@ -119,6 +119,7 @@ MENUS = {
         "Expiry Report",
         "Party Wise Report",
         "GST Report",
+        "Today's Edits & Deletes",
         {
             "Ledger": REPORT_LEDGER_SUBMENU,
         },

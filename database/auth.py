@@ -102,6 +102,7 @@ MENU_PERMISSIONS = {
     "User Master": PERM_USER_MANAGEMENT,
     "Financial Year": PERM_FINANCIAL_YEAR_MANAGEMENT,
     "Category Master": PERM_CATEGORY_MANAGEMENT,
+    "Today's Edits & Deletes": PERM_SECURITY_AUDIT,
 }
 
 # Exact permission required for every (menu, action) route in the app.
@@ -145,6 +146,8 @@ _ACTION_PERMISSIONS = {
     ("Master", "Financial Year"): PERM_FINANCIAL_YEAR_MANAGEMENT,
     ("Master", "Category Master"): PERM_CATEGORY_MANAGEMENT,
     ("Master", "Backup & Restore"): PERM_BACKUP,
+    ("Reports", "Today's Edits & Deletes"): PERM_SECURITY_AUDIT,
+    ("Master", "Today's Edits & Deletes"): PERM_SECURITY_AUDIT,
 }
 
 

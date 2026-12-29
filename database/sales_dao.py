@@ -835,7 +835,9 @@ class SalesDAO:
                        cgst_amount: float | None = None,
                        sgst_amount: float | None = None,
                        igst_amount: float | None = None,
-                       total_gst_amount: float | None = None) -> str:
+                       total_gst_amount: float | None = None,
+                       reason: str = "",
+                       actor: dict | None = None) -> str:
         """Update sale header/items, adjust stock, and repost accounting.
 
         Bill-number transitions:
@@ -872,11 +874,12 @@ class SalesDAO:
             cur.execute("BEGIN IMMEDIATE")
 
             old_row = cur.execute(
-                "SELECT bill_no, sale_date FROM sales_invoices WHERE id = ?",
+                "SELECT bill_no, sale_date, net_amount FROM sales_invoices WHERE id = ?",
                 (invoice_id,),
             ).fetchone()
             old_bill_no = str(old_row["bill_no"] or "").strip() if old_row else ""
             old_sale_date = str(old_row["sale_date"] or "").strip() if old_row else sale_date
+            old_net_amount = float(old_row["net_amount"] or 0.0) if old_row else 0.0
 
             needs_generate = False
             if new_is_walkin:
@@ -1039,6 +1042,20 @@ class SalesDAO:
             # Post the updated accounting effect inside THIS transaction
             posting_engine.post_counter_sale(invoice_id, cur=cur)
 
+            if old_row is not None:
+                from database.audit_log_dao import AuditLogDAO
+                AuditLogDAO.record(
+                    module="SALES",
+                    doc_id=invoice_id,
+                    doc_no=final_bill_no or old_bill_no,
+                    action="EDIT",
+                    old_amount=old_net_amount,
+                    new_amount=float(net_amount or 0.0),
+                    reason=reason,
+                    actor=actor,
+                    cur=cur,
+                )
+
             conn.commit()
             return final_bill_no
         except Exception:
@@ -1048,15 +1065,28 @@ class SalesDAO:
             conn.close()
 
     @staticmethod
-    def delete_invoice(invoice_id: int) -> None:
+    def delete_invoice(
+        invoice_id: int,
+        *,
+        reason: str = "",
+        actor: dict | None = None,
+    ) -> None:
         """Delete sales invoice, restore stock, and clean up empty batches."""
         from database import auth
-        if auth.session.user is not None:
+        if actor is not None:
+            if not auth.has_permission(actor, auth.PERM_DELETE_TRANSACTIONS):
+                raise auth.PermissionDenied("Permission required: delete_transactions")
+        elif auth.session.user is not None:
             auth.session.require(auth.PERM_DELETE_TRANSACTIONS)
         conn = get_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
+
+            old_row = cur.execute(
+                "SELECT id, bill_no, net_amount FROM sales_invoices WHERE id = ?",
+                (invoice_id,),
+            ).fetchone()
 
             # Restore stock for each item
             cur.execute(
@@ -1085,6 +1115,20 @@ class SalesDAO:
             )
             # Delete invoice
             cur.execute("DELETE FROM sales_invoices WHERE id = ?", (invoice_id,))
+
+            if old_row is not None:
+                from database.audit_log_dao import AuditLogDAO
+                AuditLogDAO.record(
+                    module="SALES",
+                    doc_id=invoice_id,
+                    doc_no=str(old_row["bill_no"] or ""),
+                    action="DELETE",
+                    old_amount=float(old_row["net_amount"] or 0.0),
+                    new_amount=0.0,
+                    reason=reason,
+                    actor=actor,
+                    cur=cur,
+                )
 
             # NOTE: zero/negative stock batches are intentionally preserved:
             # historical sales/return rows reference them, negative balances

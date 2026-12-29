@@ -566,11 +566,25 @@ class DebitNoteDAO:
     create_debit_note = insert_debit_note
 
     @staticmethod
-    def update_debit_note(dn_id: int, header: dict, items: list[dict]) -> bool:
+    def update_debit_note(
+        dn_id: int,
+        header: dict,
+        items: list[dict],
+        *,
+        reason: str = "",
+        actor: dict | None = None,
+    ) -> bool:
         conn = get_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
+
+            old_row = cur.execute(
+                "SELECT id, voucher_no, total_amount FROM debit_notes WHERE id = ?",
+                (dn_id,),
+            ).fetchone()
+            old_vno = str(old_row["voucher_no"] or "") if old_row else ""
+            old_total_amount = float(old_row["total_amount"] or 0.0) if old_row else 0.0
 
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_DEBIT_NOTE, dn_id, cur=cur)
@@ -732,6 +746,20 @@ class DebitNoteDAO:
             if add_to_ledger:
                 posting_engine.post_debit_note(dn_id, cur=cur)
 
+            if old_row is not None:
+                from database.audit_log_dao import AuditLogDAO
+                AuditLogDAO.record(
+                    module="DEBIT_NOTE",
+                    doc_id=dn_id,
+                    doc_no=old_vno or str(header.get("voucher_no") or ""),
+                    action="EDIT",
+                    old_amount=old_total_amount,
+                    new_amount=total_amount,
+                    reason=reason or str(header.get("audit_reason") or ""),
+                    actor=actor,
+                    cur=cur,
+                )
+
             conn.commit()
             return True
         except Exception:
@@ -741,14 +769,27 @@ class DebitNoteDAO:
             conn.close()
 
     @staticmethod
-    def delete_debit_note(dn_id: int) -> bool:
+    def delete_debit_note(
+        dn_id: int,
+        *,
+        reason: str = "",
+        actor: dict | None = None,
+    ) -> bool:
         from database import auth
-        if auth.session.user is not None:
+        if actor is not None:
+            if not auth.has_permission(actor, auth.PERM_DELETE_TRANSACTIONS):
+                raise auth.PermissionDenied("Permission required: delete_transactions")
+        elif auth.session.user is not None:
             auth.session.require(auth.PERM_DELETE_TRANSACTIONS)
         conn = get_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
+
+            old_row = cur.execute(
+                "SELECT id, voucher_no, total_amount FROM debit_notes WHERE id = ?",
+                (dn_id,),
+            ).fetchone()
 
             # Reverse the accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_DEBIT_NOTE, dn_id, cur=cur)
@@ -775,6 +816,21 @@ class DebitNoteDAO:
                 (dn_id,),
             )
             cur.execute("DELETE FROM debit_notes WHERE id = ?", (dn_id,))
+
+            if old_row is not None:
+                from database.audit_log_dao import AuditLogDAO
+                AuditLogDAO.record(
+                    module="DEBIT_NOTE",
+                    doc_id=dn_id,
+                    doc_no=str(old_row["voucher_no"] or ""),
+                    action="DELETE",
+                    old_amount=float(old_row["total_amount"] or 0.0),
+                    new_amount=0.0,
+                    reason=reason,
+                    actor=actor,
+                    cur=cur,
+                )
+
             conn.commit()
             return True
         except Exception:

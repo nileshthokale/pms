@@ -559,7 +559,9 @@ class PurchaseDAO:
                        cgst_amount: float | None = None,
                        sgst_amount: float | None = None,
                        igst_amount: float | None = None,
-                       record_gst_split: bool = True) -> None:
+                       record_gst_split: bool = True,
+                       reason: str = "",
+                       actor: dict | None = None) -> None:
         """Update invoice + replace items + adjust stock in a single transaction.
 
         Stock from old items is reversed; stock from new items is applied.
@@ -568,6 +570,13 @@ class PurchaseDAO:
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
+
+            old_row = cur.execute(
+                "SELECT id, voucher_no, net_amount FROM purchase_invoices WHERE id = ?",
+                (invoice_id,),
+            ).fetchone()
+            old_vno = str(old_row["voucher_no"] or "") if old_row else ""
+            old_net_amount = float(old_row["net_amount"] or 0.0) if old_row else 0.0
 
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_PURCHASE_INVOICE, invoice_id, cur=cur)
@@ -803,6 +812,20 @@ class PurchaseDAO:
             # Post new accounting effect inside THIS transaction
             posting_engine.post_purchase_invoice(invoice_id, cur=cur)
 
+            if old_row is not None:
+                from database.audit_log_dao import AuditLogDAO
+                AuditLogDAO.record(
+                    module="PURCHASE",
+                    doc_id=invoice_id,
+                    doc_no=str(voucher_no or old_vno),
+                    action="EDIT",
+                    old_amount=old_net_amount,
+                    new_amount=float(net_amount or 0.0),
+                    reason=reason,
+                    actor=actor,
+                    cur=cur,
+                )
+
             conn.commit()
         except Exception:
             conn.rollback()
@@ -829,7 +852,12 @@ class PurchaseDAO:
             conn.close()
 
     @staticmethod
-    def delete_invoice(invoice_id: int, *, actor: dict | None = None) -> None:
+    def delete_invoice(
+        invoice_id: int,
+        *,
+        actor: dict | None = None,
+        reason: str = "",
+    ) -> None:
         """Delete one purchase atomically after reversing its stored effects.
 
         The purchase lines are authoritative for the quantity to reverse.
@@ -846,7 +874,8 @@ class PurchaseDAO:
             cur.execute("BEGIN")
 
             invoice = cur.execute(
-                "SELECT id FROM purchase_invoices WHERE id = ?", (invoice_id,)
+                "SELECT id, voucher_no, net_amount FROM purchase_invoices WHERE id = ?",
+                (invoice_id,),
             ).fetchone()
             if invoice is None:
                 raise PostingError(f"Purchase invoice {invoice_id} was not found or is already deleted.")
@@ -931,6 +960,19 @@ class PurchaseDAO:
             deleted = cur.execute("DELETE FROM purchase_invoices WHERE id = ?", (invoice_id,))
             if deleted.rowcount != 1:
                 raise PostingError(f"Purchase invoice {invoice_id} could not be deleted.")
+
+            from database.audit_log_dao import AuditLogDAO
+            AuditLogDAO.record(
+                module="PURCHASE",
+                doc_id=invoice_id,
+                doc_no=str(invoice["voucher_no"] or ""),
+                action="DELETE",
+                old_amount=float(invoice["net_amount"] or 0.0),
+                new_amount=0.0,
+                reason=reason,
+                actor=actor,
+                cur=cur,
+            )
 
             conn.commit()
         except Exception:

@@ -22,6 +22,7 @@ _LAZY_EXPORTS = {
     "LedgerDAO": ("ledger_dao", "LedgerDAO"),
     "JournalDAO": ("journal_dao", "JournalDAO"),
     "DoctorReportsDAO": ("doctor_reports_dao", "DoctorReportsDAO"),
+    "AuditLogDAO": ("audit_log_dao", "AuditLogDAO"),
 }
 
 __all__ = list(_LAZY_EXPORTS.keys())

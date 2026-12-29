@@ -1675,18 +1675,22 @@ class CreditNotePage(QWidget):
             f"Are you sure you want to delete Credit Note {cn['voucher_no']}?\n\n"
             f"Customer: {cn.get('customer_name', '')}\n"
             f"Amount: {cn.get('total_amount', 0.0):.2f}\n\n"
-            "This will reverse stock restorations and any ledger accounting entries."
+            "This will reverse stock restorations and any ledger accounting entries, "
+            "and log this deletion in the audit log."
         )
-        res = QMessageBox.question(
+        from screens.audit_log_report import DeleteReasonDialog
+        dlg = DeleteReasonDialog(
             self,
-            "Confirm Delete",
-            msg,
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
+            title="Confirm Delete Credit Note",
+            summary=msg,
         )
-        if res == QMessageBox.Yes:
+        if dlg.exec() == QDialog.Accepted:
+            reason = dlg.reason()
+            if not reason:
+                QMessageBox.warning(self, "Delete Reason Required", "Please enter a non-empty reason.")
+                return
             try:
-                CreditNoteDAO.delete_credit_note(cn_id)
+                CreditNoteDAO.delete_credit_note(cn_id, reason=reason)
                 QMessageBox.information(self, "Deleted", f"Credit Note {cn['voucher_no']} deleted successfully.")
                 self._refresh_history()
             except Exception as e:

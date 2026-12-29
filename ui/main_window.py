@@ -307,6 +307,8 @@ class PharmacyMainWindow(QMainWindow):
         if "Account:Customer Receipt Voucher" in self._page_map:
             self._page_map["Account:Customer Payment Voucher"] = self._page_map["Account:Customer Receipt Voucher"]
             self._page_map["Account:Customer Payment"] = self._page_map["Account:Customer Receipt Voucher"]
+        if "Reports:Today's Edits & Deletes" in self._page_map:
+            self._page_map["Master:Today's Edits & Deletes"] = self._page_map["Reports:Today's Edits & Deletes"]
 
         # The first route was the application's initial visible page before
         # lazy loading. Materialize just that route to preserve startup UX.
@@ -454,6 +456,8 @@ class PharmacyMainWindow(QMainWindow):
             page = screens.PartyWiseReportPage()
         elif menu_name == "Reports" and item_name == "GST Report":
             page = screens.GSTReportPage()
+        elif menu_name == "Reports" and item_name == "Today's Edits & Deletes":
+            page = screens.AuditLogReportPage()
         elif menu_name == "Reports" and item_name == "Supplier Ledger":
             page = screens.SupplierLedgerPage()
         elif menu_name == "Reports" and item_name == "Customer Ledger":

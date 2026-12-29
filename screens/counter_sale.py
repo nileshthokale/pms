@@ -9433,17 +9433,39 @@ class CounterSalePage(QWidget):
         if not inv_id:
             QMessageBox.information(self, "Delete Sale", "Please select a bill to delete.")
             return
-        reply = QMessageBox.question(
-            self, "Confirm Delete",
-            "Are you sure you want to delete this sale? Stock will be restored.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        inv = SalesDAO.get_by_id(inv_id)
+        if not inv:
+            QMessageBox.warning(self, "Delete Sale", "This bill no longer exists.")
+            self._refresh_history()
+            return
+        bill_label = (inv.get("bill_no") or "").strip() or f"WALKIN (#{inv_id})"
+        patient_label = (inv.get("patient_name") or "").strip() or "WALKIN"
+        summary = (
+            f"Bill No: {bill_label}\n"
+            f"Date: {inv.get('sale_date', '')}\n"
+            f"Patient: {patient_label}\n"
+            f"Net Amount: {float(inv.get('net_amount') or 0.0):.2f}\n\n"
+            "Are you sure you want to delete this sale? Stock will be restored, "
+            "accounting entries reversed, and this deletion logged in the audit log."
         )
-        if reply == QMessageBox.Yes:
-            try:
-                SalesDAO.delete_invoice(inv_id)
-                self._refresh_history()
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to delete sale:\n{e}")
+        from screens.audit_log_report import DeleteReasonDialog
+        dlg = DeleteReasonDialog(
+            self,
+            title="Confirm Delete Sale",
+            summary=summary,
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+        reason = dlg.reason()
+        if not reason:
+            QMessageBox.warning(self, "Delete Reason Required", "Please enter a non-empty reason.")
+            return
+        try:
+            SalesDAO.delete_invoice(inv_id, reason=reason)
+            self._refresh_history()
+            self._refresh_combined_summary()
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to delete sale:\n{e}")
 
     def _on_print(self):
         inv_id = self._selected_history_id()
