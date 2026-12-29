@@ -7,6 +7,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from database.connection import get_connection
 from database.accounting_posting import SOURCE_COUNTER_SALE, posting_engine
+from database.discount_distribution import distribute_header_discount_decimal
 from database.payment_split import (
     is_named_customer,
     is_walkin_customer_name,
@@ -374,15 +375,18 @@ def _prepare_sale_items_and_gst(
     total_gst_amount: float | None = None,
     is_composition: bool = False,
 ) -> tuple[list[dict], tuple[float, float, float, float, float]]:
-    """Validate items and compute MRP-inclusive line + header GST breakup."""
+    """Validate items and compute MRP-inclusive line + header GST breakup.
+
+    When bill-level header *discount* > 0, it is distributed proportionally
+    across lines (by pre-header-discount line ``amount``) using largest-
+    remainder rounding before extracting inclusive taxable, CGST, SGST, and
+    IGST per line, and header GST totals equal the exact sum of the
+    discounted lines.
+    """
     if not items:
         raise ValueError("Please select a medicine name before saving.")
 
-    prepared_items: list[dict] = []
-    sum_taxable = Decimal("0.00")
-    sum_cgst = Decimal("0.00")
-    sum_sgst = Decimal("0.00")
-    sum_igst = Decimal("0.00")
+    validated_rows: list[tuple[dict, str, float, Decimal]] = []
     sum_line_amt = Decimal("0.00")
 
     for itm in items:
@@ -403,18 +407,36 @@ def _prepare_sale_items_and_gst(
             if has_line_hsn
             else normalize_hsn_code(row_check["hsn_code"])
         )
+        gst_pct = 0.0 if is_composition else _resolve_item_gst_percent(itm.get("gst_percent"), row_check)
         amt = float(itm.get("amount") or 0.0)
         amt_dec = _r2(Decimal(str(amt)))
         sum_line_amt += amt_dec
+        validated_rows.append((itm, l_hsn, float(gst_pct), amt_dec))
 
+    bill_disc_dec = _r2(Decimal(str(max(0.0, float(discount or 0.0)))))
+    if bill_disc_dec > Decimal("0.00") and sum_line_amt > Decimal("0.00"):
+        shares = distribute_header_discount_decimal(
+            [amt_dec for _, _, _, amt_dec in validated_rows],
+            bill_disc_dec,
+            cap_to_total=True,
+        )
+    else:
+        shares = [Decimal("0.00")] * len(validated_rows)
+
+    prepared_items: list[dict] = []
+    sum_taxable = Decimal("0.00")
+    sum_cgst = Decimal("0.00")
+    sum_sgst = Decimal("0.00")
+    sum_igst = Decimal("0.00")
+
+    for (itm, l_hsn, gst_pct, amt_dec), share in zip(validated_rows, shares):
         if is_composition:
-            gst_pct = 0.0
-            l_taxable = float(amt_dec)
+            discounted_net = max(Decimal("0.00"), _r2(amt_dec - share))
+            l_taxable = float(discounted_net)
             l_cgst = 0.0
             l_sgst = 0.0
             l_igst = 0.0
         else:
-            gst_pct = _resolve_item_gst_percent(itm.get("gst_percent"), row_check)
             has_explicit_split = (
                 itm.get("taxable_amount") is not None
                 and (
@@ -423,14 +445,23 @@ def _prepare_sale_items_and_gst(
                     or itm.get("igst_amount") is not None
                 )
             )
-            if has_explicit_split:
+            if share > Decimal("0.00"):
+                discounted_net = max(Decimal("0.00"), _r2(amt_dec - share))
+                split = compute_gst_split(
+                    float(discounted_net), gst_pct, inclusive=True, inter_state=inter_state
+                )
+                l_taxable = split["taxable_amount"]
+                l_cgst = split["cgst_amount"]
+                l_sgst = split["sgst_amount"]
+                l_igst = split["igst_amount"]
+            elif has_explicit_split:
                 l_taxable = float(_r2(Decimal(str(float(itm.get("taxable_amount") or 0.0)))))
                 l_cgst = float(_r2(Decimal(str(float(itm.get("cgst_amount") or 0.0)))))
                 l_sgst = float(_r2(Decimal(str(float(itm.get("sgst_amount") or 0.0)))))
                 l_igst = float(_r2(Decimal(str(float(itm.get("igst_amount") or 0.0)))))
             else:
                 split = compute_gst_split(
-                    amt, gst_pct, inclusive=True, inter_state=inter_state
+                    float(amt_dec), gst_pct, inclusive=True, inter_state=inter_state
                 )
                 l_taxable = split["taxable_amount"]
                 l_cgst = split["cgst_amount"]
@@ -439,6 +470,7 @@ def _prepare_sale_items_and_gst(
 
         enriched = dict(itm)
         enriched["hsn_code"] = l_hsn
+        enriched["header_discount_share"] = float(share)
         enriched["gst_percent"] = float(gst_pct)
         enriched["taxable_amount"] = l_taxable
         enriched["cgst_amount"] = l_cgst
@@ -480,38 +512,11 @@ def _prepare_sale_items_and_gst(
             else _r2(hdr_cgst + hdr_sgst + hdr_igst)
         )
     else:
-        bill_disc_dec = _r2(Decimal(str(max(0.0, float(discount or 0.0)))))
-        gross_dec = _r2(Decimal(str(float(total_amount or 0.0))))
-        if gross_dec <= Decimal("0.00"):
-            gross_dec = sum_line_amt
-        orig_gst_dec = _r2(sum_cgst + sum_sgst + sum_igst)
-
-        if bill_disc_dec > Decimal("0.00") and gross_dec > Decimal("0.00"):
-            post_disc = max(Decimal("0.00"), _r2(gross_dec - bill_disc_dec))
-            if orig_gst_dec > Decimal("0.00"):
-                scaled_gst = _r2(orig_gst_dec * post_disc / gross_dec)
-                if inter_state:
-                    hdr_cgst = Decimal("0.00")
-                    hdr_sgst = Decimal("0.00")
-                    hdr_igst = scaled_gst
-                else:
-                    hdr_cgst = _r2(scaled_gst / Decimal("2"))
-                    hdr_sgst = _r2(scaled_gst - hdr_cgst)
-                    hdr_igst = Decimal("0.00")
-                hdr_total_gst = scaled_gst
-                hdr_taxable = max(Decimal("0.00"), _r2(post_disc - scaled_gst))
-            else:
-                hdr_cgst = Decimal("0.00")
-                hdr_sgst = Decimal("0.00")
-                hdr_igst = Decimal("0.00")
-                hdr_total_gst = Decimal("0.00")
-                hdr_taxable = post_disc
-        else:
-            hdr_taxable = sum_taxable
-            hdr_cgst = sum_cgst
-            hdr_sgst = sum_sgst
-            hdr_igst = sum_igst
-            hdr_total_gst = orig_gst_dec
+        hdr_taxable = sum_taxable
+        hdr_cgst = sum_cgst
+        hdr_sgst = sum_sgst
+        hdr_igst = sum_igst
+        hdr_total_gst = _r2(sum_cgst + sum_sgst + sum_igst)
 
     # PostingEngine safety invariant: when net_amount > 0, GST total must not exceed net_amount
     net_dec = max(Decimal("0.00"), _r2(Decimal(str(float(net_amount or 0.0)))))
@@ -1007,17 +1012,19 @@ class SalesDAO:
                     INSERT INTO sales_invoice_items (
                         sales_invoice_id, item_id, stock_batch_id,
                         pack_size, location, batch_no, expiry,
-                        mrp, sale_qty, discount_amount, amount,
-                        hsn_code, gst_percent, taxable_amount, cgst_amount,
+                        mrp, sale_qty, discount_amount, header_discount_share,
+                        amount, hsn_code, gst_percent, taxable_amount, cgst_amount,
                         sgst_amount, igst_amount
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item["stock_batch_id"],
                         item.get("pack_size", ""), item.get("location", ""),
                         item["batch_no"], item.get("expiry", ""),
                         item["mrp"], item["sale_qty"],
-                        item.get("discount_amount", 0.0), item["amount"],
+                        item.get("discount_amount", 0.0),
+                        item.get("header_discount_share", 0.0),
+                        item["amount"],
                         item.get("hsn_code", ""),
                         item["gst_percent"], item["taxable_amount"],
                         item["cgst_amount"], item["sgst_amount"],
@@ -1287,17 +1294,19 @@ class SalesDAO:
                     INSERT INTO sales_invoice_items (
                         sales_invoice_id, item_id, stock_batch_id,
                         pack_size, location, batch_no, expiry,
-                        mrp, sale_qty, discount_amount, amount,
-                        hsn_code, gst_percent, taxable_amount, cgst_amount,
+                        mrp, sale_qty, discount_amount, header_discount_share,
+                        amount, hsn_code, gst_percent, taxable_amount, cgst_amount,
                         sgst_amount, igst_amount
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item["stock_batch_id"],
                         item.get("pack_size", ""), item.get("location", ""),
                         item["batch_no"], item.get("expiry", ""),
                         item["mrp"], item["sale_qty"],
-                        item.get("discount_amount", 0.0), item["amount"],
+                        item.get("discount_amount", 0.0),
+                        item.get("header_discount_share", 0.0),
+                        item["amount"],
                         item.get("hsn_code", ""),
                         item["gst_percent"], item["taxable_amount"],
                         item["cgst_amount"], item["sgst_amount"],

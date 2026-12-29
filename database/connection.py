@@ -515,6 +515,7 @@ def init_database():
                 rate                REAL    DEFAULT 0.0,
                 mrp                 REAL    DEFAULT 0.0,
                 discount            REAL    DEFAULT 0.0,
+                header_discount_share REAL  DEFAULT 0.0,
                 gst_percent         REAL    DEFAULT 0.0,
                 hsn_code            TEXT    DEFAULT '',
                 taxable_amount      REAL    DEFAULT NULL,
@@ -597,6 +598,7 @@ def init_database():
                 sale_qty            REAL    DEFAULT 0.0,
                 discount_amount     REAL    DEFAULT 0.0,
                 hsn_code            TEXT    DEFAULT '',
+                header_discount_share REAL  DEFAULT 0.0,
                 gst_percent         REAL    DEFAULT NULL,
                 taxable_amount      REAL    DEFAULT NULL,
                 cgst_amount         REAL    DEFAULT NULL,
@@ -1207,6 +1209,7 @@ def init_database():
             ("suppliers", (("gstin", "TEXT DEFAULT ''"),)),
             ("sales_invoice_items", (
                 ("hsn_code", "TEXT DEFAULT ''"),
+                ("header_discount_share", "REAL DEFAULT 0.0"),
                 ("gst_percent", "REAL DEFAULT NULL"),
                 ("taxable_amount", "REAL DEFAULT NULL"),
                 ("cgst_amount", "REAL DEFAULT NULL"),
@@ -1227,6 +1230,7 @@ def init_database():
             )),
             ("purchase_invoice_items", (
                 ("hsn_code", "TEXT DEFAULT ''"),
+                ("header_discount_share", "REAL DEFAULT 0.0"),
                 ("taxable_amount", "REAL DEFAULT NULL"),
                 ("cgst_amount", "REAL DEFAULT NULL"),
                 ("sgst_amount", "REAL DEFAULT NULL"),

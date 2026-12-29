@@ -47,6 +47,7 @@ from database.tax_structures import (
     rate_percent,
 )
 from database.purchase_dao import PurchaseDAO
+from database.discount_distribution import distribute_header_discount_decimal
 from database import auth
 from database import financial_year
 from database.document_printing import DocumentPrintError, generate_purchase_invoice
@@ -1799,6 +1800,7 @@ class _InvoiceDialog(QDialog):
         self._debit_note_settlements: list[dict] = []
         self._suppliers_by_id: dict[int, dict] = {}
         self._loaded_legacy_unsplit: bool = False
+        self._hdr_disc_applied: bool = False
 
         self.setWindowTitle("Edit Purchase Invoice" if invoice else "New Purchase Invoice")
         self.setMinimumWidth(1200)
@@ -3024,12 +3026,126 @@ class _InvoiceDialog(QDialog):
         self._refresh_table()
         self._recalc_totals()
 
-    def _recalc_totals(self):
+    def _compute_effective_lines_and_totals(self) -> tuple[list[dict], float, float, float, float, float, float]:
+        """Compute line amounts and post-header-discount taxable/GST/rates.
+
+        When ``bill_disc == 0``, every line retains its exact pre-header-discount
+        taxable, GST, CGST/SGST/IGST, PurRate, NetRate, and PP%.
+        When ``bill_disc > 0``, ``bill_disc`` is distributed across lines by
+        ``amount`` proportion and GST / PurRate / NetRate / PP% are computed on
+        the post-header-discount taxable base.
+        """
         total_amount = _round2(sum(r.amount for r in self._item_rows))
-        total_gst = _round2(sum(r.gst_amount for r in self._item_rows))
-        total_cgst = _round2(sum(r.cgst_amount for r in self._item_rows))
-        total_sgst = _round2(sum(r.sgst_amount for r in self._item_rows))
-        total_igst = _round2(sum(r.igst_amount for r in self._item_rows))
+        raw_disc = _safe_float(self.bill_disc_edit.text())
+        if (
+            hasattr(self, "bill_disc_type_combo")
+            and self.bill_disc_type_combo.currentText() == "%"
+        ):
+            bill_disc = _round2(total_amount * max(0.0, raw_disc) / 100.0)
+        else:
+            bill_disc = max(0.0, _round2(raw_disc))
+
+        inter_state = self._is_current_inter_state()
+        gst_on_free = self._is_gst_on_free_qty_enabled()
+
+        if bill_disc > 0.0 and self._item_rows and total_amount > 0.0:
+            shares = distribute_header_discount_decimal(
+                [r.amount for r in self._item_rows],
+                bill_disc,
+                cap_to_total=True,
+            )
+        else:
+            shares = [Decimal("0.00")] * len(self._item_rows)
+
+        lines: list[dict] = []
+        total_taxable = 0.0
+        total_gst = 0.0
+        total_cgst = 0.0
+        total_sgst = 0.0
+        total_igst = 0.0
+
+        for r, share in zip(self._item_rows, shares):
+            disc_pct = _d(r.discount)
+            line_amount = _round2(r.amount)
+
+            if gst_on_free and r.free_qty > 0:
+                if r.rate > 0:
+                    full_gross = _d(r.pay_qty + r.free_qty) * _d(r.rate)
+                    full_disc = full_gross * disc_pct / _d(100) if disc_pct else _d(0)
+                    base_taxable = _round2(full_gross - full_disc)
+                elif r.pay_qty > 0:
+                    base_taxable = _round2(_d(line_amount) * _d(r.pay_qty + r.free_qty) / _d(r.pay_qty))
+                else:
+                    base_taxable = line_amount
+            else:
+                base_taxable = line_amount
+
+            share_f = float(share)
+            eff_taxable = max(0.0, _round2(_d(base_taxable) - share))
+            eff_amount_after_hdr = max(0.0, _round2(_d(line_amount) - share))
+            eff_gst = _round2(_d(eff_taxable) * _d(r.gst_percent) / _d(100))
+            eff_cgst, eff_sgst, eff_igst = _split_gst(eff_gst, inter_state)
+            eff_total = _round2(_d(eff_amount_after_hdr) + _d(eff_gst))
+            qty_total = r.pay_qty + r.free_qty
+            eff_pur_rate = _round2(eff_total / r.pay_qty) if r.pay_qty else 0.0
+            eff_net_rate = _round2(eff_total / qty_total) if qty_total else 0.0
+            eff_pp = _calc_pp_percent(float(r.mrp or 0.0), eff_pur_rate)
+
+            lines.append({
+                "share": share_f,
+                "taxable_amount": eff_taxable,
+                "gst_amount": eff_gst,
+                "cgst_amount": eff_cgst,
+                "sgst_amount": eff_sgst,
+                "igst_amount": eff_igst,
+                "purchase_rate": eff_pur_rate,
+                "net_rate": eff_net_rate,
+                "pp": eff_pp,
+            })
+            total_taxable = _round2(_d(total_taxable) + _d(eff_taxable))
+            total_gst = _round2(_d(total_gst) + _d(eff_gst))
+            total_cgst = _round2(_d(total_cgst) + _d(eff_cgst))
+            total_sgst = _round2(_d(total_sgst) + _d(eff_sgst))
+            total_igst = _round2(_d(total_igst) + _d(eff_igst))
+
+        return lines, total_amount, total_taxable, total_gst, total_cgst, total_sgst, total_igst, bill_disc
+
+    def _recalc_totals(self):
+        lines, total_amount, _total_taxable, total_gst, total_cgst, total_sgst, total_igst, bill_disc = (
+            self._compute_effective_lines_and_totals()
+        )
+        if getattr(self, "_loaded_legacy_unsplit", False):
+            total_gst = _round2(sum(r.gst_amount for r in self._item_rows))
+            total_cgst = _round2(sum(r.cgst_amount for r in self._item_rows))
+            total_sgst = _round2(sum(r.sgst_amount for r in self._item_rows))
+            total_igst = _round2(sum(r.igst_amount for r in self._item_rows))
+        elif bill_disc > 0.0 or getattr(self, "_hdr_disc_applied", False):
+            self._hdr_disc_applied = bill_disc > 0.0
+            changed = False
+            for r, eff in zip(self._item_rows, lines):
+                if (
+                    r.taxable_amount != eff["taxable_amount"]
+                    or r.gst_amount != eff["gst_amount"]
+                    or r.purchase_rate != eff["purchase_rate"]
+                    or r.net_rate != eff["net_rate"]
+                    or r.pp != eff["pp"]
+                ):
+                    changed = True
+                r.taxable_amount = eff["taxable_amount"]
+                r.gst_amount = eff["gst_amount"]
+                r.cgst_amount = eff["cgst_amount"]
+                r.sgst_amount = eff["sgst_amount"]
+                r.igst_amount = eff["igst_amount"]
+                r.purchase_rate = eff["purchase_rate"]
+                r.net_rate = eff["net_rate"]
+                r.pp = eff["pp"]
+            if changed and hasattr(self, "_table"):
+                self._refresh_table()
+        else:
+            total_gst = _round2(sum(r.gst_amount for r in self._item_rows))
+            total_cgst = _round2(sum(r.cgst_amount for r in self._item_rows))
+            total_sgst = _round2(sum(r.sgst_amount for r in self._item_rows))
+            total_igst = _round2(sum(r.igst_amount for r in self._item_rows))
 
         self.total_amount_label.setText(f"{total_amount:.2f}")
         self.gst_label.setText(f"{total_gst:.2f}")
@@ -3052,7 +3168,6 @@ class _InvoiceDialog(QDialog):
                     f"Intra-State | CGST: {total_cgst:.2f}  SGST: {total_sgst:.2f}"
                 )
 
-        bill_disc = _safe_float(self.bill_disc_edit.text())
         dn = _safe_float(self.dn_edit.text())
         other = _safe_float(self.other_edit.text())
 
@@ -3071,6 +3186,8 @@ class _InvoiceDialog(QDialog):
             w = getattr(self, attr, None)
             if w is not None:
                 w.textChanged.connect(self._recalc_totals)
+        if hasattr(self, "bill_disc_type_combo"):
+            self.bill_disc_type_combo.currentTextChanged.connect(self._recalc_totals)
 
     def _populate_invoice(self, inv: dict):
         full = inv.get("voucher_no", "")
@@ -3147,6 +3264,7 @@ class _InvoiceDialog(QDialog):
                 purchase_rate=it.get("purchase_rate", 0.0),
                 net_rate=it.get("net_rate", 0.0),
                 pp=_calc_pp_percent(it.get("mrp"), it.get("purchase_rate")),
+                taxable_amount=it.get("taxable_amount"),
                 cgst_amount=float(it.get("cgst_amount") or 0.0),
                 sgst_amount=float(it.get("sgst_amount") or 0.0),
                 igst_amount=float(it.get("igst_amount") or 0.0),
@@ -3224,13 +3342,15 @@ class _InvoiceDialog(QDialog):
 
         self._recalc_totals()
 
-        total_amount = _round2(float(_d(sum(r.amount for r in self._item_rows))))
-        taxable_amount = _round2(float(_d(sum(r.taxable_amount for r in self._item_rows))))
-        gst_amount = _round2(float(_d(sum(r.gst_amount for r in self._item_rows))))
-        cgst_amount = _round2(float(_d(sum(r.cgst_amount for r in self._item_rows))))
-        sgst_amount = _round2(float(_d(sum(r.sgst_amount for r in self._item_rows))))
-        igst_amount = _round2(float(_d(sum(r.igst_amount for r in self._item_rows))))
-        bill_discount = _safe_float(self.bill_discount_edit.text())
+        lines, total_amount, taxable_amount, gst_amount, cgst_amount, sgst_amount, igst_amount, bill_discount = (
+            self._compute_effective_lines_and_totals()
+        )
+        if bill_discount <= 0.0:
+            taxable_amount = _round2(float(_d(sum(r.taxable_amount for r in self._item_rows))))
+            gst_amount = _round2(float(_d(sum(r.gst_amount for r in self._item_rows))))
+            cgst_amount = _round2(float(_d(sum(r.cgst_amount for r in self._item_rows))))
+            sgst_amount = _round2(float(_d(sum(r.sgst_amount for r in self._item_rows))))
+            igst_amount = _round2(float(_d(sum(r.igst_amount for r in self._item_rows))))
         dn = _safe_float(self.dn_edit.text())
         other = _safe_float(self.other_edit.text())
         paid = _safe_float(self.paid_edit.text())

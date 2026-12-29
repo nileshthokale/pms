@@ -9,10 +9,13 @@ from database.accounting_posting import (
     posting_engine,
 )
 from database import auth
+from database.discount_distribution import distribute_header_discount_decimal
 from database.settings_dao import SettingsDAO
+import sqlite3
 from database.tax_structures import (
     extract_gstin_state_code,
     is_inter_state,
+    parse_gst_percent,
     resolve_line_hsn_code,
 )
 
@@ -119,6 +122,248 @@ def pack_factor(pack_size) -> float:
 def _round2_rate(val: float) -> float:
     """Round a rate to 2 decimal places using ROUND_HALF_UP."""
     return float(Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _d2(val: object) -> Decimal:
+    return Decimal(str(float(val or 0.0))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _prepare_purchase_lines_and_totals(
+    cur: sqlite3.Cursor,
+    items: list[dict],
+    *,
+    bill_discount: float,
+    inter_state: bool,
+    record_gst_split: bool,
+    taxable_amount: float | None,
+    cgst_amount: float | None,
+    sgst_amount: float | None,
+    igst_amount: float | None,
+    total_amount: float,
+    gst_amount: float,
+    is_composition: bool = False,
+) -> tuple[
+    list[dict],
+    tuple[float | None, float | None, float | None, float | None],
+    float,
+]:
+    """Prepare purchase lines and header totals, distributing *bill_discount* if > 0.
+
+    When ``bill_discount <= 0``, every existing line value (``amount``,
+    ``taxable_amount``, ``cgst_amount``, ``sgst_amount``, ``igst_amount``,
+    ``gst_amount``, ``purchase_rate``, ``net_rate``, ``pp``) and header total is
+    preserved untouched so all zero-discount flows stay byte-identical.
+    """
+    bill_disc_dec = _d2(max(0.0, float(bill_discount or 0.0)))
+    line_amounts = [max(Decimal("0.00"), _d2(it.get("amount", 0.0))) for it in items]
+
+    if bill_disc_dec > Decimal("0.00") and items and sum(line_amounts, Decimal("0.00")) > Decimal("0.00"):
+        shares = distribute_header_discount_decimal(
+            line_amounts, bill_disc_dec, cap_to_total=True
+        )
+    else:
+        shares = [Decimal("0.00")] * len(items)
+
+    gst_on_free = False
+    if bill_disc_dec > Decimal("0.00"):
+        try:
+            gst_on_free = bool(SettingsDAO.is_gst_on_free_qty())
+        except Exception:
+            gst_on_free = False
+
+    prepared_items: list[dict] = []
+    sum_cgst = Decimal("0.00")
+    sum_sgst = Decimal("0.00")
+    sum_igst = Decimal("0.00")
+    sum_gst = Decimal("0.00")
+    sum_line_taxable = Decimal("0.00")
+
+    for item, share in zip(items, shares):
+        enriched = dict(item)
+        share_f = float(share)
+        enriched["header_discount_share"] = share_f
+
+        if share > Decimal("0.00"):
+            orig_amt = _d2(item.get("amount", 0.0))
+            eff_amt = max(Decimal("0.00"), (orig_amt - share).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            pay_qty = float(item.get("pay_qty") or 0.0)
+            free_qty = float(item.get("free_qty") or 0.0)
+            rate = float(item.get("rate") or 0.0)
+            disc_pct = float(item.get("discount") or 0.0)
+
+            gst_pct = float(item.get("gst_percent") or 0.0)
+            if gst_pct <= 0.0 and item.get("item_id"):
+                master = cur.execute(
+                    "SELECT tax_structure, legacy_tax_id FROM items WHERE id = ?",
+                    (item["item_id"],),
+                ).fetchone()
+                if master is not None:
+                    parsed = parse_gst_percent(master["tax_structure"], master["legacy_tax_id"])
+                    if parsed is not None:
+                        gst_pct = float(parsed)
+
+            if gst_on_free and free_qty > 0.0 and rate > 0.0:
+                full_gross = Decimal(str(pay_qty + free_qty)) * Decimal(str(rate))
+                full_disc = (
+                    full_gross * Decimal(str(disc_pct)) / Decimal("100")
+                    if disc_pct
+                    else Decimal("0")
+                )
+                base_taxable = full_gross - full_disc
+                eff_taxable = max(
+                    Decimal("0.00"),
+                    (base_taxable - share).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+                )
+            else:
+                eff_taxable = eff_amt
+
+            eff_gst = (
+                eff_taxable * Decimal(str(gst_pct)) / Decimal("100")
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+            if record_gst_split:
+                l_cgst_f, l_sgst_f, l_igst_f = _split_purchase_gst(
+                    float(eff_gst), inter_state
+                )
+                l_cgst = _d2(l_cgst_f)
+                l_sgst = _d2(l_sgst_f)
+                l_igst = _d2(l_igst_f)
+            else:
+                l_cgst = None
+                l_sgst = None
+                l_igst = None
+
+            line_total = eff_amt + eff_gst
+            qty_total = pay_qty + free_qty
+            eff_pur_rate = (
+                float((line_total / Decimal(str(pay_qty))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+                if pay_qty > 0.0
+                else float(item.get("purchase_rate") or 0.0)
+            )
+            eff_net_rate = (
+                float((line_total / Decimal(str(qty_total))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+                if qty_total > 0.0
+                else float(item.get("net_rate") or 0.0)
+            )
+            mrp_val = float(item.get("mrp") or 0.0)
+            eff_pp = (
+                float(
+                    ((Decimal(str(mrp_val)) - Decimal(str(eff_pur_rate)))
+                     / Decimal(str(eff_pur_rate))
+                     * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                )
+                if eff_pur_rate > 0.0
+                else 0.0
+            )
+
+            enriched["taxable_amount"] = float(eff_taxable) if record_gst_split else None
+            enriched["gst_amount"] = float(eff_gst)
+            enriched["cgst_amount"] = float(l_cgst) if l_cgst is not None else None
+            enriched["sgst_amount"] = float(l_sgst) if l_sgst is not None else None
+            enriched["igst_amount"] = float(l_igst) if l_igst is not None else None
+            enriched["purchase_rate"] = eff_pur_rate
+            enriched["net_rate"] = eff_net_rate
+            enriched["pp"] = eff_pp
+
+            sum_line_taxable += eff_taxable
+            sum_gst += eff_gst
+            if record_gst_split and l_cgst is not None:
+                sum_cgst += l_cgst
+                sum_sgst += l_sgst
+                sum_igst += l_igst
+        else:
+            line_amt_f = float(item.get("amount", 0.0) or 0.0)
+            line_gst_f = float(item.get("gst_amount") or 0.0)
+            if is_composition:
+                qty_total = float(item.get("pay_qty") or 0.0) + float(item.get("free_qty") or 0.0)
+                enriched["net_rate"] = (
+                    _round2_rate((line_amt_f + line_gst_f) / qty_total)
+                    if qty_total > 0
+                    else float(item.get("net_rate") or 0.0)
+                )
+            line_tax_base = float(
+                item.get("taxable_amount")
+                if item.get("taxable_amount") is not None
+                else line_amt_f
+            )
+            l_taxable_dec = _d2(line_tax_base)
+            l_gst_dec = _d2(line_gst_f)
+            sum_line_taxable += l_taxable_dec
+            sum_gst += l_gst_dec
+
+            if record_gst_split:
+                if (
+                    item.get("cgst_amount") is not None
+                    or item.get("sgst_amount") is not None
+                    or item.get("igst_amount") is not None
+                ):
+                    l_cgst_f = round(float(item.get("cgst_amount") or 0.0), 2)
+                    l_sgst_f = round(float(item.get("sgst_amount") or 0.0), 2)
+                    l_igst_f = round(float(item.get("igst_amount") or 0.0), 2)
+                else:
+                    l_cgst_f, l_sgst_f, l_igst_f = _split_purchase_gst(
+                        float(item.get("gst_amount") or 0.0),
+                        inter_state,
+                    )
+                enriched["taxable_amount"] = float(l_taxable_dec)
+                enriched["cgst_amount"] = l_cgst_f
+                enriched["sgst_amount"] = l_sgst_f
+                enriched["igst_amount"] = l_igst_f
+                sum_cgst += _d2(l_cgst_f)
+                sum_sgst += _d2(l_sgst_f)
+                sum_igst += _d2(l_igst_f)
+            else:
+                enriched["taxable_amount"] = None
+                enriched["cgst_amount"] = None
+                enriched["sgst_amount"] = None
+                enriched["igst_amount"] = None
+
+        prepared_items.append(enriched)
+
+    if bill_disc_dec > Decimal("0.00") and items:
+        hdr_gst_amount = float(sum_gst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        if record_gst_split:
+            hdr_taxable = float(sum_line_taxable.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            hdr_cgst = float(sum_cgst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            hdr_sgst = float(sum_sgst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            hdr_igst = float(sum_igst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        else:
+            hdr_taxable = taxable_amount
+            hdr_cgst = cgst_amount
+            hdr_sgst = sgst_amount
+            hdr_igst = igst_amount
+    elif record_gst_split:
+        hdr_gst_amount = float(gst_amount)
+        if taxable_amount is not None:
+            hdr_taxable = round(float(taxable_amount), 2)
+        elif items:
+            hdr_taxable = round(float(sum_line_taxable), 2)
+        else:
+            hdr_taxable = round(float(total_amount or 0.0), 2)
+        if (
+            cgst_amount is not None
+            or sgst_amount is not None
+            or igst_amount is not None
+        ):
+            hdr_cgst = round(float(cgst_amount or 0.0), 2)
+            hdr_sgst = round(float(sgst_amount or 0.0), 2)
+            hdr_igst = round(float(igst_amount or 0.0), 2)
+        elif items:
+            hdr_cgst = round(float(sum_cgst), 2)
+            hdr_sgst = round(float(sum_sgst), 2)
+            hdr_igst = round(float(sum_igst), 2)
+        else:
+            hdr_cgst, hdr_sgst, hdr_igst = _split_purchase_gst(
+                float(gst_amount or 0.0), inter_state
+            )
+    else:
+        hdr_gst_amount = float(gst_amount)
+        hdr_taxable = taxable_amount
+        hdr_cgst = cgst_amount
+        hdr_sgst = sgst_amount
+        hdr_igst = igst_amount
+
+    return prepared_items, (hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst), hdr_gst_amount
 
 
 def _blend_batch_net_rate(
@@ -364,77 +609,22 @@ class PurchaseDAO:
 
             inter_state = _resolve_purchase_inter_state(cur, supplier_id) if record_gst_split else False
 
-            prepared_splits: list[tuple[float | None, float | None, float | None]] = []
-            prepared_net_rates: list[float] = []
-            sum_cgst = 0.0
-            sum_sgst = 0.0
-            sum_igst = 0.0
-            sum_line_taxable = 0.0
-            for item in items:
-                line_amt = float(item.get("amount", 0.0) or 0.0)
-                line_gst = float(item.get("gst_amount") or 0.0)
-                line_tax_base = float(
-                    item.get("taxable_amount")
-                    if item.get("taxable_amount") is not None
-                    else line_amt
+            prepared_items, (hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst), hdr_gst_amount = (
+                _prepare_purchase_lines_and_totals(
+                    cur,
+                    items,
+                    bill_discount=bill_discount,
+                    inter_state=inter_state,
+                    record_gst_split=record_gst_split,
+                    taxable_amount=taxable_amount,
+                    cgst_amount=cgst_amount,
+                    sgst_amount=sgst_amount,
+                    igst_amount=igst_amount,
+                    total_amount=total_amount,
+                    gst_amount=gst_amount,
+                    is_composition=eff_comp,
                 )
-                sum_line_taxable += line_tax_base
-                if eff_comp:
-                    qty_total = float(item.get("pay_qty") or 0.0) + float(item.get("free_qty") or 0.0)
-                    cost_net_rate = _round2_rate((line_amt + line_gst) / qty_total) if qty_total > 0 else float(item.get("net_rate") or 0.0)
-                    prepared_net_rates.append(cost_net_rate)
-                else:
-                    prepared_net_rates.append(float(item.get("net_rate") or 0.0))
-
-                if record_gst_split:
-                    if (
-                        item.get("cgst_amount") is not None
-                        or item.get("sgst_amount") is not None
-                        or item.get("igst_amount") is not None
-                    ):
-                        l_cgst = round(float(item.get("cgst_amount") or 0.0), 2)
-                        l_sgst = round(float(item.get("sgst_amount") or 0.0), 2)
-                        l_igst = round(float(item.get("igst_amount") or 0.0), 2)
-                    else:
-                        l_cgst, l_sgst, l_igst = _split_purchase_gst(
-                            line_gst,
-                            inter_state,
-                        )
-                    prepared_splits.append((l_cgst, l_sgst, l_igst))
-                    sum_cgst += l_cgst
-                    sum_sgst += l_sgst
-                    sum_igst += l_igst
-                else:
-                    prepared_splits.append((None, None, None))
-
-            if record_gst_split:
-                if taxable_amount is not None:
-                    hdr_taxable = round(float(taxable_amount), 2)
-                elif items:
-                    hdr_taxable = round(sum_line_taxable, 2)
-                else:
-                    hdr_taxable = round(float(total_amount or 0.0), 2)
-                if (
-                    cgst_amount is not None
-                    or sgst_amount is not None
-                    or igst_amount is not None
-                ):
-                    hdr_cgst = round(float(cgst_amount or 0.0), 2)
-                    hdr_sgst = round(float(sgst_amount or 0.0), 2)
-                    hdr_igst = round(float(igst_amount or 0.0), 2)
-                elif items:
-                    hdr_cgst = round(sum_cgst, 2)
-                    hdr_sgst = round(sum_sgst, 2)
-                    hdr_igst = round(sum_igst, 2)
-                else:
-                    hdr_cgst, hdr_sgst, hdr_igst = _split_purchase_gst(
-                        float(gst_amount or 0.0), inter_state
-                    )
-            else:
-                hdr_taxable = taxable_amount
-                hdr_cgst = cgst_amount
-                hdr_sgst = sgst_amount
-                hdr_igst = igst_amount
+            )
 
             def _do_insert(cand_vno: str) -> int:
                 cur.execute(
@@ -452,7 +642,7 @@ class PurchaseDAO:
                         cand_vno, voucher_date, voucher_time, purchase_type,
                         supplier_id, invoice_no, invoice_date, invoice_net_amount,
                         bill_discount, due_date, total_amount, hdr_taxable,
-                        hdr_cgst, hdr_sgst, hdr_igst, gst_amount,
+                        hdr_cgst, hdr_sgst, hdr_igst, hdr_gst_amount,
                         debit_note_amount, other_amount, paid_amount, round_off,
                         net_amount, 1 if eff_comp else 0, remarks,
                     ),
@@ -469,19 +659,8 @@ class PurchaseDAO:
             )
 
             item_hsn_cache: dict[int, str] = {}
-            for item, (l_cgst, l_sgst, l_igst), eff_net_rate in zip(items, prepared_splits, prepared_net_rates):
-                l_taxable = (
-                    round(
-                        float(
-                            item.get("taxable_amount")
-                            if item.get("taxable_amount") is not None
-                            else item.get("amount", 0.0) or 0.0
-                        ),
-                        2,
-                    )
-                    if record_gst_split
-                    else None
-                )
+            for item in prepared_items:
+                eff_net_rate = float(item.get("net_rate") or 0.0)
                 l_hsn = resolve_line_hsn_code(
                     cur,
                     item.get("item_id"),
@@ -494,16 +673,20 @@ class PurchaseDAO:
                     INSERT INTO purchase_invoice_items (
                         purchase_invoice_id, item_id, pack_size, pay_qty,
                         free_qty, batch_no, expiry, rate, mrp, discount,
+                        header_discount_share,
                         gst_percent, hsn_code, taxable_amount, cgst_amount, sgst_amount,
                         igst_amount, gst_amount, amount, purchase_rate, net_rate, pp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item.get("pack_size", ""),
                         item["pay_qty"], item["free_qty"], item["batch_no"],
                         item["expiry"], item["rate"], item["mrp"],
-                        item["discount"], item["gst_percent"], l_hsn,
-                        l_taxable, l_cgst, l_sgst, l_igst, item["gst_amount"],
+                        item["discount"], item["header_discount_share"],
+                        item["gst_percent"], l_hsn,
+                        item["taxable_amount"], item["cgst_amount"],
+                        item["sgst_amount"], item["igst_amount"],
+                        item["gst_amount"],
                         item["amount"], item["purchase_rate"], eff_net_rate,
                         item["pp"],
                     ),
@@ -683,76 +866,22 @@ class PurchaseDAO:
 
             inter_state = _resolve_purchase_inter_state(cur, supplier_id) if record_gst_split else False
 
-            prepared_splits: list[tuple[float | None, float | None, float | None]] = []
-            prepared_net_rates: list[float] = []
-            sum_cgst = 0.0
-            sum_sgst = 0.0
-            sum_igst = 0.0
-            sum_line_taxable = 0.0
-            for item in items:
-                line_amt = float(item.get("amount", 0.0) or 0.0)
-                line_gst = float(item.get("gst_amount") or 0.0)
-                line_tax_base = float(
-                    item.get("taxable_amount")
-                    if item.get("taxable_amount") is not None
-                    else line_amt
+            prepared_items, (hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst), hdr_gst_amount = (
+                _prepare_purchase_lines_and_totals(
+                    cur,
+                    items,
+                    bill_discount=bill_discount,
+                    inter_state=inter_state,
+                    record_gst_split=record_gst_split,
+                    taxable_amount=taxable_amount,
+                    cgst_amount=cgst_amount,
+                    sgst_amount=sgst_amount,
+                    igst_amount=igst_amount,
+                    total_amount=total_amount,
+                    gst_amount=gst_amount,
+                    is_composition=eff_comp,
                 )
-                sum_line_taxable += line_tax_base
-                if eff_comp:
-                    qty_total = float(item.get("pay_qty") or 0.0) + float(item.get("free_qty") or 0.0)
-                    cost_net_rate = _round2_rate((line_amt + line_gst) / qty_total) if qty_total > 0 else float(item.get("net_rate") or 0.0)
-                    prepared_net_rates.append(cost_net_rate)
-                else:
-                    prepared_net_rates.append(float(item.get("net_rate") or 0.0))
-                if record_gst_split:
-                    if (
-                        item.get("cgst_amount") is not None
-                        or item.get("sgst_amount") is not None
-                        or item.get("igst_amount") is not None
-                    ):
-                        l_cgst = round(float(item.get("cgst_amount") or 0.0), 2)
-                        l_sgst = round(float(item.get("sgst_amount") or 0.0), 2)
-                        l_igst = round(float(item.get("igst_amount") or 0.0), 2)
-                    else:
-                        l_cgst, l_sgst, l_igst = _split_purchase_gst(
-                            line_gst,
-                            inter_state,
-                        )
-                    prepared_splits.append((l_cgst, l_sgst, l_igst))
-                    sum_cgst += l_cgst
-                    sum_sgst += l_sgst
-                    sum_igst += l_igst
-                else:
-                    prepared_splits.append((None, None, None))
-
-            if record_gst_split:
-                if taxable_amount is not None:
-                    hdr_taxable = round(float(taxable_amount), 2)
-                elif items:
-                    hdr_taxable = round(sum_line_taxable, 2)
-                else:
-                    hdr_taxable = round(float(total_amount or 0.0), 2)
-                if (
-                    cgst_amount is not None
-                    or sgst_amount is not None
-                    or igst_amount is not None
-                ):
-                    hdr_cgst = round(float(cgst_amount or 0.0), 2)
-                    hdr_sgst = round(float(sgst_amount or 0.0), 2)
-                    hdr_igst = round(float(igst_amount or 0.0), 2)
-                elif items:
-                    hdr_cgst = round(sum_cgst, 2)
-                    hdr_sgst = round(sum_sgst, 2)
-                    hdr_igst = round(sum_igst, 2)
-                else:
-                    hdr_cgst, hdr_sgst, hdr_igst = _split_purchase_gst(
-                        float(gst_amount or 0.0), inter_state
-                    )
-            else:
-                hdr_taxable = taxable_amount
-                hdr_cgst = cgst_amount
-                hdr_sgst = sgst_amount
-                hdr_igst = igst_amount
+            )
 
             # Update invoice header
             cur.execute(
@@ -772,26 +901,15 @@ class PurchaseDAO:
                     supplier_id, invoice_no, invoice_date, invoice_net_amount,
                     bill_discount, due_date, total_amount, hdr_taxable,
                     hdr_cgst, hdr_sgst, hdr_igst,
-                    gst_amount, debit_note_amount, other_amount, paid_amount,
+                    hdr_gst_amount, debit_note_amount, other_amount, paid_amount,
                     round_off, net_amount, 1 if eff_comp else 0, remarks, invoice_id,
                 ),
             )
 
             # Insert new items + apply stock
             item_hsn_cache: dict[int, str] = {}
-            for item, (l_cgst, l_sgst, l_igst), eff_net_rate in zip(items, prepared_splits, prepared_net_rates):
-                l_taxable = (
-                    round(
-                        float(
-                            item.get("taxable_amount")
-                            if item.get("taxable_amount") is not None
-                            else item.get("amount", 0.0) or 0.0
-                        ),
-                        2,
-                    )
-                    if record_gst_split
-                    else None
-                )
+            for item in prepared_items:
+                eff_net_rate = float(item.get("net_rate") or 0.0)
                 l_hsn = resolve_line_hsn_code(
                     cur,
                     item.get("item_id"),
@@ -804,16 +922,20 @@ class PurchaseDAO:
                     INSERT INTO purchase_invoice_items (
                         purchase_invoice_id, item_id, pack_size, pay_qty,
                         free_qty, batch_no, expiry, rate, mrp, discount,
+                        header_discount_share,
                         gst_percent, hsn_code, taxable_amount, cgst_amount, sgst_amount,
                         igst_amount, gst_amount, amount, purchase_rate, net_rate, pp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item.get("pack_size", ""),
                         item["pay_qty"], item["free_qty"], item["batch_no"],
                         item["expiry"], item["rate"], item["mrp"],
-                        item["discount"], item["gst_percent"], l_hsn,
-                        l_taxable, l_cgst, l_sgst, l_igst, item["gst_amount"],
+                        item["discount"], item["header_discount_share"],
+                        item["gst_percent"], l_hsn,
+                        item["taxable_amount"], item["cgst_amount"],
+                        item["sgst_amount"], item["igst_amount"],
+                        item["gst_amount"],
                         item["amount"], item["purchase_rate"], eff_net_rate,
                         item["pp"],
                     ),

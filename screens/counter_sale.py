@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QColor, QFontMetrics, QPalette, QStandardItem, QStandardItemModel, QKeyEvent, QKeySequence
 
 from database.customer_dao import CustomerDAO, PatientOption
+from database.discount_distribution import distribute_header_discount_decimal
 from database.doctor_dao import DoctorDAO
 from database.item_dao import ItemDAO, is_item_tax_empty
 from database.sales_dao import (
@@ -2020,7 +2021,8 @@ class _BillItemRow:
                  sgst_amount: float = 0.0, igst_amount: float = 0.0,
                  gst_amount: float = 0.0, tax_missing: bool = False,
                  hsn_code: str = "",
-                 base_gst_percent: float | None = None):
+                 base_gst_percent: float | None = None,
+                 header_discount_share: float = 0.0):
         self.item_id = item_id
         self.item_name = item_name
         self.scheduled = scheduled
@@ -2032,6 +2034,7 @@ class _BillItemRow:
         self.mrp = mrp
         self.sale_qty = sale_qty
         self.discount_amount = discount_amount
+        self.header_discount_share = float(header_discount_share or 0.0)
         self.amount = amount
         self.net_rate = net_rate
         self.purchase_rate = purchase_rate
@@ -2065,6 +2068,7 @@ class _BillItemRow:
             "purchase_rate": self.purchase_rate,
             "hsn_code": self.hsn_code,
             "gst_percent": self.gst_percent,
+            "header_discount_share": self.header_discount_share,
             "taxable_amount": self.taxable_amount,
             "cgst_amount": self.cgst_amount,
             "sgst_amount": self.sgst_amount,
@@ -5867,21 +5871,43 @@ class _SalePanel(QWidget):
         sum_cgst = Decimal("0.00")
         sum_sgst = Decimal("0.00")
         sum_igst = Decimal("0.00")
-        sum_amt = Decimal("0.00")
 
-        for r in self._item_rows:
+        bill_disc_val = 0.0
+        if hasattr(self, "bill_disc_edit") and self.bill_disc_edit is not None:
+            bill_disc_val = max(0.0, _safe_float(self.bill_disc_edit.text()))
+        bill_disc = Decimal(str(bill_disc_val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        line_amts = [
+            Decimal(str(float(getattr(r, "amount", 0.0) or 0.0))).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            for r in self._item_rows
+        ]
+        if bill_disc > Decimal("0.00") and sum(line_amts, Decimal("0.00")) > Decimal("0.00"):
+            shares = distribute_header_discount_decimal(
+                line_amts, bill_disc, cap_to_total=True
+            )
+        else:
+            shares = [Decimal("0.00")] * len(self._item_rows)
+
+        for r, amt_dec, share in zip(self._item_rows, line_amts, shares):
             if getattr(r, "tax_missing", False):
                 nm = (r.item_name or "").strip() or f"Item #{r.item_id}"
                 if nm not in seen_missing:
                     seen_missing.add(nm)
                     missing_names.append(nm)
             gst_pct = float(getattr(r, "_base_gst_percent", getattr(r, "gst_percent", 0.0)) or 0.0)
+            discounted_net = max(
+                Decimal("0.00"),
+                (amt_dec - share).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+            )
             split = compute_gst_split(
-                float(getattr(r, "amount", 0.0) or 0.0),
+                float(discounted_net),
                 gst_pct,
                 inclusive=True,
                 inter_state=inter_state,
             )
+            r.header_discount_share = float(share)
             r.gst_percent = gst_pct
             r.taxable_amount = split["taxable_amount"]
             r.cgst_amount = split["cgst_amount"]
@@ -5893,41 +5919,12 @@ class _SalePanel(QWidget):
             sum_cgst += _d(r.cgst_amount)
             sum_sgst += _d(r.sgst_amount)
             sum_igst += _d(r.igst_amount)
-            sum_amt += _d(r.amount)
 
-        bill_disc_val = 0.0
-        if hasattr(self, "bill_disc_edit") and self.bill_disc_edit is not None:
-            bill_disc_val = max(0.0, _safe_float(self.bill_disc_edit.text()))
-        bill_disc = Decimal(str(bill_disc_val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        total_gst = (sum_cgst + sum_sgst + sum_igst).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        gross_dec = sum_amt.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-        if bill_disc > Decimal("0.00") and gross_dec > Decimal("0.00"):
-            post_disc = max(Decimal("0.00"), (gross_dec - bill_disc).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-            if total_gst > Decimal("0.00"):
-                scaled_gst = (total_gst * post_disc / gross_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                if inter_state:
-                    hdr_cgst = Decimal("0.00")
-                    hdr_sgst = Decimal("0.00")
-                    hdr_igst = scaled_gst
-                else:
-                    hdr_cgst = (scaled_gst / Decimal("2")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                    hdr_sgst = (scaled_gst - hdr_cgst).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                    hdr_igst = Decimal("0.00")
-                hdr_gst = scaled_gst
-                hdr_taxable = max(Decimal("0.00"), (post_disc - scaled_gst).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-            else:
-                hdr_taxable = post_disc
-                hdr_cgst = Decimal("0.00")
-                hdr_sgst = Decimal("0.00")
-                hdr_igst = Decimal("0.00")
-                hdr_gst = Decimal("0.00")
-        else:
-            hdr_taxable = sum_taxable.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            hdr_cgst = sum_cgst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            hdr_sgst = sum_sgst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            hdr_igst = sum_igst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            hdr_gst = total_gst
+        hdr_taxable = sum_taxable.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        hdr_cgst = sum_cgst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        hdr_sgst = sum_sgst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        hdr_igst = sum_igst.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        hdr_gst = (hdr_cgst + hdr_sgst + hdr_igst).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
         return (
             float(hdr_taxable),
@@ -6489,6 +6486,7 @@ class _SalePanel(QWidget):
                 mrp=it.get("mrp", 0.0),
                 sale_qty=it.get("sale_qty", 0.0),
                 discount_amount=it.get("discount_amount", 0.0),
+                header_discount_share=float(it.get("header_discount_share") or 0.0),
                 amount=it.get("amount", 0.0),
                 net_rate=float(it.get("net_rate") or 0.0),
                 purchase_rate=float(it.get("purchase_rate") or 0.0),
@@ -7022,6 +7020,7 @@ class _SalePanel(QWidget):
                     "mrp": r.mrp,
                     "sale_qty": r.sale_qty,
                     "discount_amount": r.discount_amount,
+                    "header_discount_share": getattr(r, "header_discount_share", 0.0),
                     "amount": r.amount,
                     "net_rate": getattr(r, "net_rate", 0.0),
                     "purchase_rate": getattr(r, "purchase_rate", 0.0),
@@ -7140,6 +7139,7 @@ class _SalePanel(QWidget):
                 mrp=row["mrp"],
                 sale_qty=row["sale_qty"],
                 discount_amount=row["discount_amount"],
+                header_discount_share=float(row.get("header_discount_share") or 0.0),
                 amount=row["amount"],
                 net_rate=float(row.get("net_rate") or 0.0),
                 purchase_rate=float(row.get("purchase_rate") or 0.0),

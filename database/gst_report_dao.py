@@ -116,6 +116,7 @@ class GSTReportDAO:
                     pii.pay_qty                            AS pay_qty,
                     pii.free_qty                           AS free_qty,
                     pii.gst_percent                        AS gst_percent,
+                    COALESCE(pii.header_discount_share, 0.0) AS header_discount_share,
                     COALESCE(pii.taxable_amount, pii.amount) AS taxable_amount,
                     pii.cgst_amount                        AS cgst_amount,
                     pii.sgst_amount                        AS sgst_amount,
@@ -353,10 +354,12 @@ class GSTReportDAO:
                     sii.batch_no                   AS batch_no,
                     sii.sale_qty                   AS sale_qty,
                     COALESCE(sii.gst_percent, 0.0) AS gst_percent,
+                    COALESCE(sii.header_discount_share, 0.0) AS header_discount_share,
                     sii.taxable_amount             AS taxable_amount,
                     COALESCE(sii.cgst_amount, 0.0) AS cgst_amount,
                     COALESCE(sii.sgst_amount, 0.0) AS sgst_amount,
                     COALESCE(sii.igst_amount, 0.0) AS igst_amount,
+                    (sii.amount - COALESCE(sii.header_discount_share, 0.0)) AS net_line_amount,
                     sii.amount                     AS amount,
                     si.discount                    AS bill_discount,
                     si.taxable_amount              AS bill_taxable_amount,
@@ -412,6 +415,8 @@ class GSTReportDAO:
             r["total_gst_amount"] = _r2(
                 r["cgst_amount"] + r["sgst_amount"] + r["igst_amount"]
             )
+            r["header_discount_share"] = _r2(r.get("header_discount_share"))
+            r["net_line_amount"] = _r2(r.get("net_line_amount"))
             r["amount"] = _r2(r["amount"])
             r["hsn_code"] = normalize_hsn_code(r.get("hsn_code", ""))
             rows.append(r)
@@ -570,6 +575,8 @@ class GSTReportDAO:
             r["total_gst_amount"] = _r2(
                 r["cgst_amount"] + r["sgst_amount"] + r["igst_amount"]
             )
+            r["header_discount_share"] = _r2(r.get("header_discount_share"))
+            r["net_line_amount"] = _r2(r.get("net_line_amount"))
             r["amount"] = _r2(r["amount"])
             r["hsn_code"] = normalize_hsn_code(r.get("hsn_code", ""))
             rows.append(r)
@@ -727,6 +734,8 @@ class GSTReportDAO:
             r["total_gst_amount"] = _r2(
                 r["cgst_amount"] + r["sgst_amount"] + r["igst_amount"]
             )
+            r["header_discount_share"] = _r2(r.get("header_discount_share"))
+            r["net_line_amount"] = _r2(r.get("net_line_amount"))
             r["amount"] = _r2(r["amount"])
             r["hsn_code"] = normalize_hsn_code(r.get("hsn_code", ""))
             rows.append(r)
@@ -787,7 +796,12 @@ class GSTReportDAO:
             entry["sgst_amount"] += float(row.get("sgst_amount") or 0.0)
             entry["igst_amount"] += float(row.get("igst_amount") or 0.0)
             entry["total_gst"] += float(row.get("total_gst_amount") or 0.0)
-            entry["amount"] += float(row.get("amount") or 0.0)
+            line_net_amt = float(
+                row.get("net_line_amount")
+                if row.get("net_line_amount") is not None
+                else (row.get("amount") or 0.0)
+            )
+            entry["amount"] += line_net_amt
 
             if is_b2b:
                 gstin = str(row.get("customer_gstin") or "")
@@ -806,7 +820,7 @@ class GSTReportDAO:
                 p_entry["sgst_amount"] += float(row.get("sgst_amount") or 0.0)
                 p_entry["igst_amount"] += float(row.get("igst_amount") or 0.0)
                 p_entry["total_gst"] += float(row.get("total_gst_amount") or 0.0)
-                p_entry["amount"] += float(row.get("amount") or 0.0)
+                p_entry["amount"] += line_net_amt
 
         def _finalize(bucket_map: dict[float, dict]) -> tuple[list[dict], dict]:
             out: list[dict] = []
@@ -1990,7 +2004,7 @@ class GSTReportDAO:
             line_sgst += r["sgst_amount"] or 0.0
             line_igst += r["igst_amount"] or 0.0
             line_gst += r["total_gst_amount"] or 0.0
-            line_amt += r["amount"] or 0.0
+            line_amt += r.get("net_line_amount") if r.get("net_line_amount") is not None else (r["amount"] or 0.0)
             if sid not in seen_invoices:
                 seen_invoices[sid] = {
                     "discount": r["bill_discount"] or 0.0,
@@ -2048,7 +2062,7 @@ class GSTReportDAO:
             line_s += r["sgst_amount"] or 0.0
             line_i += r["igst_amount"] or 0.0
             line_g += r["total_gst_amount"] or 0.0
-            line_amt += r["amount"] or 0.0
+            line_amt += r.get("net_line_amount") if r.get("net_line_amount") is not None else (r["amount"] or 0.0)
             if did not in seen_docs:
                 seen_docs[did] = {
                     "taxable": r["hdr_taxable_amount"] or 0.0,
