@@ -184,7 +184,8 @@ class TestPurchaseReportInvoiceIntegration(unittest.TestCase):
         self.assertEqual(dlg._table.item(0, 0).text(), "1")
         self.assertEqual(dlg._table.item(0, 1).text(), "AMOXICILLIN 500")
         self.assertEqual(dlg._table.item(0, 5).text(), "B123")
-        self.assertEqual(dlg._table.item(0, 15).text(), "25")
+        # PP% = (75.0 - 56.0) / 56.0 * 100 = 33.93 (no 25% guess)
+        self.assertEqual(dlg._table.item(0, 15).text(), "33.93")
 
         # Verify totals
         self.assertEqual(dlg.total_amount_label.text(), "500.00")
