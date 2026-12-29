@@ -162,8 +162,17 @@ def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
                 gst_totals.append(f"IGST Amount: {_money(ig)}    Total GST: {_money(tot_gst)}")
             else:
                 gst_totals.append(f"CGST Amount: {_money(cg)}    SGST Amount: {_money(sg)}    Total GST: {_money(tot_gst)}")
+        split_lines: list[str] = []
+        if any(record.get(k) is not None for k in ("cash_amount", "upi_amount", "card_amount", "credit_amount")):
+            parts = []
+            for lbl, key in (("Cash", "cash_amount"), ("UPI", "upi_amount"), ("Card", "card_amount"), ("Credit", "credit_amount")):
+                val = float(record.get(key) or 0.0)
+                if val > 0.005:
+                    parts.append(f"{lbl}: {_money(val)}")
+            if parts:
+                split_lines.append("Payment Split: " + "  |  ".join(parts))
         lines.extend([
-            "", f"Total Items: {len(items)}", *gst_totals, f"Total Amount: {_money(record.get('total_amount'))}",
+            "", f"Total Items: {len(items)}", *gst_totals, *split_lines, f"Total Amount: {_money(record.get('total_amount'))}",
             f"Bill Discount: {_money(record.get('discount'))}", f"Round Off: {_money(record.get('round_off'))}",
             f"Paid Amount: {_money(record.get('paid_amount'))}", f"Net Amount: {_money(record.get('net_amount'))}",
         ])

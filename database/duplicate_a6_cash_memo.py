@@ -900,25 +900,40 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
         net_str = "Continued..."
 
     net_amt_y = prof["net_amt_y_mm"]
+    left_parts: list[str] = []
     if is_last and head.get("taxable_amount") is not None:
         taxable_val = float(head.get("taxable_amount") or 0.0)
         cgst_val = float(head.get("cgst_amount") or 0.0)
         sgst_val = float(head.get("sgst_amount") or 0.0)
         igst_val = float(head.get("igst_amount") or 0.0)
         if igst_val > 0:
-            gst_line = f"Taxable: {taxable_val:.2f}  IGST: {igst_val:.2f}"
+            left_parts.append(f"Taxable: {taxable_val:.2f}  IGST: {igst_val:.2f}")
         else:
-            gst_line = (
+            left_parts.append(
                 f"Taxable: {taxable_val:.2f}  "
                 f"CGST: {cgst_val:.2f}  SGST: {sgst_val:.2f}"
             )
+    if is_last and (
+        str(bill_type).lower() == "split"
+        or float(head.get("upi_amount") or 0.0) > 0.005
+        or float(head.get("card_amount") or 0.0) > 0.005
+    ):
+        pay_parts = []
+        for lbl, key in (("Cash", "cash_amount"), ("UPI", "upi_amount"), ("Card", "card_amount"), ("Cr", "credit_amount")):
+            v = float(head.get(key) or 0.0)
+            if v > 0.005:
+                pay_parts.append(f"{lbl}:{v:.0f}" if abs(v - round(v)) < 0.005 else f"{lbl}:{v:.2f}")
+        if pay_parts:
+            left_parts.append(" ".join(pay_parts))
+    if left_parts:
+        left_info = "  |  ".join(left_parts)
         _draw_shrink_to_fit_bold(
             painter,
             x0,
             ry(net_amt_y),
             left_w - rw(1.5),
             rh(6.0 if paper_size == "A5" else 4.8),
-            gst_line,
+            left_info,
             max_pt=max(7.0, fonts["footer"] - 0.5),
             min_pt=5.5,
             align="left",

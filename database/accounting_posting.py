@@ -80,6 +80,13 @@ import sqlite3
 from contextlib import contextmanager
 
 from database.connection import get_connection
+from database.payment_split import (
+    SPLIT_TOLERANCE,
+    has_recorded_split,
+    is_walkin_customer_name,
+    parse_non_negative_amount,
+    round2 as _split_round2,
+)
 from database.account_roles import (
     ROLE_BANK,
     ROLE_CASH,
@@ -146,6 +153,7 @@ PAYMENT_MODE_TO_ROLE = {
 SALE_TYPE_TO_ROLE = {
     "Cash": ROLE_CASH,
     "Credit Card": ROLE_BANK,
+    "UPI": ROLE_BANK,
     "Credit": ROLE_CASH,
 }
 
@@ -803,6 +811,20 @@ class PostingEngine:
                 f"not configured. Initialize Account Roles first."
             )
 
+        if has_recorded_split(sale):
+            return self._post_split_counter_sale_cur(
+                cur,
+                sale_id=sale_id,
+                sale=sale,
+                net_r=net_r,
+                sales_credit=sales_credit,
+                cgst=cgst,
+                sgst=sgst,
+                igst=igst,
+                gst_total=gst_total,
+                sales_ledger=sales_ledger,
+            )
+
         # Walk-in sales always post their tender to CASH per the approved
         # instruction, regardless of the sale_type label.
         if sale["customer_id"] is None:
@@ -845,34 +867,10 @@ class PostingEngine:
                     "credit": 0.0,
                 }
             ]
-            if sales_credit > _EPSILON:
-                rows.append(
-                    {
-                        **common,
-                        "ledger_id": sales_ledger["id"],
-                        "debit": 0.0,
-                        "credit": sales_credit,
-                    }
-                )
-            if gst_total > _EPSILON:
-                LedgerDAO.ensure_gst_ledgers(cur=cur)
-                for g_amt, role in (
-                    (cgst, ROLE_OUTPUT_CGST),
-                    (sgst, ROLE_OUTPUT_SGST),
-                    (igst, ROLE_OUTPUT_IGST),
-                ):
-                    if g_amt > _EPSILON:
-                        gst_ledger_id = LedgerDAO.resolve_gst_ledger_id_cur(
-                            cur, role
-                        )
-                        rows.append(
-                            {
-                                **common,
-                                "ledger_id": gst_ledger_id,
-                                "debit": 0.0,
-                                "credit": g_amt,
-                            }
-                        )
+            self._append_sales_credit_rows(
+                cur, rows, common, sales_ledger, sales_credit,
+                cgst=cgst, sgst=sgst, igst=igst, gst_total=gst_total,
+            )
             return [self._insert_posting_row(cur, r) for r in rows]
 
         # Customer-linked sale: tender/receivable debit, SALES (+ Output GST) credit.
@@ -939,6 +937,26 @@ class PostingEngine:
                     "credit": 0.0,
                 }
             )
+        self._append_sales_credit_rows(
+            cur, rows, common, sales_ledger, sales_credit,
+            cgst=cgst, sgst=sgst, igst=igst, gst_total=gst_total,
+        )
+        return [self._insert_posting_row(cur, r) for r in rows]
+
+    @staticmethod
+    def _append_sales_credit_rows(
+        cur: sqlite3.Cursor,
+        rows: list[dict],
+        common: dict,
+        sales_ledger: sqlite3.Row,
+        sales_credit: float,
+        *,
+        cgst: float,
+        sgst: float,
+        igst: float,
+        gst_total: float,
+    ) -> None:
+        """Append SALES revenue and Output GST credit lines for a counter sale."""
         if sales_credit > _EPSILON:
             rows.append(
                 {
@@ -967,6 +985,141 @@ class PostingEngine:
                             "credit": g_amt,
                         }
                     )
+
+    def _post_split_counter_sale_cur(
+        self,
+        cur: sqlite3.Cursor,
+        *,
+        sale_id: int,
+        sale: sqlite3.Row,
+        net_r: float,
+        sales_credit: float,
+        cgst: float,
+        sgst: float,
+        igst: float,
+        gst_total: float,
+        sales_ledger: sqlite3.Row,
+    ) -> list[int]:
+        """Post a multi-payment split Counter Sale cleanly across Cash, Bank, and AR.
+
+        - ``cash_amount`` -> Debit ``ROLE_CASH``
+        - ``upi_amount + card_amount`` -> Debit ``ROLE_BANK``
+        - ``credit_amount`` -> Debit Customer AR ledger (named customer compulsory)
+        - ``net_amount - gst_total`` -> Credit ``ROLE_SALES``
+        - Output GST -> Credit ``ROLE_OUTPUT_CGST/SGST/IGST``
+        """
+        bill_label = sale["bill_no"]
+        try:
+            cash = parse_non_negative_amount(sale["cash_amount"], label="Cash amount")
+            upi = parse_non_negative_amount(sale["upi_amount"], label="UPI amount")
+            card = parse_non_negative_amount(sale["card_amount"], label="Card amount")
+            credit = parse_non_negative_amount(sale["credit_amount"], label="Credit amount")
+        except ValueError as exc:
+            raise PostingError(f"Sale {bill_label}: {exc}") from exc
+
+        bank = _split_round2(upi + card)
+        split_total = _split_round2(cash + bank + credit)
+        residual = _split_round2(net_r - split_total)
+        if abs(residual) > SPLIT_TOLERANCE + 1e-9:
+            raise PostingError(
+                f"Sale {bill_label}: payment split total ({split_total:.2f}) "
+                f"does not match net_amount ({net_r:.2f})."
+            )
+
+        is_walkin = (sale["customer_id"] is None) or is_walkin_customer_name(
+            sale["customer_name"]
+        )
+        if credit > _EPSILON:
+            if is_walkin:
+                raise PostingError(
+                    f"Sale {bill_label}: named Customer is required when "
+                    f"Credit amount ({credit:.2f}) is greater than 0."
+                )
+            if not sale["customer_ledger_id"]:
+                raise PostingError(
+                    f"Sale {bill_label}: customer "
+                    f"'{sale['customer_name']}' has no linked Account Ledger."
+                )
+
+        if self._active_nets_cur(cur, SOURCE_COUNTER_SALE, sale_id):
+            raise PostingError(
+                f"Sale {bill_label} already has an active accounting "
+                f"posting — duplicate posting refused."
+            )
+
+        # Keep Trial Balance exact to 0.00 when a split falls within the 0.01
+        # rounding tolerance by absorbing any 0.01 residual into the active leg.
+        cash_post, bank_post, credit_post = cash, bank, credit
+        if abs(residual) > 1e-9:
+            if bank_post > _EPSILON and _split_round2(bank_post + residual) >= 0:
+                bank_post = _split_round2(bank_post + residual)
+            elif cash_post > _EPSILON and _split_round2(cash_post + residual) >= 0:
+                cash_post = _split_round2(cash_post + residual)
+            elif credit_post > _EPSILON and _split_round2(credit_post + residual) >= 0:
+                credit_post = _split_round2(credit_post + residual)
+
+        description = (
+            f"Walk-in sale {bill_label}"
+            if is_walkin
+            else f"Sale {bill_label} to {sale['customer_name']}"
+        )
+        common = {
+            "transaction_date": sale["sale_date"],
+            "transaction_time": sale["sale_time"] or "",
+            "voucher_type": VOUCHER_TYPE_COUNTER_SALE,
+            "voucher_no": bill_label,
+            "reference_type": SOURCE_COUNTER_SALE,
+            "reference_id": sale_id,
+            "description": description,
+        }
+
+        def _require_role_ledger(role: str) -> sqlite3.Row:
+            row = cur.execute(
+                "SELECT * FROM account_ledgers WHERE system_role = ?",
+                (role,),
+            ).fetchone()
+            if row is None:
+                raise PostingError(
+                    f"Sale {bill_label}: system account role '{role}' is not "
+                    f"configured. Initialize Account Roles first."
+                )
+            return row
+
+        rows: list[dict] = []
+        if cash_post > _EPSILON:
+            cash_ledger = _require_role_ledger(ROLE_CASH)
+            rows.append(
+                {
+                    **common,
+                    "ledger_id": cash_ledger["id"],
+                    "debit": cash_post,
+                    "credit": 0.0,
+                }
+            )
+        if bank_post > _EPSILON:
+            bank_ledger = _require_role_ledger(ROLE_BANK)
+            rows.append(
+                {
+                    **common,
+                    "ledger_id": bank_ledger["id"],
+                    "debit": bank_post,
+                    "credit": 0.0,
+                }
+            )
+        if credit_post > _EPSILON:
+            rows.append(
+                {
+                    **common,
+                    "ledger_id": sale["customer_ledger_id"],
+                    "debit": credit_post,
+                    "credit": 0.0,
+                }
+            )
+
+        self._append_sales_credit_rows(
+            cur, rows, common, sales_ledger, sales_credit,
+            cgst=cgst, sgst=sgst, igst=igst, gst_total=gst_total,
+        )
         return [self._insert_posting_row(cur, r) for r in rows]
 
     # ── purchase invoice internals ───────────────────────────────────

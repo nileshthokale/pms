@@ -540,6 +540,10 @@ def init_database():
                 sgst_amount     REAL    DEFAULT NULL,
                 igst_amount     REAL    DEFAULT NULL,
                 total_gst_amount REAL   DEFAULT NULL,
+                cash_amount     REAL    DEFAULT NULL,
+                upi_amount      REAL    DEFAULT NULL,
+                card_amount     REAL    DEFAULT NULL,
+                credit_amount   REAL    DEFAULT NULL,
                 net_amount      REAL    DEFAULT 0.0,
                 remarks         TEXT    DEFAULT ''
             )
@@ -1179,6 +1183,10 @@ def init_database():
                 ("sgst_amount", "REAL DEFAULT NULL"),
                 ("igst_amount", "REAL DEFAULT NULL"),
                 ("total_gst_amount", "REAL DEFAULT NULL"),
+                ("cash_amount", "REAL DEFAULT NULL"),
+                ("upi_amount", "REAL DEFAULT NULL"),
+                ("card_amount", "REAL DEFAULT NULL"),
+                ("credit_amount", "REAL DEFAULT NULL"),
             )),
             ("purchase_invoice_items", (
                 ("taxable_amount", "REAL DEFAULT NULL"),
@@ -1632,7 +1640,8 @@ def _migrate_sales_invoices_blank_bill_no(conn: sqlite3.Connection) -> None:
             "customer_id", "patient_name", "doctor_id", "discount",
             "paid_amount", "total_amount", "round_off", "cn_amount",
             "dr_amount", "taxable_amount", "cgst_amount", "sgst_amount",
-            "igst_amount", "total_gst_amount", "net_amount", "remarks",
+            "igst_amount", "total_gst_amount", "cash_amount", "upi_amount",
+            "card_amount", "credit_amount", "net_amount", "remarks",
         )
         existing = {
             row["name"] for row in conn.execute("PRAGMA table_info(sales_invoices)")
@@ -1667,6 +1676,10 @@ def _migrate_sales_invoices_blank_bill_no(conn: sqlite3.Connection) -> None:
                     sgst_amount      REAL    DEFAULT NULL,
                     igst_amount      REAL    DEFAULT NULL,
                     total_gst_amount REAL    DEFAULT NULL,
+                    cash_amount      REAL    DEFAULT NULL,
+                    upi_amount       REAL    DEFAULT NULL,
+                    card_amount      REAL    DEFAULT NULL,
+                    credit_amount    REAL    DEFAULT NULL,
                     net_amount       REAL    DEFAULT 0.0,
                     remarks          TEXT    DEFAULT ''
                 )

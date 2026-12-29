@@ -7,6 +7,11 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from database.connection import get_connection
 from database.accounting_posting import SOURCE_COUNTER_SALE, posting_engine
+from database.payment_split import (
+    is_named_customer,
+    is_walkin_customer_name,
+    resolve_invoice_split,
+)
 from database.settings_dao import SettingsDAO
 from database.tax_structures import (
     compute_gst_split,
@@ -27,18 +32,7 @@ _CS_BILL_RE = re.compile(r"^(CS-)(\d+)$")
 
 def is_walkin_name(name: object) -> bool:
     """Return True if the name is empty or represents WALKIN / walk-in customer."""
-    if not name:
-        return True
-    s = str(name).strip().upper()
-    if not s:
-        return True
-    cleaned = s.replace("-", "").replace(" ", "").replace("_", "")
-    return cleaned in ("WALKIN", "WALKINCUSTOMER") or s in (
-        "WALKIN",
-        "WALK-IN",
-        "WALK IN",
-        "WALKIN CUSTOMER",
-    )
+    return is_walkin_customer_name(name)
 
 
 def _extract_bill_seq(
@@ -663,7 +657,11 @@ class SalesDAO:
                        cgst_amount: float | None = None,
                        sgst_amount: float | None = None,
                        igst_amount: float | None = None,
-                       total_gst_amount: float | None = None) -> int:
+                       total_gst_amount: float | None = None,
+                       cash_amount: float | None = None,
+                       upi_amount: float | None = None,
+                       card_amount: float | None = None,
+                       credit_amount: float | None = None) -> int:
         """Insert sales invoice + items + stock deduction in a single transaction.
 
         Each dict in *items* must contain:
@@ -710,6 +708,17 @@ class SalesDAO:
                 total_gst_amount=total_gst_amount,
             )
 
+            split_amounts, resolved_paid, resolved_sale_type = resolve_invoice_split(
+                sale_type=sale_type,
+                net_amount=net_amount,
+                paid_amount=paid_amount,
+                has_named_customer=is_named_customer(cur, customer_id),
+                cash_amount=cash_amount,
+                upi_amount=upi_amount,
+                card_amount=card_amount,
+                credit_amount=credit_amount,
+            )
+
             initial_bno = "" if explicit_blank else raw_bno
             if initial_bno and initial_bno.isdigit():
                 fy_name = _fy.resolve_fy_name(cur, transaction_date=sale_date)
@@ -726,17 +735,22 @@ class SalesDAO:
                         cn_amount, dr_amount,
                         net_amount, remarks,
                         taxable_amount, cgst_amount, sgst_amount,
-                        igst_amount, total_gst_amount
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        igst_amount, total_gst_amount,
+                        cash_amount, upi_amount, card_amount, credit_amount
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        cand_bno, sale_date, sale_time, sale_type,
+                        cand_bno, sale_date, sale_time, resolved_sale_type,
                         customer_id, patient_name, doctor_id,
-                        discount, paid_amount, total_amount, round_off,
+                        discount, resolved_paid, total_amount, round_off,
                         cn_amount, dr_amount,
                         net_amount, remarks,
                         hdr_taxable, hdr_cgst, hdr_sgst,
                         hdr_igst, hdr_total_gst,
+                        split_amounts["cash_amount"],
+                        split_amounts["upi_amount"],
+                        split_amounts["card_amount"],
+                        split_amounts["credit_amount"],
                     ),
                 )
                 return cur.lastrowid
@@ -836,6 +850,10 @@ class SalesDAO:
                        sgst_amount: float | None = None,
                        igst_amount: float | None = None,
                        total_gst_amount: float | None = None,
+                       cash_amount: float | None = None,
+                       upi_amount: float | None = None,
+                       card_amount: float | None = None,
+                       credit_amount: float | None = None,
                        reason: str = "",
                        actor: dict | None = None) -> str:
         """Update sale header/items, adjust stock, and repost accounting.
@@ -918,6 +936,17 @@ class SalesDAO:
                 total_gst_amount=total_gst_amount,
             )
 
+            split_amounts, resolved_paid, resolved_sale_type = resolve_invoice_split(
+                sale_type=sale_type,
+                net_amount=net_amount,
+                paid_amount=paid_amount,
+                has_named_customer=is_named_customer(cur, customer_id),
+                cash_amount=cash_amount,
+                upi_amount=upi_amount,
+                card_amount=card_amount,
+                credit_amount=credit_amount,
+            )
+
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_COUNTER_SALE, invoice_id, cur=cur)
 
@@ -957,17 +986,23 @@ class SalesDAO:
                             round_off = ?, cn_amount = ?, dr_amount = ?,
                             net_amount = ?, remarks = ?,
                             taxable_amount = ?, cgst_amount = ?, sgst_amount = ?,
-                            igst_amount = ?, total_gst_amount = ?
+                            igst_amount = ?, total_gst_amount = ?,
+                            cash_amount = ?, upi_amount = ?,
+                            card_amount = ?, credit_amount = ?
                         WHERE id = ?
                         """,
                         (
-                            final_bill_no, sale_date, sale_time, sale_type,
+                            final_bill_no, sale_date, sale_time, resolved_sale_type,
                             customer_id, patient_name, doctor_id,
-                            discount, paid_amount, total_amount, round_off,
+                            discount, resolved_paid, total_amount, round_off,
                             cn_amount, dr_amount,
                             net_amount, remarks,
                             hdr_taxable, hdr_cgst, hdr_sgst,
                             hdr_igst, hdr_total_gst,
+                            split_amounts["cash_amount"],
+                            split_amounts["upi_amount"],
+                            split_amounts["card_amount"],
+                            split_amounts["credit_amount"],
                             invoice_id,
                         ),
                     )
