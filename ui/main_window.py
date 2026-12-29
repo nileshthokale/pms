@@ -66,6 +66,8 @@ class MainWindowShortcutFilter(QObject):
 
         # Alt+S: in Counter Sale -> open Save Bill popup; in popup -> save bill directly.
         if (mods & Qt.AltModifier) and key == Qt.Key_S:
+            if not auth.session.can_access_menu("Sales", "New Bill"):
+                return True
             active_dlg = QApplication.activeModalWidget() or QApplication.activeWindow()
             if active_dlg is not None and hasattr(active_dlg, "_on_final_save"):
                 active_dlg._on_final_save()
@@ -178,10 +180,13 @@ class PharmacyMainWindow(QMainWindow):
             self.addAction(act)
         self._shortcut_filter = MainWindowShortcutFilter(self)
         QApplication.instance().installEventFilter(self._shortcut_filter)
+        self._restricted_page = PlaceholderPage("Access Restricted")
+        self._stack.addWidget(self._restricted_page)
         theme.theme_manager.on_changed(self._on_theme_changed)
         self._apply_theme()
         subscribe_active_fy(self, self._on_active_financial_year_changed)
         self._show_pending_fy_notifications()
+        self.refresh_permissions()
 
     def _show_pending_fy_notifications(self):
         for err in financial_year.consume_rollover_errors():
@@ -190,6 +195,9 @@ class PharmacyMainWindow(QMainWindow):
             QMessageBox.information(self, "New Financial Year", msg)
 
     def _open_counter_sale(self):
+        if not auth.session.can_access_menu("Sales", "New Bill"):
+            self._on_menu_action("Sales", "New Bill")
+            return
         self._on_menu_action("Sales", "New Bill")
         curr = self._stack.currentWidget()
         if hasattr(curr, "focus_entry"):
@@ -198,6 +206,9 @@ class PharmacyMainWindow(QMainWindow):
             curr._sale_panel.focus_patient_name()
 
     def _open_sales_bill(self):
+        if not auth.session.can_access_menu("Sales", "New Bill"):
+            self._on_menu_action("Sales", "New Bill")
+            return
         curr = self._stack.currentWidget()
         if self._is_route_current("Sales:New Bill"):
             if hasattr(curr, "_sale_panel") and curr._sale_panel._item_rows:
@@ -211,6 +222,9 @@ class PharmacyMainWindow(QMainWindow):
                 curr.focus_entry()
 
     def _open_stock_adjustment(self):
+        if not auth.session.can_access_menu("Purchase", "Stock Adjustment"):
+            self._on_menu_action("Purchase", "Stock Adjustment")
+            return
         curr = self._stack.currentWidget()
         if self._is_route_current("Purchase:Stock Adjustment") or self._is_route_current("Purchase:Adjusted Stock"):
             if hasattr(curr, "_on_new"):
@@ -243,6 +257,7 @@ class PharmacyMainWindow(QMainWindow):
         self._page_factories: dict[int, object] = {}
         self._page_instances: dict[int, QWidget] = {}
         self._page_map: dict[str, int] = {}
+        self._page_routes: dict[int, tuple[str, str]] = {}
 
         for menu_name, items in MENUS.items():
             for item_name, sub_title in self._flatten_menu_items(items):
@@ -251,6 +266,7 @@ class PharmacyMainWindow(QMainWindow):
                     self._create_page(menu, item, section)
                 )
                 self._stack.addWidget(QWidget(self._stack))
+                self._page_routes[page_index] = (menu_name, item_name)
                 self._page_map[f"{menu_name}:{item_name}"] = page_index
                 if sub_title:
                     self._page_map[f"{menu_name}:{sub_title}:{item_name}"] = page_index
@@ -593,14 +609,18 @@ class PharmacyMainWindow(QMainWindow):
         }
         if (menu, action) in _LEGACY_REDIRECTS:
             menu, action = _LEGACY_REDIRECTS[(menu, action)]
-        permission = auth.MENU_PERMISSIONS.get(action)
+        # Enforce permissions on ALL routes when logged in, and always enforce
+        # admin-only MENU_PERMISSIONS even when no user is signed in.
+        permission = auth.get_menu_permission(menu, action)
         if permission:
-            try:
-                auth.session.require(permission)
-            except auth.PermissionDenied as exc:
-                from PySide6.QtWidgets import QMessageBox
-                QMessageBox.warning(self, "Permission denied", str(exc))
-                return
+            enforce = auth.session.user is not None or action in auth.MENU_PERMISSIONS
+            if enforce:
+                try:
+                    auth.session.require(permission)
+                except auth.PermissionDenied as exc:
+                    from PySide6.QtWidgets import QMessageBox
+                    QMessageBox.warning(self, "Permission denied", str(exc))
+                    return
         key = f"{menu}:{action}"
         target_index = None
         if key in self._page_map:
@@ -612,12 +632,53 @@ class PharmacyMainWindow(QMainWindow):
 
         if target_index is not None:
             widget = self._ensure_page(target_index)
+            if hasattr(widget, "refresh_permissions"):
+                widget.refresh_permissions()
             self._stack.setCurrentWidget(widget)
             win_title = getattr(widget, "window_title_text", None) or action
             self.setWindowTitle(_get_window_title(win_title))
             self._nav.status_label.setText(f"{menu} / {action}")
             if hasattr(widget, "focus_entry"):
                 widget.focus_entry()
+
+    def refresh_permissions(self):
+        """Sync navigation visibility, page action buttons, and landing route for the active user."""
+        if hasattr(self, "_nav"):
+            self._nav.refresh_permissions()
+        for page in getattr(self, "_page_instances", {}).values():
+            refresher = getattr(page, "refresh_permissions", None)
+            if callable(refresher):
+                try:
+                    refresher()
+                except Exception:
+                    pass
+        if auth.session.user is None:
+            return
+        # Ensure the currently displayed widget is permitted for the signed-in user.
+        curr = self._stack.currentWidget()
+        curr_idx = self._stack.currentIndex()
+        curr_route = self._page_routes.get(curr_idx)
+        if curr is self._restricted_page or (
+            curr_route is not None and not auth.session.can_access_menu(*curr_route)
+        ):
+            first_allowed = next(
+                (
+                    (idx, m, a)
+                    for idx, (m, a) in sorted(self._page_routes.items())
+                    if auth.session.can_access_menu(m, a)
+                ),
+                None,
+            )
+            if first_allowed is not None:
+                idx, m, a = first_allowed
+                widget = self._ensure_page(idx)
+                if hasattr(widget, "refresh_permissions"):
+                    widget.refresh_permissions()
+                self._stack.setCurrentWidget(widget)
+                self._nav.status_label.setText(f"{m} / {a}")
+            else:
+                self._stack.setCurrentWidget(self._restricted_page)
+                self._nav.status_label.setText("No sections permitted")
 
     # ── financial-year viewing ──────────────────────────────────
     def _on_financial_year_view(self, year: dict):
@@ -690,6 +751,7 @@ class PharmacyMainWindow(QMainWindow):
             self.close()
             return
         self._nav.refresh_user()
+        self.refresh_permissions()
         self.setWindowTitle(_get_window_title())
         self.prompt_initial_shop_settings_if_needed()
 

@@ -211,6 +211,9 @@ def create_backup(destination: str, record_last: bool = True) -> dict:
     Raises BackupError when the database file does not exist or the
     backup cannot be written. The source database is never modified.
     """
+    from database import auth
+    if auth.session.user is not None:
+        auth.session.require(auth.PERM_BACKUP)
     db_path = get_db_path()
     if not os.path.isfile(db_path):
         raise BackupError(f"Database file not found: {db_path}")
@@ -333,6 +336,9 @@ def restore_backup(backup_path: str) -> dict:
              "table_count": int}.
     Raises BackupError (and recovers the original) on failure.
     """
+    from database import auth
+    if auth.session.user is not None:
+        auth.session.require(auth.PERM_RESTORE)
     validation = validate_backup(backup_path)
     if not validation["valid"]:
         raise BackupError(

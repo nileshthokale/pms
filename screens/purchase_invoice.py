@@ -3416,7 +3416,9 @@ class PurchaseInvoicePage(QWidget):
         delete_btn.setFixedSize(85, _TOOLBAR_BTN_H)
         delete_btn.setStyleSheet(_BTN_DANGER)
         delete_btn.clicked.connect(self._on_delete)
+        self._delete_btn = delete_btn
         hl.addWidget(delete_btn)
+        self.refresh_permissions()
 
         print_btn = QPushButton("Print / PDF")
         print_btn.setFixedSize(115, _TOOLBAR_BTN_H)
@@ -3580,6 +3582,12 @@ class PurchaseInvoicePage(QWidget):
             QMessageBox.information(self, "PDF Saved", f"Purchase invoice saved to:\n{output}")
         except DocumentPrintError as exc:
             QMessageBox.warning(self, "Print Purchase", str(exc))
+
+    def refresh_permissions(self):
+        can_del = auth.session.can_delete()
+        if hasattr(self, "_delete_btn"):
+            self._delete_btn.setEnabled(can_del)
+            self._delete_btn.setToolTip("" if can_del else "Requires Delete permission")
 
     def _on_delete(self):
         try:

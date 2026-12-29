@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.stock_adjustment_dao import StockAdjustmentDAO
+from database import auth
 from screens.stock_adjustment_dialog import StockAdjustmentDialog, _format_expiry_display
 from ui.theme import (
     FONT_FAMILY,
@@ -339,10 +340,25 @@ class AdjustedStockListPage(QWidget):
                 return int(val)
         return None
 
+    def refresh_permissions(self):
+        allowed = (
+            auth.session.user is None
+            or auth.session.has_permission(auth.PERM_STOCK_ADJUSTMENT)
+        )
+        if hasattr(self, "btn_new"):
+            self.btn_new.setEnabled(allowed)
+        if hasattr(self, "btn_edit"):
+            has_sel = bool(self.table.selectionModel().selectedRows())
+            self.btn_edit.setEnabled(allowed and has_sel)
+
     def _on_selection_changed(self):
         """Enable or disable Edit button based on selection."""
+        allowed = (
+            auth.session.user is None
+            or auth.session.has_permission(auth.PERM_STOCK_ADJUSTMENT)
+        )
         has_sel = bool(self.table.selectionModel().selectedRows())
-        self.btn_edit.setEnabled(has_sel)
+        self.btn_edit.setEnabled(allowed and has_sel)
 
     def _on_table_double_clicked(self, item: QTableWidgetItem):
         """Open edit dialog when a table row is double-clicked."""
@@ -350,12 +366,24 @@ class AdjustedStockListPage(QWidget):
 
     def _on_new(self):
         """Open the Stock Adjustment dialog to record a new adjustment."""
+        if auth.session.user is not None:
+            try:
+                auth.session.require(auth.PERM_STOCK_ADJUSTMENT)
+            except auth.PermissionDenied as exc:
+                QMessageBox.warning(self, "Permission denied", str(exc))
+                return
         dlg = StockAdjustmentDialog(self)
         if dlg.exec():
             self._refresh_history()
 
     def _on_edit(self):
         """Open the Stock Adjustment dialog in edit mode for the selected record."""
+        if auth.session.user is not None:
+            try:
+                auth.session.require(auth.PERM_STOCK_ADJUSTMENT)
+            except auth.PermissionDenied as exc:
+                QMessageBox.warning(self, "Permission denied", str(exc))
+                return
         adj_id = self._get_selected_adjustment_id()
         if adj_id is None:
             QMessageBox.information(self, "Edit Stock Adjustment", "Please select an adjustment row to edit.")

@@ -314,6 +314,9 @@ class JournalDAO:
     @staticmethod
     def delete_entry(entry_id: int) -> bool:
         """Delete journal entry + reverse accounting posting in a single transaction."""
+        from database import auth
+        if auth.session.user is not None:
+            auth.session.require(auth.PERM_DELETE_TRANSACTIONS)
         conn = get_connection()
         try:
             cur = conn.cursor()

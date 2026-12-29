@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.debit_note_dao import DebitNoteDAO
-from database import financial_year
+from database import auth, financial_year
 from database.document_printing import DocumentPrintError, generate_debit_note
 from database.item_dao import ItemDAO, is_item_tax_empty
 from database.purchase_dao import pack_factor
@@ -1465,7 +1465,9 @@ class DebitNotePage(QWidget):
             "QPushButton:hover { background-color: #b91c1c; }"
         )
         del_btn.clicked.connect(self._on_delete)
+        self._delete_btn = del_btn
         bl.addWidget(del_btn)
+        self.refresh_permissions()
 
         bl.addStretch()
 
@@ -1672,7 +1674,22 @@ class DebitNotePage(QWidget):
         if dlg.exec() == QDialog.Accepted and dlg.was_saved:
             self._refresh_history()
 
+    def refresh_permissions(self):
+        can_del = auth.session.can_delete()
+        if hasattr(self, "_delete_btn"):
+            self._delete_btn.setEnabled(can_del)
+            self._delete_btn.setToolTip(
+                "Delete Selected Debit Note and Reverse Stock/Ledger"
+                if can_del else "Requires Delete permission"
+            )
+
     def _on_delete(self):
+        if auth.session.user is not None:
+            try:
+                auth.session.require(auth.PERM_DELETE_TRANSACTIONS)
+            except auth.PermissionDenied as exc:
+                QMessageBox.warning(self, "Permission denied", str(exc))
+                return
         dn_id = self._selected_id()
         if not dn_id:
             QMessageBox.information(self, "Delete Debit Note", "Please select a debit note to delete.")
