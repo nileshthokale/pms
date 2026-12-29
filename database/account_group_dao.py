@@ -253,6 +253,9 @@ class AccountGroupDAO:
     @staticmethod
     def delete(group_id: int) -> None:
         """Delete a group.  Raises ValueError if cannot_delete fails."""
+        from database import auth
+        if auth.session.user is not None:
+            auth.session.require(auth.PERM_DELETE_TRANSACTIONS)
         ok, reason = AccountGroupDAO.can_delete(group_id)
         if not ok:
             raise ValueError(reason)

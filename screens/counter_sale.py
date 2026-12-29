@@ -3816,6 +3816,9 @@ class _SalePanel(QWidget):
 
     def open_stock_adjustment(self):
         """Open the Stock Adjustment dialog matching Pharma-WINNER workflow."""
+        if auth.session.user is not None and not auth.session.has_permission(auth.PERM_STOCK_ADJUSTMENT):
+            QMessageBox.warning(self, "Permission denied", f"Permission required: {auth.PERM_STOCK_ADJUSTMENT}")
+            return
         from screens.stock_adjustment_dialog import StockAdjustmentDialog
         item_id = self._entry_bar.selected_item_id()
         batch_id = self._entry_bar.selected_batch_id()
@@ -7691,6 +7694,7 @@ class CounterSalePage(QWidget):
         QShortcut(QKeySequence("Ctrl+A"), self).activated.connect(self._on_ctrl_a_pressed)
         QShortcut(QKeySequence("Ctrl+O"), self).activated.connect(self._open_debit_note)
         fy_view.subscribe_active_fy(self, self.refresh_active_financial_year)
+        self.refresh_permissions()
 
     def refresh_active_financial_year(self, fy: dict | None = None) -> None:
         """Update provisional bill number and active-FY history when FY switches."""
@@ -7701,6 +7705,8 @@ class CounterSalePage(QWidget):
         self._refresh_status_bar()
 
     def _on_ctrl_a_pressed(self) -> None:
+        if not self._require_shortcut_perm(auth.PERM_STOCK_ADJUSTMENT):
+            return
         if hasattr(self, "_sale_panel"):
             self._sale_panel.open_stock_adjustment()
 
@@ -7723,8 +7729,16 @@ class CounterSalePage(QWidget):
             else:
                 self._sale_panel.focus_item_name()
 
+    def _require_shortcut_perm(self, permission: str) -> bool:
+        if auth.session.user is None or auth.session.has_permission(permission):
+            return True
+        QMessageBox.warning(self, "Permission denied", f"Permission required: {permission}")
+        return False
+
     def _open_pur_invoice(self) -> None:
         """Open the New Purchase Invoice dialog directly as a popup."""
+        if not self._require_shortcut_perm(auth.PERM_PURCHASE):
+            return
         from screens.purchase_invoice import _InvoiceDialog
         self.pur_invoice_requested.emit()
         dlg = _InvoiceDialog(self)
@@ -7738,6 +7752,8 @@ class CounterSalePage(QWidget):
                 self._sale_panel._refresh_draft_availability()
 
     def _open_challan(self) -> None:
+        if not self._require_shortcut_perm(auth.PERM_REPORTS):
+            return
         self.challan_requested.emit()
         win = self.window()
         if win is not None and hasattr(win, "_on_menu_action"):
@@ -7747,6 +7763,8 @@ class CounterSalePage(QWidget):
             win._on_menu_action("Reports", "Supplierwise Itemwise Purchase (Challan)")
 
     def _open_debit_note(self) -> None:
+        if not self._require_shortcut_perm(auth.PERM_DEBIT_NOTE):
+            return
         self.debit_note_requested.emit()
         win = self.window()
         if win is not None and hasattr(win, "_on_menu_action"):
@@ -7756,6 +7774,8 @@ class CounterSalePage(QWidget):
             win._on_menu_action("Purchase", "Debit Note (Return to Supplier)")
 
     def _open_credit_note(self) -> None:
+        if not self._require_shortcut_perm(auth.PERM_CREDIT_NOTE):
+            return
         self.credit_note_requested.emit()
         win = self.window()
         if win is not None and hasattr(win, "_on_menu_action"):
@@ -8062,23 +8082,87 @@ class CounterSalePage(QWidget):
 
     def _open_stock_adjustment(self) -> None:
         """Open the Stock Adjustment dialog matching Pharma-WINNER workflow."""
+        if not self._require_shortcut_perm(auth.PERM_STOCK_ADJUSTMENT):
+            return
         if hasattr(self, "_sale_panel"):
             self._sale_panel.open_stock_adjustment()
 
     def _open_demand_order(self) -> None:
         """Open the Demand Order dialog showing items at or below reorder level."""
+        if auth.session.user is not None and not (
+            auth.session.has_permission(auth.PERM_PURCHASE)
+            or auth.session.has_permission(auth.PERM_REPORTS)
+        ):
+            QMessageBox.warning(self, "Permission denied", f"Permission required: {auth.PERM_PURCHASE}")
+            return
         dlg = DemandOrderDialog(self)
         dlg.exec()
 
     def _open_customer_balance(self) -> None:
         """Open the Customer Balance report dialog."""
+        if auth.session.user is not None and not (
+            auth.session.has_permission(auth.PERM_ACCOUNT_VOUCHERS)
+            or auth.session.has_permission(auth.PERM_REPORTS)
+        ):
+            QMessageBox.warning(self, "Permission denied", f"Permission required: {auth.PERM_ACCOUNT_VOUCHERS}")
+            return
         dlg = CustomerBalanceDialog(self)
         dlg.exec()
 
     def _open_supplier_balance(self) -> None:
         """Open the Supplier Balance report dialog."""
+        if auth.session.user is not None and not (
+            auth.session.has_permission(auth.PERM_ACCOUNT_VOUCHERS)
+            or auth.session.has_permission(auth.PERM_REPORTS)
+        ):
+            QMessageBox.warning(self, "Permission denied", f"Permission required: {auth.PERM_ACCOUNT_VOUCHERS}")
+            return
         dlg = SupplierBalanceDialog(self)
         dlg.exec()
+
+    def refresh_permissions(self) -> None:
+        """Sync Delete button, quick-action buttons, and footer shortcuts for the active user."""
+        can_del = auth.session.can_delete()
+        del_btn = getattr(self, "_bill_delete_btn", None)
+        if del_btn is not None:
+            del_btn.setEnabled(can_del)
+            del_btn.setToolTip("" if can_del else "Requires Delete permission")
+
+        signed_in = auth.session.user is not None
+        can_purchase = (not signed_in) or auth.session.has_permission(auth.PERM_PURCHASE)
+        can_stock_adj = (not signed_in) or auth.session.has_permission(auth.PERM_STOCK_ADJUSTMENT)
+        can_acct = (not signed_in) or auth.session.has_permission(auth.PERM_ACCOUNT_VOUCHERS)
+        can_reports = (not signed_in) or auth.session.has_permission(auth.PERM_REPORTS)
+        can_dn = (not signed_in) or auth.session.has_permission(auth.PERM_DEBIT_NOTE)
+        can_cn = (not signed_in) or auth.session.has_permission(auth.PERM_CREDIT_NOTE)
+        can_sp = (not signed_in) or auth.session.has_permission(auth.PERM_SUPPLIER_PAYMENT)
+        can_cr = (not signed_in) or auth.session.has_permission(auth.PERM_CUSTOMER_RECEIPT)
+        can_cs = (not signed_in) or auth.session.has_permission(auth.PERM_COUNTER_SALE)
+
+        for attr, allowed in (
+            ("_btn_stock_adjustment", can_stock_adj),
+            ("_btn_supplier_balance", can_acct or can_reports),
+            ("_btn_customer_balance", can_acct or can_reports),
+            ("_btn_demand_order", can_purchase or can_reports),
+            ("_hist_new_purchase_btn", can_purchase),
+        ):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.setVisible(allowed)
+                w.setEnabled(allowed)
+
+        if hasattr(self, "_shortcuts_label") and self._shortcuts_label is not None:
+            items = [
+                ("Pur. Invoice: [Ctrl+I]", can_purchase),
+                ("Challan: [Ctrl+H]", can_reports),
+                ("Adjust: [Ctrl+A]", can_stock_adj),
+                ("DebitNote: [Ctrl+D]", can_dn),
+                ("CreditNote: [Ctrl+C]", can_cn),
+                ("Supp. Payment: [Ctrl+P]", can_sp),
+                ("Cust. Receipt: [Ctrl+R]", can_cr),
+                ("Counter Sales: [Ctrl+S]", can_cs),
+            ]
+            self._shortcuts_label.setText("   •   ".join(text for text, ok in items if ok))
 
     # ------------------------------------------------------------------
     # History view filtering (date / financial year / all)
@@ -8336,6 +8420,8 @@ class CounterSalePage(QWidget):
             btn.setFixedHeight(_ACTION_BUTTON_HEIGHT)
             btn.clicked.connect(handler)
             al.addWidget(btn)
+            if text == "Delete":
+                self._bill_delete_btn = btn
         paper_label = QLabel(f"Paper: {a6_profile().size_label}")
         paper_label.setStyleSheet(
             f"color: {_TEXT_DIM}; font-size: {TYPE_HINT}px;"

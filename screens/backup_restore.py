@@ -453,7 +453,27 @@ class BackupRestorePage(QWidget):
         body.addStretch()
 
         self._apply_styles()
+        self.refresh_permissions()
         self._refresh()
+
+    def refresh_permissions(self) -> None:
+        """Gate Backup / Restore actions based on active user permissions."""
+        can_backup = auth.session.can_backup()
+        can_restore = (
+            auth.session.user is None
+            or auth.session.has_permission(auth.PERM_RESTORE)
+        )
+        self._create_btn.setEnabled(can_backup)
+        self._create_btn.setToolTip(
+            "Save the complete pharmacy database to a file you choose"
+            if can_backup else "Requires Backup permission"
+        )
+        self._validate_btn.setEnabled(can_backup)
+        self._restore_btn.setEnabled(can_restore)
+        self._restore_btn.setToolTip(
+            "Replace all current application data with a validated backup"
+            if can_restore else "Admin-only: requires Restore permission"
+        )
 
     # ------------------------------------------------------------------
     def _apply_styles(self) -> None:
@@ -514,6 +534,7 @@ class BackupRestorePage(QWidget):
     def refresh_theme(self) -> None:
         """Re-apply the live centralized palette (Day/Night switch)."""
         self._apply_styles()
+        self.refresh_permissions()
         self._refresh()
 
     # ------------------------------------------------------------------

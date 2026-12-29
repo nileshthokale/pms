@@ -869,6 +869,9 @@ class SalesDAO:
     @staticmethod
     def delete_invoice(invoice_id: int) -> None:
         """Delete sales invoice, restore stock, and clean up empty batches."""
+        from database import auth
+        if auth.session.user is not None:
+            auth.session.require(auth.PERM_DELETE_TRANSACTIONS)
         conn = get_connection()
         try:
             cur = conn.cursor()

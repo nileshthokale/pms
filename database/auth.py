@@ -40,16 +40,49 @@ PERM_PASSWORD_RESET_OTHERS = "password_reset_others"
 PERM_DEACTIVATE_USERS = "deactivate_users"
 PERM_FINANCIAL_YEAR_MANAGEMENT = "financial_year_management"
 PERM_CATEGORY_MANAGEMENT = "category_management"
+PERM_STOCK_ADJUSTMENT = "stock_adjustment"
+PERM_ACCOUNT_VOUCHERS = "account_vouchers"
+
+# Granular permission ticks shown on the New User / Edit Permissions screen.
+# Each entry is (storage_key, display_label, tuple_of_granted_permissions).
+STAFF_PERMISSION_TICKS = (
+    ("sale_entry", "Sale Entry", (PERM_SALES, PERM_COUNTER_SALE, PERM_PRINT_PDF)),
+    ("purchase_entry", "Purchase Entry", (PERM_PURCHASE, PERM_DEBIT_NOTE, PERM_CREDIT_NOTE, PERM_PRINT_PDF)),
+    ("stock_adjustment", "Stock Adjustment", (PERM_STOCK_ADJUSTMENT,)),
+    ("account_vouchers", "Account Vouchers", (PERM_ACCOUNT_VOUCHERS, PERM_CUSTOMER_RECEIPT, PERM_SUPPLIER_PAYMENT, PERM_PRINT_PDF)),
+    ("reports", "Reports", (PERM_REPORTS, PERM_PRINT_PDF)),
+    ("masters", "Masters", (PERM_VIEW_MASTERS,)),
+    ("backup", "Backup", (PERM_BACKUP,)),
+    ("delete", "Delete", (PERM_DELETE_TRANSACTIONS,)),
+)
+STAFF_PERMISSION_KEYS = tuple(key for key, _label, _perms in STAFF_PERMISSION_TICKS)
+_TICK_TO_PERMISSIONS = {key: frozenset(perms) for key, _label, perms in STAFF_PERMISSION_TICKS}
+STAFF_ASSIGNABLE_PERMISSIONS = frozenset().union(*_TICK_TO_PERMISSIONS.values())
+
+# Permissions that can NEVER be granted to non-ADMIN staff accounts.
+ADMIN_ONLY_PERMISSIONS = frozenset({
+    PERM_USER_MANAGEMENT,
+    PERM_ROLE_ADMINISTRATION,
+    PERM_SECURITY_AUDIT,
+    PERM_PASSWORD_RESET_OTHERS,
+    PERM_DEACTIVATE_USERS,
+    PERM_FINANCIAL_YEAR_MANAGEMENT,
+    PERM_CATEGORY_MANAGEMENT,
+    PERM_IMPORT_DATA,
+    PERM_RESTORE,
+})
 
 STAFF_PERMISSIONS = frozenset({
     PERM_VIEW_MASTERS, PERM_PURCHASE, PERM_SALES, PERM_COUNTER_SALE,
     PERM_CREDIT_NOTE, PERM_DEBIT_NOTE, PERM_CUSTOMER_RECEIPT,
     PERM_SUPPLIER_PAYMENT, PERM_REPORTS, PERM_PRINT_PDF,
+    PERM_STOCK_ADJUSTMENT, PERM_ACCOUNT_VOUCHERS,
 })
 ADMIN_PERMISSIONS = frozenset({
     PERM_VIEW_MASTERS, PERM_PURCHASE, PERM_SALES, PERM_COUNTER_SALE,
     PERM_CREDIT_NOTE, PERM_DEBIT_NOTE, PERM_CUSTOMER_RECEIPT,
     PERM_SUPPLIER_PAYMENT, PERM_REPORTS, PERM_PRINT_PDF,
+    PERM_STOCK_ADJUSTMENT, PERM_ACCOUNT_VOUCHERS,
     PERM_EDIT_TRANSACTIONS, PERM_DELETE_TRANSACTIONS, PERM_IMPORT_DATA,
     PERM_BACKUP, PERM_RESTORE, PERM_USER_MANAGEMENT,
     PERM_ROLE_ADMINISTRATION, PERM_SECURITY_AUDIT,
@@ -70,6 +103,68 @@ MENU_PERMISSIONS = {
     "Financial Year": PERM_FINANCIAL_YEAR_MANAGEMENT,
     "Category Master": PERM_CATEGORY_MANAGEMENT,
 }
+
+# Exact permission required for every (menu, action) route in the app.
+_ACTION_PERMISSIONS = {
+    # Sales
+    ("Sales", "New Bill"): PERM_COUNTER_SALE,
+    ("Sales", "Counter Sale"): PERM_COUNTER_SALE,
+    ("Sales", "Sales Bill"): PERM_COUNTER_SALE,
+    ("Sales", "Patient Bill History"): PERM_SALES,
+    ("Sales", "Patient History – Bill Number Wise"): PERM_SALES,
+    ("Sales", "Patient History - Bill Number Wise"): PERM_SALES,
+    ("Sales", "Day End"): PERM_SALES,
+    # Purchase
+    ("Purchase", "New Purchase"): PERM_PURCHASE,
+    ("Purchase", "Purchase History"): PERM_PURCHASE,
+    ("Purchase", "Stock Adjustment"): PERM_STOCK_ADJUSTMENT,
+    ("Purchase", "Adjusted Stock"): PERM_STOCK_ADJUSTMENT,
+    ("Purchase", "Debit Note (Return to Supplier)"): PERM_DEBIT_NOTE,
+    ("Purchase", "Debit Note"): PERM_DEBIT_NOTE,
+    ("Purchase", "Credit Note (Return from Customer)"): PERM_CREDIT_NOTE,
+    ("Purchase", "Credit Note"): PERM_CREDIT_NOTE,
+    # Account
+    ("Account", "Supplier Payment Voucher"): PERM_SUPPLIER_PAYMENT,
+    ("Account", "Supplier Payment"): PERM_SUPPLIER_PAYMENT,
+    ("Account", "Customer Receipt Voucher"): PERM_CUSTOMER_RECEIPT,
+    ("Account", "Customer Receipt"): PERM_CUSTOMER_RECEIPT,
+    ("Account", "Customer Payment Voucher"): PERM_CUSTOMER_RECEIPT,
+    ("Account", "Customer Payment"): PERM_CUSTOMER_RECEIPT,
+    ("Account", "Cash Book"): PERM_ACCOUNT_VOUCHERS,
+    ("Account", "Bank Book"): PERM_ACCOUNT_VOUCHERS,
+    ("Account", "Ledger"): PERM_ACCOUNT_VOUCHERS,
+    ("Account", "Journal Entry"): PERM_ACCOUNT_VOUCHERS,
+    ("Account", "Account Roles"): PERM_ROLE_ADMINISTRATION,
+    ("Account", "Trial Balance"): PERM_ACCOUNT_VOUCHERS,
+    ("Account", "Profit & Loss"): PERM_ACCOUNT_VOUCHERS,
+    ("Account", "Balance Sheet"): PERM_ACCOUNT_VOUCHERS,
+    # Master (ADMIN-only + Backup + operational masters)
+    ("Master", "User Master"): PERM_USER_MANAGEMENT,
+    ("Master", "User Management"): PERM_USER_MANAGEMENT,
+    ("Master", "Import Data"): PERM_IMPORT_DATA,
+    ("Master", "Financial Year"): PERM_FINANCIAL_YEAR_MANAGEMENT,
+    ("Master", "Category Master"): PERM_CATEGORY_MANAGEMENT,
+    ("Master", "Backup & Restore"): PERM_BACKUP,
+}
+
+
+def get_menu_permission(menu: str, action: str) -> str | None:
+    """Return the required permission name for a top-level menu + action route."""
+    if action in MENU_PERMISSIONS:
+        return MENU_PERMISSIONS[action]
+    if (menu, action) in _ACTION_PERMISSIONS:
+        return _ACTION_PERMISSIONS[(menu, action)]
+    if menu in ("Reports", "Schedule"):
+        return PERM_REPORTS
+    if menu == "Master":
+        return PERM_VIEW_MASTERS
+    if menu == "Sales":
+        return PERM_SALES
+    if menu == "Purchase":
+        return PERM_PURCHASE
+    if menu == "Account":
+        return PERM_ACCOUNT_VOUCHERS
+    return None
 
 PBKDF2_ALGORITHM = "sha256"
 PBKDF2_ITERATIONS = 240_000
@@ -103,6 +198,13 @@ def ensure_auth_schema() -> None:
             action TEXT NOT NULL,
             success INTEGER NOT NULL,
             details TEXT DEFAULT ''
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS app_user_permissions (
+            user_id INTEGER NOT NULL,
+            permission_key TEXT NOT NULL,
+            allowed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, permission_key),
+            FOREIGN KEY (user_id) REFERENCES app_users(id) ON DELETE CASCADE
         )""")
         conn.commit()
     finally:
@@ -225,11 +327,133 @@ def _require_actor(actor: dict[str, Any] | None, permission: str) -> None:
         raise PermissionDenied(f"Permission required: {permission}")
 
 
+def _normalize_permission_ticks(
+    permissions: dict[str, Any] | list[str] | set[str] | tuple[str, ...],
+) -> dict[str, bool]:
+    """Normalize a mapping or iterable of tick keys/labels to all 8 canonical keys."""
+    label_to_key = {label.lower(): key for key, label, _perms in STAFF_PERMISSION_TICKS}
+    normalized = {key: False for key in STAFF_PERMISSION_KEYS}
+    if isinstance(permissions, dict):
+        for raw_key, value in permissions.items():
+            key = str(raw_key).strip()
+            if key not in normalized:
+                key = label_to_key.get(key.lower(), "")
+            if key in normalized:
+                normalized[key] = bool(value)
+    else:
+        for raw_key in permissions:
+            key = str(raw_key).strip()
+            if key not in normalized:
+                key = label_to_key.get(key.lower(), "")
+            if key in normalized:
+                normalized[key] = True
+    return normalized
+
+
+def get_user_permission_ticks(user_id: int) -> dict[str, bool] | None:
+    """Return saved custom permission ticks for ``user_id``, or ``None`` if legacy/default."""
+    ensure_auth_schema()
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT permission_key, allowed FROM app_user_permissions WHERE user_id = ?",
+            (int(user_id),),
+        ).fetchall()
+        if not rows:
+            return None
+        result = {key: False for key in STAFF_PERMISSION_KEYS}
+        for row in rows:
+            key = row["permission_key"]
+            if key in result:
+                result[key] = bool(row["allowed"])
+        return result
+    finally:
+        conn.close()
+
+
+def get_effective_permission_ticks(user: dict[str, Any] | None) -> dict[str, bool]:
+    """Return the effective 8-tick dictionary for UI display."""
+    if not user or not user.get("is_active"):
+        return {key: False for key in STAFF_PERMISSION_KEYS}
+    if user.get("role") == ROLE_ADMIN:
+        return {key: True for key in STAFF_PERMISSION_KEYS}
+    uid = user.get("id")
+    if uid is not None:
+        custom = get_user_permission_ticks(int(uid))
+        if custom is not None:
+            return custom
+    default_perms = PERMISSIONS.get(user.get("role"), frozenset())
+    return {
+        key: all(p in default_perms for p in perms if p != PERM_PRINT_PDF)
+        for key, _label, perms in STAFF_PERMISSION_TICKS
+    }
+
+
+def set_user_permissions(
+    actor: dict[str, Any],
+    user_id: int,
+    permissions: dict[str, Any] | list[str] | set[str] | tuple[str, ...],
+) -> dict[str, bool]:
+    """ADMIN-only: replace the granular permission ticks for a user."""
+    _require_actor(actor, PERM_USER_MANAGEMENT)
+    normalized = _normalize_permission_ticks(permissions)
+    ensure_auth_schema()
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id, username, role FROM app_users WHERE id = ?", (int(user_id),)
+        ).fetchone()
+        if not row:
+            raise AuthenticationError("User not found.")
+        if row["role"] == ROLE_ADMIN:
+            raise AuthenticationError("ADMIN always has full permissions.")
+        for key, allowed in normalized.items():
+            conn.execute(
+                """INSERT INTO app_user_permissions (user_id, permission_key, allowed)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(user_id, permission_key)
+                   DO UPDATE SET allowed = excluded.allowed""",
+                (int(user_id), key, int(bool(allowed))),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    enabled = [k for k, v in normalized.items() if v]
+    _audit(actor["username"], "permissions_changed", True, f"{row['username']}:{','.join(enabled) or 'none'}")
+    return normalized
+
+
+def _user_has_effective_permission(user: dict[str, Any], permission: str) -> bool:
+    role = user.get("role")
+    if role == ROLE_ADMIN:
+        return permission in ADMIN_PERMISSIONS
+    if role != ROLE_PHARMACIST_STAFF:
+        return False
+    if permission in ADMIN_ONLY_PERMISSIONS:
+        return False
+    uid = user.get("id")
+    if uid is not None:
+        custom = get_user_permission_ticks(int(uid))
+        if custom is not None:
+            granted: set[str] = set()
+            for key, allowed in custom.items():
+                if allowed:
+                    granted.update(_TICK_TO_PERMISSIONS.get(key, frozenset()))
+            return permission in granted
+    return permission in STAFF_PERMISSIONS
+
+
 def has_permission(user: dict[str, Any] | None, permission: str) -> bool:
-    return bool(user and user.get("is_active") and permission in PERMISSIONS.get(user.get("role"), frozenset()))
+    return bool(user and user.get("is_active") and _user_has_effective_permission(user, permission))
 
 
-def create_user(actor: dict[str, Any], username: str, password: str, role: str) -> dict[str, Any]:
+def create_user(
+    actor: dict[str, Any],
+    username: str,
+    password: str,
+    role: str,
+    permissions: dict[str, Any] | list[str] | set[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     _require_actor(actor, PERM_USER_MANAGEMENT)
     role = _validate_role(role)
     username = username.strip()
@@ -240,6 +464,17 @@ def create_user(actor: dict[str, Any], username: str, password: str, role: str) 
     conn = get_connection()
     try:
         cursor = conn.execute("INSERT INTO app_users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", (username, hash_password(password), role, now, now))
+        user_id = cursor.lastrowid
+        if permissions is not None and role == ROLE_PHARMACIST_STAFF:
+            normalized = _normalize_permission_ticks(permissions)
+            for key, allowed in normalized.items():
+                conn.execute(
+                    """INSERT INTO app_user_permissions (user_id, permission_key, allowed)
+                       VALUES (?, ?, ?)
+                       ON CONFLICT(user_id, permission_key)
+                       DO UPDATE SET allowed = excluded.allowed""",
+                    (user_id, key, int(bool(allowed))),
+                )
         conn.commit()
     except Exception as exc:
         conn.rollback()
@@ -247,7 +482,7 @@ def create_user(actor: dict[str, Any], username: str, password: str, role: str) 
     finally:
         conn.close()
     _audit(actor["username"], "user_created", True, username)
-    return {"id": cursor.lastrowid, "username": username, "role": role, "is_active": 1}
+    return {"id": user_id, "username": username, "role": role, "is_active": 1}
 
 
 def change_role(actor: dict[str, Any], user_id: int, role: str) -> None:
@@ -398,6 +633,36 @@ class AuthSession:
     def require(self, permission: str) -> None:
         _require_actor(self.user, permission)
 
+    def is_admin(self) -> bool:
+        return bool(self.user and self.user.get("is_active") and self.user.get("role") == ROLE_ADMIN)
+
+    def can_delete(self) -> bool:
+        """True if no user is logged in (headless tests) or active user has Delete permission."""
+        if self.user is None:
+            return True
+        return self.has_permission(PERM_DELETE_TRANSACTIONS)
+
+    def can_backup(self) -> bool:
+        """True if no user is logged in (headless tests) or active user has Backup permission."""
+        if self.user is None:
+            return True
+        return self.has_permission(PERM_BACKUP)
+
+    def can_edit(self) -> bool:
+        """True if no user is logged in (headless tests) or active user has Edit permission."""
+        if self.user is None:
+            return True
+        return self.has_permission(PERM_EDIT_TRANSACTIONS)
+
+    def can_access_menu(self, menu: str, action: str) -> bool:
+        """Return whether the current session may open ``(menu, action)``."""
+        perm = get_menu_permission(menu, action)
+        if self.user is None:
+            return perm is None or action not in MENU_PERMISSIONS
+        if perm is None:
+            return True
+        return self.has_permission(perm)
+
 
 session = AuthSession()
 
@@ -409,6 +674,17 @@ __all__ = [
     "PERM_ROLE_ADMINISTRATION", "PERM_SECURITY_AUDIT", "PERM_PASSWORD_RESET_OTHERS", "PERM_DEACTIVATE_USERS",
     "PERM_FINANCIAL_YEAR_MANAGEMENT",
     "PERM_CATEGORY_MANAGEMENT",
+    "PERM_STOCK_ADJUSTMENT",
+    "PERM_ACCOUNT_VOUCHERS",
+    "STAFF_PERMISSION_TICKS",
+    "STAFF_PERMISSION_KEYS",
+    "STAFF_ASSIGNABLE_PERMISSIONS",
+    "ADMIN_ONLY_PERMISSIONS",
+    "MENU_PERMISSIONS",
+    "get_menu_permission",
+    "get_user_permission_ticks",
+    "get_effective_permission_ticks",
+    "set_user_permissions",
     "AuthenticationError", "PermissionDenied", "ensure_auth_schema", "hash_password", "verify_password",
     "create_first_admin", "authenticate", "has_permission", "create_user", "change_role", "set_user_active",
     "reset_password", "change_password", "list_users", "get_user", "user_count", "active_admin_count", "get_audit_log", "AuthSession", "session",

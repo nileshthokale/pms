@@ -724,7 +724,9 @@ class SupplierPaymentPage(QWidget):
             f"QPushButton:hover {{ background-color: #d32f2f; }}"
         )
         del_btn.clicked.connect(self._on_delete)
+        self._delete_btn = del_btn
         hl.addWidget(del_btn)
+        self.refresh_permissions()
 
         layout.addWidget(header)
 
@@ -911,6 +913,12 @@ class SupplierPaymentPage(QWidget):
             QMessageBox.information(self, "PDF Saved", f"Supplier payment saved to:\n{output}")
         except DocumentPrintError as exc:
             QMessageBox.warning(self, "Print Payment", str(exc))
+
+    def refresh_permissions(self):
+        can_del = auth.session.can_delete()
+        if hasattr(self, "_delete_btn"):
+            self._delete_btn.setEnabled(can_del)
+            self._delete_btn.setToolTip("" if can_del else "Requires Delete permission")
 
     def _on_delete(self):
         try:

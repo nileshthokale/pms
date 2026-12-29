@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.account_group_dao import AccountGroupDAO
+from database import auth
 from database.account_roles import (
     STMT_ASSET,
     STMT_LIABILITY,
@@ -315,7 +316,9 @@ class AccountGroupMasterPage(QWidget):
         delete_btn.setFixedWidth(90)
         delete_btn.setStyleSheet(_BTN_DANGER)
         delete_btn.clicked.connect(self._on_delete)
+        self._delete_btn = delete_btn
         hl.addWidget(delete_btn)
+        self.refresh_permissions()
 
         root.addWidget(header)
 
@@ -467,7 +470,19 @@ class AccountGroupMasterPage(QWidget):
         if dlg.was_saved:
             self._refresh()
 
+    def refresh_permissions(self):
+        can_del = auth.session.can_delete()
+        if hasattr(self, "_delete_btn"):
+            self._delete_btn.setEnabled(can_del)
+            self._delete_btn.setToolTip("" if can_del else "Requires Delete permission")
+
     def _on_delete(self):
+        if auth.session.user is not None:
+            try:
+                auth.session.require(auth.PERM_DELETE_TRANSACTIONS)
+            except auth.PermissionDenied as exc:
+                QMessageBox.warning(self, "Permission denied", str(exc))
+                return
         gid = self._selected_id()
         if not gid:
             QMessageBox.information(

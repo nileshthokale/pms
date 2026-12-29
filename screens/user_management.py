@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -48,10 +49,42 @@ _ROLE_COLUMN = 1
 _ACTIVE_COLUMN = 2
 
 
+class _PermissionCheckGrid(QGroupBox):
+    """Reusable grid of the 8 granular staff permission ticks."""
+
+    def __init__(self, initial: dict[str, bool] | None = None, parent=None):
+        super().__init__("Permissions", parent)
+        self.checkboxes: dict[str, QCheckBox] = {}
+        grid = QGridLayout(self)
+        grid.setContentsMargins(10, 10, 10, 10)
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(6)
+        defaults = initial if initial is not None else {
+            key: False for key in auth.STAFF_PERMISSION_KEYS
+        }
+        for idx, (key, label, _perms) in enumerate(auth.STAFF_PERMISSION_TICKS):
+            cb = QCheckBox(label)
+            cb.setChecked(bool(defaults.get(key, False)))
+            self.checkboxes[key] = cb
+            grid.addWidget(cb, idx // 2, idx % 2)
+
+    def selected_permissions(self) -> dict[str, bool]:
+        return {key: cb.isChecked() for key, cb in self.checkboxes.items()}
+
+    def set_admin_mode(self, is_admin: bool) -> None:
+        for cb in self.checkboxes.values():
+            if is_admin:
+                cb.setChecked(True)
+                cb.setEnabled(False)
+            else:
+                cb.setEnabled(True)
+
+
 class _CreateUserDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Create User")
+        self.setMinimumWidth(380)
         form = QFormLayout(self)
         self.username = QLineEdit()
         self.password = QLineEdit(); self.password.setEchoMode(QLineEdit.Password)
@@ -60,16 +93,66 @@ class _CreateUserDialog(QDialog):
         # exactly as typed — not business data (see ui/input_rules.py).
         set_uppercase(self.username, False)
         self.role = QComboBox(); self.role.addItems(list(auth.USER_ROLES))
+        self.role.setCurrentText(auth.ROLE_PHARMACIST_STAFF)
+        self.permission_grid = _PermissionCheckGrid(parent=self)
+        self.role.currentTextChanged.connect(self._on_role_changed)
         form.addRow("Username", self.username)
         form.addRow("Password", self.password)
         form.addRow("Confirm", self.confirm)
         form.addRow("Role", self.role)
+        form.addRow(self.permission_grid)
+        self._on_role_changed(self.role.currentText())
         buttons = QHBoxLayout()
         create = ui.ActionButton("Create", "primary")
         create.clicked.connect(self.accept)
         cancel = ui.ActionButton("Cancel", "secondary")
         cancel.clicked.connect(self.reject)
         buttons.addWidget(create); buttons.addWidget(cancel); form.addRow(buttons)
+
+    def _on_role_changed(self, role_text: str):
+        self.permission_grid.set_admin_mode(role_text == auth.ROLE_ADMIN)
+
+    def selected_permissions(self) -> dict[str, bool] | None:
+        if self.role.currentText() == auth.ROLE_ADMIN:
+            return None
+        return self.permission_grid.selected_permissions()
+
+
+class _EditPermissionsDialog(QDialog):
+    """ADMIN-only dialog to edit a staff user's granular permission ticks."""
+
+    def __init__(self, user_id: int, username: str, role: str, parent=None):
+        super().__init__(parent)
+        self.user_id = user_id
+        self.setWindowTitle(f"Permissions - {username}")
+        self.setMinimumWidth(360)
+        layout = QVBoxLayout(self)
+        user = {"id": user_id, "username": username, "role": role, "is_active": 1}
+        initial = auth.get_effective_permission_ticks(user)
+        self.permission_grid = _PermissionCheckGrid(initial=initial, parent=self)
+        self.permission_grid.set_admin_mode(role == auth.ROLE_ADMIN)
+        layout.addWidget(self.permission_grid)
+        note = QLabel(
+            "ADMIN accounts always retain full access."
+            if role == auth.ROLE_ADMIN
+            else "Only ticked sections will be visible and allowed for this user."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet(ui.label_style(dim=True, size=ui.TYPE_HINT))
+        layout.addWidget(note)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        save_btn = ui.ActionButton("Save Permissions", "primary")
+        save_btn.setEnabled(role != auth.ROLE_ADMIN)
+        save_btn.clicked.connect(self.accept)
+        cancel_btn = ui.ActionButton("Cancel", "secondary")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(save_btn)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+
+    def selected_permissions(self) -> dict[str, bool]:
+        return self.permission_grid.selected_permissions()
 
 
 class ChangePasswordDialog(QDialog):
@@ -955,6 +1038,9 @@ class UserManagementPage(QWidget):
         self._change_password = ui.ActionButton("Change Password", "secondary")
         self._change_password.clicked.connect(self._change_password_clicked)
         self._change_password.setEnabled(False)
+        self._permissions_btn = ui.ActionButton("Permissions", "secondary")
+        self._permissions_btn.clicked.connect(self._edit_permissions_clicked)
+        self._permissions_btn.setEnabled(False)
         self._role = ui.style_combo(QComboBox()); self._role.addItems(list(auth.USER_ROLES))
         self._change_role = ui.ActionButton("Change Role", "secondary")
         self._change_role.clicked.connect(self._change_selected_role)
@@ -963,6 +1049,7 @@ class UserManagementPage(QWidget):
         actions.add_widget(self._refresh_button)
         actions.add_widget(self._toggle_active)
         actions.add_widget(self._change_password)
+        actions.add_widget(self._permissions_btn)
         actions.add_field("Role", self._role)
         actions.add_widget(self._change_role)
         actions.add_stretch()
@@ -1042,6 +1129,13 @@ class UserManagementPage(QWidget):
         item = self._table.item(row, 0)
         return item.text() if item is not None else None
 
+    def _selected_role(self):
+        row = self._selected_row()
+        if row is None:
+            return None
+        item = self._table.item(row, _ROLE_COLUMN)
+        return item.text() if item is not None else None
+
     def _sync_action_button(self, *_args):
         is_active = self._selected_is_active()
         user_id = self._selected_id()
@@ -1053,6 +1147,8 @@ class UserManagementPage(QWidget):
             self._toggle_active.setText(DEACTIVATE_TEXT if is_active else ACTIVATE_TEXT)
             self._toggle_active.setEnabled(True)
         self._change_password.setEnabled(has_sel)
+        if hasattr(self, "_permissions_btn"):
+            self._permissions_btn.setEnabled(has_sel and self._selected_role() != auth.ROLE_ADMIN)
 
     def _create_user(self):
         if not self._guard(): return
@@ -1062,10 +1158,34 @@ class UserManagementPage(QWidget):
         if dialog.password.text() != dialog.confirm.text():
             QMessageBox.warning(self, "Create user", "Passwords do not match."); return
         try:
-            auth.create_user(auth.session.user, dialog.username.text(), dialog.password.text(), dialog.role.currentText())
+            auth.create_user(
+                auth.session.user,
+                dialog.username.text(),
+                dialog.password.text(),
+                dialog.role.currentText(),
+                permissions=dialog.selected_permissions(),
+            )
             self._refresh()
         except auth.AuthenticationError as exc:
             QMessageBox.warning(self, "Create user", str(exc))
+
+    def _edit_permissions_clicked(self):
+        if not self._guard():
+            return
+        user_id = self._selected_id()
+        username = self._selected_username()
+        role = self._selected_role() or auth.ROLE_PHARMACIST_STAFF
+        if user_id is None or not username:
+            return
+        dialog = _EditPermissionsDialog(user_id=user_id, username=username, role=role, parent=self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        try:
+            auth.set_user_permissions(auth.session.user, user_id, dialog.selected_permissions())
+            QMessageBox.information(self, "Permissions", f"Permissions updated for {username}.")
+            self._refresh()
+        except (auth.AuthenticationError, auth.PermissionDenied) as exc:
+            QMessageBox.warning(self, "Permissions", str(exc))
 
     def _toggle_active_user(self):
         if not self._guard(): return

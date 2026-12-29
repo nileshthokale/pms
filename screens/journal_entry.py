@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from database.ledger_dao import LedgerDAO
 from database.journal_dao import JournalDAO
-from database import financial_year
+from database import auth, financial_year
 
 from ui.components import _ButtonEnterFilter, _EnterNavigationFilter
 from ui.fy_view import confirm_transaction_date, subscribe_active_fy
@@ -671,7 +671,9 @@ class JournalEntryPage(QWidget):
         del_btn.setFixedWidth(90)
         del_btn.setStyleSheet(_BTN_DANGER)
         del_btn.clicked.connect(self._on_delete)
+        self._delete_btn = del_btn
         hl.addWidget(del_btn)
+        self.refresh_permissions()
 
         layout.addWidget(header)
 
@@ -809,7 +811,19 @@ class JournalEntryPage(QWidget):
         items = JournalDAO.get_items(eid)
         self._open_dialog(entry=entry, items=items)
 
+    def refresh_permissions(self):
+        can_del = auth.session.can_delete()
+        if hasattr(self, "_delete_btn"):
+            self._delete_btn.setEnabled(can_del)
+            self._delete_btn.setToolTip("" if can_del else "Requires Delete permission")
+
     def _on_delete(self):
+        if auth.session.user is not None:
+            try:
+                auth.session.require(auth.PERM_DELETE_TRANSACTIONS)
+            except auth.PermissionDenied as exc:
+                QMessageBox.warning(self, "Permission denied", str(exc))
+                return
         eid = self._selected_id()
         if not eid:
             QMessageBox.information(self, "Delete Entry", "Please select a journal entry to delete.")

@@ -466,6 +466,9 @@ class SupplierPaymentDAO:
 
     @staticmethod
     def delete_payment(payment_id: int) -> bool:
+        from database import auth
+        if auth.session.user is not None:
+            auth.session.require(auth.PERM_DELETE_TRANSACTIONS)
         conn = get_connection()
         try:
             cur = conn.cursor()

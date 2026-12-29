@@ -204,6 +204,9 @@ class NavigationBar(QWidget):
         ml.setSpacing(0)
 
         self._menus: list[QMenu] = []
+        self._top_nav_buttons: dict[str, QPushButton] = {}
+        self._top_nav_menus: dict[str, QMenu] = {}
+        self._action_routes: list[tuple[object, str, str]] = []
 
         def _populate_menu_items(parent_menu: QMenu, menu_items: list, top_label: str, path_prefix: str = ""):
             for item in menu_items:
@@ -217,6 +220,7 @@ class NavigationBar(QWidget):
                             sub_menu.menuAction().triggered.connect(
                                 lambda checked=False, m=top_label, a=new_prefix: self.menu_action_triggered.emit(m, a)
                             )
+                            self._action_routes.append((sub_menu.menuAction(), top_label, new_prefix))
                         self._menus.append(sub_menu)
                         if isinstance(sub_items, (list, tuple)):
                             _populate_menu_items(sub_menu, sub_items, top_label, new_prefix)
@@ -240,6 +244,7 @@ class NavigationBar(QWidget):
                         else:
                             action_arg = item_text
 
+                        self._action_routes.append((action, top_label, action_arg))
                         action.triggered.connect(
                             lambda checked=False, m=top_label, a=action_arg: self.menu_action_triggered.emit(m, a)
                         )
@@ -254,6 +259,8 @@ class NavigationBar(QWidget):
             _populate_menu_items(menu, items, label, "")
             btn.setMenu(menu)
             self._menus.append(menu)
+            self._top_nav_buttons[label] = btn
+            self._top_nav_menus[label] = menu
             ml.addWidget(btn)
 
         ml.addStretch()
@@ -340,6 +347,53 @@ class NavigationBar(QWidget):
             )
         else:
             self.user_label.setText("Not signed in")
+        self.refresh_permissions()
+
+    def refresh_permissions(self):
+        """Show/hide and enable/disable menus, items, and shortcuts for the active user."""
+        user = getattr(auth.session, "user", None)
+        enforce = user is not None
+
+        def _sync_menu(menu: QMenu) -> bool:
+            any_visible = False
+            for act in menu.actions():
+                if act.isSeparator():
+                    continue
+                sub = act.menu()
+                if sub is not None:
+                    sub_visible = _sync_menu(sub)
+                    act.setVisible(sub_visible)
+                    act.setEnabled(sub_visible)
+                    if sub_visible:
+                        any_visible = True
+                else:
+                    allowed = True
+                    if enforce:
+                        # Look up route tuple for this action
+                        route = next(
+                            ((m, a) for obj, m, a in self._action_routes if obj is act),
+                            None,
+                        )
+                        if route is not None:
+                            allowed = auth.session.can_access_menu(route[0], route[1])
+                    act.setVisible(allowed)
+                    act.setEnabled(allowed)
+                    if allowed:
+                        any_visible = True
+            return any_visible
+
+        for label, btn in self._top_nav_buttons.items():
+            menu = self._top_nav_menus[label]
+            visible = _sync_menu(menu)
+            btn.setVisible(visible if enforce else True)
+            btn.setEnabled(visible if enforce else True)
+
+        # Also sync submenu shortcut actions explicitly
+        for act, top_label, action_arg in self._action_routes:
+            sub = act.menu()
+            if sub is not None:
+                allowed = auth.session.can_access_menu(top_label, action_arg) if enforce else True
+                act.setEnabled(allowed and act.isVisible())
 
     def refresh_indicators(self):
         self.refresh_financial_year()
