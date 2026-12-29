@@ -55,6 +55,9 @@ export function HomeScreen({
   const lowStockCount = alerts?.counts?.low_stock ?? data?.alerts_summary?.counts?.low_stock ?? s?.low_stock_count;
   const expiredMrp = alerts?.values?.expired_mrp ?? data?.alerts_summary?.values?.expired_mrp;
   const exp30Mrp = alerts?.values?.expiring_30_mrp ?? data?.alerts_summary?.values?.expiring_30_mrp;
+  const dlAlerts =
+    alerts?.drug_licence_alerts ?? data?.alerts_summary?.drug_licence_alerts ?? [];
+  const topDlAlert = dlAlerts.length > 0 ? dlAlerts[0] : null;
 
   return (
     <>
@@ -74,6 +77,37 @@ export function HomeScreen({
         <EmptySnapshotCard lang={lang} onRefresh={onRefresh} />
       ) : (
         <>
+          {/* Non-blocking Drug Licence Expiry Banner (90 / 30 / 7 / Expired) */}
+          {topDlAlert && (
+            <button
+              type="button"
+              className={`banner ${
+                topDlAlert.bucket === 'expired' || topDlAlert.bucket === '7d'
+                  ? 'error'
+                  : 'warn'
+              }`}
+              style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
+              onClick={() => onOpenAlerts('drug_licence')}
+            >
+              <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontWeight: 800, fontSize: '0.82rem' }}>
+                  {topDlAlert.is_expired || topDlAlert.bucket === 'expired'
+                    ? strings.dlBannerExpired
+                    : strings.dlBannerExpiring}
+                  {dlAlerts.length > 1 ? ` (${dlAlerts.length})` : ''}
+                </div>
+                <div style={{ fontSize: '0.76rem', marginTop: 2 }}>
+                  {topDlAlert.message ||
+                    `${topDlAlert.label} (${topDlAlert.expiry_iso})`}
+                </div>
+              </div>
+              <span className="badge badge-teal" style={{ alignSelf: 'center' }}>
+                {strings.viewAll}
+              </span>
+            </button>
+          )}
+
           {/* Today's Sale & Purchase */}
           <div className="metric-grid-2">
             <div className="card card-teal">

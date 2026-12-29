@@ -19,7 +19,8 @@ preserve existing shop billing history and baseline purchase GST behavior
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+import re
 import sqlite3
 import threading
 from typing import Any, Callable
@@ -47,12 +48,34 @@ _DEFAULTS: dict[str, str] = {
     "shop_state": "MAHARASHTRA",
     "shop_state_code": "27",
     "shop_licence": "",
+    "dl_20_expiry": "",
+    "dl_21_expiry": "",
+    "dl_20c_expiry": "",
     "shop_jurisdiction": "",
     # Keep "0" (Paid Qty only) as default so existing shop purchase GST behavior
     # does not change silently unless the owner explicitly switches to "1".
     "gst_on_free_qty": "0",
     "gst_mode": GST_MODE_REGULAR,
 }
+
+DRUG_LICENCE_ALERT_DAYS: tuple[int, ...] = (90, 30, 7)
+
+DRUG_LICENCE_FORMS: tuple[tuple[str, str, str], ...] = (
+    ("dl_20_expiry", "Form 20", "Drug Licence (Form 20)"),
+    ("dl_21_expiry", "Form 21", "Drug Licence (Form 21)"),
+    ("dl_20c_expiry", "Form 20C", "Drug Licence (Form 20C)"),
+)
+
+_DL_DATE_FORMATS: tuple[str, ...] = (
+    "%Y-%m-%d",
+    "%d-%m-%Y",
+    "%d/%m/%Y",
+    "%Y/%m/%d",
+    "%d.%m.%Y",
+    "%d-%m-%y",
+    "%d/%m/%y",
+    "%d.%m.%y",
+)
 
 _SHOP_KEY_ALIASES: dict[str, str] = {
     "shop_name": "shop_name",
@@ -71,9 +94,215 @@ _SHOP_KEY_ALIASES: dict[str, str] = {
     "shop_licence": "shop_licence",
     "licence": "shop_licence",
     "dl_no": "shop_licence",
+    "dl_20_expiry": "dl_20_expiry",
+    "form_20_expiry": "dl_20_expiry",
+    "shop_licence_expiry": "dl_20_expiry",
+    "licence_expiry": "dl_20_expiry",
+    "dl_expiry": "dl_20_expiry",
+    "dl_21_expiry": "dl_21_expiry",
+    "form_21_expiry": "dl_21_expiry",
+    "dl_20c_expiry": "dl_20c_expiry",
+    "form_20c_expiry": "dl_20c_expiry",
     "shop_jurisdiction": "shop_jurisdiction",
     "jurisdiction": "shop_jurisdiction",
 }
+
+
+def parse_drug_licence_date(value: Any) -> date | None:
+    """Parse an optional Drug Licence expiry date safely (returns None if blank/invalid)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text or text.upper() in ("NONE", "NULL", "DD-MM-YYYY", "YYYY-MM-DD", "-", "--"):
+        return None
+    for fmt in _DL_DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _resolve_reference_date(reference_date: date | datetime | str | None) -> date:
+    if reference_date is None:
+        return date.today()
+    if isinstance(reference_date, datetime):
+        return reference_date.date()
+    if isinstance(reference_date, date):
+        return reference_date
+    parsed = parse_drug_licence_date(reference_date)
+    if parsed is None:
+        raise ValueError(f"Invalid reference_date: {reference_date!r}")
+    return parsed
+
+
+def _match_form_licence_no(shop_licence: str, form: str) -> str:
+    tokens = [t.strip() for t in re.split(r"[,;\n]+", str(shop_licence or "")) if t.strip()]
+    if not tokens:
+        return ""
+    form_upper = form.strip().upper()
+    if form_upper == "FORM 20C":
+        for tok in tokens:
+            if tok.upper().startswith("20C"):
+                return tok
+    elif form_upper == "FORM 21":
+        for tok in tokens:
+            if tok.upper().startswith("21"):
+                return tok
+    elif form_upper == "FORM 20":
+        for tok in tokens:
+            up = tok.upper()
+            if up.startswith("20") and not up.startswith("20C"):
+                return tok
+    return ""
+
+
+def classify_drug_licence_expiry(
+    expiry_value: Any,
+    *,
+    reference_date: date | datetime | str | None = None,
+    key: str = "",
+    form: str = "",
+    label: str = "",
+    licence_no: str = "",
+) -> dict[str, Any] | None:
+    """Classify one Drug Licence expiry date into expired/7d/30d/90d/ok thresholds.
+
+    Returns ``None`` when ``expiry_value`` is blank or unparseable so unconfigured
+    or malformed values are safely ignored without raising.
+    """
+    parsed = parse_drug_licence_date(expiry_value)
+    if parsed is None:
+        return None
+    ref_date = _resolve_reference_date(reference_date)
+    days_left = (parsed - ref_date).days
+    expiry_iso = parsed.isoformat()
+
+    if days_left <= 0:
+        bucket = "expired"
+        window_days: int | None = 0
+        severity = "CRITICAL"
+        is_alert = True
+        is_expired = True
+    elif days_left <= 7:
+        bucket = "7d"
+        window_days = 7
+        severity = "URGENT"
+        is_alert = True
+        is_expired = False
+    elif days_left <= 30:
+        bucket = "30d"
+        window_days = 30
+        severity = "WARNING"
+        is_alert = True
+        is_expired = False
+    elif days_left <= 90:
+        bucket = "90d"
+        window_days = 90
+        severity = "NOTICE"
+        is_alert = True
+        is_expired = False
+    else:
+        bucket = "ok"
+        window_days = None
+        severity = "OK"
+        is_alert = False
+        is_expired = False
+
+    disp_label = (label or form or "Drug Licence").strip()
+    clean_lic_no = str(licence_no or "").strip()
+    subject = f"{disp_label} [{clean_lic_no}]" if clean_lic_no else disp_label
+
+    if days_left < 0:
+        ago = -days_left
+        message = f"{subject} expired {ago} day{'s' if ago != 1 else ''} ago ({expiry_iso})"
+    elif days_left == 0:
+        message = f"{subject} expires today ({expiry_iso})"
+    elif days_left == 1:
+        message = f"{subject} expires in 1 day ({expiry_iso})"
+    else:
+        message = f"{subject} expires in {days_left} days ({expiry_iso})"
+
+    return {
+        "key": key,
+        "form": form,
+        "label": disp_label,
+        "licence_no": clean_lic_no,
+        "expiry_raw": str(expiry_value).strip(),
+        "expiry_iso": expiry_iso,
+        "days_left": days_left,
+        "bucket": bucket,
+        "window_days": window_days,
+        "severity": severity,
+        "is_alert": is_alert,
+        "is_expired": is_expired,
+        "message": message,
+    }
+
+
+def evaluate_drug_licence_alerts(
+    profile: dict[str, Any] | None,
+    *,
+    reference_date: date | datetime | str | None = None,
+    include_ok: bool = False,
+) -> list[dict[str, Any]]:
+    """Classify all configured Drug Licence expiry dates in *profile*.
+
+    Blank or invalid dates are ignored safely. Alerts are ordered by urgency
+    (lowest ``days_left`` first).
+    """
+    src = profile or {}
+    shop_licence = str(src.get("shop_licence") or src.get("licence") or "").strip()
+    results: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, (key, form, label) in enumerate(DRUG_LICENCE_FORMS):
+        raw_val = src.get(key)
+        if key == "dl_20_expiry" and not str(raw_val or "").strip():
+            raw_val = src.get("shop_licence_expiry") or ""
+        entry = classify_drug_licence_expiry(
+            raw_val,
+            reference_date=reference_date,
+            key=key,
+            form=form,
+            label=label,
+            licence_no=_match_form_licence_no(shop_licence, form),
+        )
+        if entry is None:
+            continue
+        if not include_ok and not entry["is_alert"]:
+            continue
+        results.append((int(entry["days_left"]), idx, entry))
+    results.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in results]
+
+
+def summarize_drug_licence_alerts(alerts: list[dict[str, Any]]) -> dict[str, int]:
+    """Return non-overlapping bucket counts for active DL expiry alerts."""
+    counts = {
+        "total": 0,
+        "expired": 0,
+        "expiring_7": 0,
+        "expiring_30": 0,
+        "expiring_90": 0,
+    }
+    for alert in alerts:
+        bucket = str(alert.get("bucket") or "")
+        if bucket == "expired":
+            counts["expired"] += 1
+            counts["total"] += 1
+        elif bucket == "7d":
+            counts["expiring_7"] += 1
+            counts["total"] += 1
+        elif bucket == "30d":
+            counts["expiring_30"] += 1
+            counts["total"] += 1
+        elif bucket == "90d":
+            counts["expiring_90"] += 1
+            counts["total"] += 1
+    return counts
 
 _LISTENER_LOCK = threading.RLock()
 _SHOP_PROFILE_LISTENERS: list[Callable[[], None]] = []
@@ -323,6 +552,11 @@ class SettingsDAO:
             or (_DEFAULTS["shop_state_code"] if state == _DEFAULTS["shop_state"] else "")
         )
         licence = (stored.get("shop_licence") or "").strip()
+        dl_20_expiry = (
+            stored.get("dl_20_expiry") or stored.get("shop_licence_expiry") or ""
+        ).strip()
+        dl_21_expiry = (stored.get("dl_21_expiry") or "").strip()
+        dl_20c_expiry = (stored.get("dl_20c_expiry") or "").strip()
         jurisdiction = (stored.get("shop_jurisdiction") or "").strip()
         raw_mode = (stored.get("gst_mode") or "").strip().upper()
         gst_mode = raw_mode if raw_mode in VALID_GST_MODES else GST_MODE_REGULAR
@@ -334,6 +568,9 @@ class SettingsDAO:
             "shop_state": state,
             "shop_state_code": state_code,
             "shop_licence": licence,
+            "dl_20_expiry": dl_20_expiry,
+            "dl_21_expiry": dl_21_expiry,
+            "dl_20c_expiry": dl_20c_expiry,
             "shop_jurisdiction": jurisdiction,
             "gst_mode": gst_mode,
             # Aliases matching store_profile() consumers
@@ -404,6 +641,10 @@ class SettingsDAO:
                 val = normalize_gstin(val)
             elif canonical == "shop_state":
                 val = val.upper()
+            elif canonical in ("dl_20_expiry", "dl_21_expiry", "dl_20c_expiry"):
+                parsed_dl = parse_drug_licence_date(val)
+                if parsed_dl is not None:
+                    val = parsed_dl.isoformat()
             updates[canonical] = val
 
         if "shop_state_code" not in updates and (
@@ -538,3 +779,32 @@ class SettingsDAO:
     @staticmethod
     def set_gst_on_free_qty(enabled: bool) -> None:
         SettingsDAO.set("gst_on_free_qty", "1" if enabled else "0")
+
+    @staticmethod
+    def get_drug_licence_statuses(
+        *,
+        reference_date: date | datetime | str | None = None,
+        profile: dict[str, Any] | None = None,
+        include_ok: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Return classified status dicts for all configured non-blank DL expiry dates."""
+        prof = profile if profile is not None else SettingsDAO.get_shop_profile()
+        return evaluate_drug_licence_alerts(
+            prof,
+            reference_date=reference_date,
+            include_ok=include_ok,
+        )
+
+    @staticmethod
+    def get_drug_licence_alerts(
+        *,
+        reference_date: date | datetime | str | None = None,
+        profile: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return active DL expiry alerts (<= 90 days left or already expired)."""
+        prof = profile if profile is not None else SettingsDAO.get_shop_profile()
+        return evaluate_drug_licence_alerts(
+            prof,
+            reference_date=reference_date,
+            include_ok=False,
+        )

@@ -1,9 +1,12 @@
-from PySide6.QtCore import Qt, QEvent, QObject, Signal
+from PySide6.QtCore import Qt, QEvent, QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPushButton,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -45,6 +48,127 @@ class PlaceholderPage(QWidget):
         body.setAlignment(Qt.AlignCenter)
         body.setStyleSheet(ui.label_style(dim=True))
         layout.addWidget(body, 1)
+
+
+class _DrugLicenceAlertBanner(QFrame):
+    """Non-blocking, dismissible Drug Licence expiry alert bar in MainWindow."""
+
+    open_settings_requested = Signal()
+    dismiss_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("DrugLicenceAlertBanner")
+        self.setFrameShape(QFrame.StyledPanel)
+        self._alerts: list[dict] = []
+        self._highest_severity = "NOTICE"
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 6, 12, 6)
+        layout.setSpacing(10)
+
+        self.severity_badge = QLabel("DRUG LICENCE ALERT")
+        self.severity_badge.setObjectName("DLAlertSeverityBadge")
+        layout.addWidget(self.severity_badge)
+
+        self.message_label = QLabel("")
+        self.message_label.setObjectName("DLAlertMessageLabel")
+        self.message_label.setWordWrap(True)
+        self.message_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.message_label, 1)
+
+        self.settings_btn = QPushButton("Update Expiry")
+        self.settings_btn.setObjectName("DLAlertSettingsButton")
+        self.settings_btn.setCursor(Qt.PointingHandCursor)
+        self.settings_btn.clicked.connect(self.open_settings_requested.emit)
+        layout.addWidget(self.settings_btn)
+
+        self.dismiss_btn = QPushButton("Dismiss")
+        self.dismiss_btn.setObjectName("DLAlertDismissButton")
+        self.dismiss_btn.setCursor(Qt.PointingHandCursor)
+        self.dismiss_btn.clicked.connect(self.dismiss_requested.emit)
+        layout.addWidget(self.dismiss_btn)
+
+        self.hide()
+        self.refresh_theme()
+
+    def set_can_open_settings(self, allowed: bool) -> None:
+        self.settings_btn.setVisible(bool(allowed))
+
+    def set_alerts(self, alerts: list[dict]) -> None:
+        self._alerts = list(alerts or [])
+        if not self._alerts:
+            self.message_label.setText("")
+            self.setToolTip("")
+            self.hide()
+            return
+
+        top = self._alerts[0]
+        sev = str(top.get("severity") or "NOTICE")
+        bucket = str(top.get("bucket") or "90d")
+        self._highest_severity = sev
+
+        badge_map = {
+            "expired": "DL EXPIRED",
+            "7d": "DL URGENT (≤7d)",
+            "30d": "DL WARNING (≤30d)",
+            "90d": "DL NOTICE (≤90d)",
+        }
+        self.severity_badge.setText(badge_map.get(bucket, "DL ALERT"))
+
+        summary_parts = [str(a.get("message") or "") for a in self._alerts if a.get("message")]
+        self.message_label.setText(
+            f"Drug Licence Alert: {'; '.join(summary_parts)}  (Non-blocking — billing remains active)"
+        )
+        tooltip_lines = [
+            "Drug Licence Expiry Status (alerts only — billing is never blocked):"
+        ] + [f"• {line}" for line in summary_parts]
+        self.setToolTip("\n".join(tooltip_lines))
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        p = theme.theme_manager.palette()
+        is_dark = p["bg"] == "#000000"
+        sev = self._highest_severity
+
+        if sev in ("CRITICAL", "URGENT"):
+            bg = "#3b1111" if is_dark else "#fdecec"
+            border = "#ef4444" if is_dark else "#dc2626"
+            fg = "#fecaca" if is_dark else "#7f1d1d"
+            badge_bg = "#dc2626" if is_dark else "#b91c1c"
+        elif sev == "WARNING":
+            bg = "#3b2508" if is_dark else "#fff3e0"
+            border = "#f59e0b" if is_dark else "#d97706"
+            fg = "#fde68a" if is_dark else "#78350f"
+            badge_bg = "#d97706" if is_dark else "#b45309"
+        else:
+            bg = "#10243b" if is_dark else "#e8f2fc"
+            border = "#3b82f6" if is_dark else "#2f6fb0"
+            fg = "#bfdbfe" if is_dark else "#1e3a8a"
+            badge_bg = "#2563eb" if is_dark else "#1d4ed8"
+
+        self.setStyleSheet(
+            f"QFrame#DrugLicenceAlertBanner {{ background-color: {bg}; "
+            f"border-bottom: 1px solid {border}; border-top: 1px solid {border}; }}"
+        )
+        self.severity_badge.setStyleSheet(
+            f"background-color: {badge_bg}; color: #ffffff; font-weight: bold; "
+            f"font-size: 11px; border-radius: 3px; padding: 2px 8px; "
+            f"font-family: {theme.FONT_FAMILY};"
+        )
+        self.message_label.setStyleSheet(
+            f"color: {fg}; background: transparent; font-size: 12px; "
+            f"font-weight: 600; font-family: {theme.FONT_FAMILY};"
+        )
+        btn_style = (
+            f"QPushButton {{ background-color: {p['bg']}; color: {fg}; "
+            f"border: 1px solid {border}; border-radius: 3px; "
+            f"padding: 2px 10px; font-size: 11px; font-weight: bold; "
+            f"font-family: {theme.FONT_FAMILY}; }}"
+            f"QPushButton:hover {{ background-color: {p['surface']}; }}"
+        )
+        self.settings_btn.setStyleSheet(btn_style)
+        self.dismiss_btn.setStyleSheet(btn_style)
 
 
 class MainWindowShortcutFilter(QObject):
@@ -170,6 +294,13 @@ class PharmacyMainWindow(QMainWindow):
         )
         root_layout.addWidget(self._nav)
 
+        self._dl_banner_dismissed = False
+        self._last_dl_signature: tuple[str, str, str] | None = None
+        self._dl_banner = _DrugLicenceAlertBanner(self)
+        self._dl_banner.open_settings_requested.connect(self._open_shop_settings_from_dl_banner)
+        self._dl_banner.dismiss_requested.connect(self._on_dismiss_dl_banner)
+        root_layout.addWidget(self._dl_banner)
+
         self._stack = QStackedWidget()
         root_layout.addWidget(self._stack, 1)
 
@@ -185,8 +316,10 @@ class PharmacyMainWindow(QMainWindow):
         theme.theme_manager.on_changed(self._on_theme_changed)
         self._apply_theme()
         subscribe_active_fy(self, self._on_active_financial_year_changed)
+        self._bind_dl_profile_listener()
         self._show_pending_fy_notifications()
         self.refresh_permissions()
+        self.refresh_drug_licence_banner()
 
     def _show_pending_fy_notifications(self):
         for err in financial_year.consume_rollover_errors():
@@ -683,6 +816,10 @@ class PharmacyMainWindow(QMainWindow):
             else:
                 self._stack.setCurrentWidget(self._restricted_page)
                 self._nav.status_label.setText("No sections permitted")
+        if hasattr(self, "_dl_banner"):
+            self._dl_banner.set_can_open_settings(
+                auth.session.can_access_menu("Master", "Shop & GST Settings")
+            )
 
     # ── financial-year viewing ──────────────────────────────────
     def _on_financial_year_view(self, year: dict):
@@ -717,6 +854,73 @@ class PharmacyMainWindow(QMainWindow):
         self.active_financial_year_changed.emit(dict(fy) if fy else {})
 
     # ── shop settings / welcome ──────────────────────────────────
+    def _bind_dl_profile_listener(self) -> None:
+        import weakref
+        from database.settings_dao import SettingsDAO
+
+        self_ref = weakref.ref(self)
+
+        def _on_profile_changed() -> None:
+            win = self_ref()
+            if win is None:
+                return
+            if QThread.currentThread() == win.thread():
+                win.refresh_drug_licence_banner()
+            else:
+                QTimer.singleShot(0, win.refresh_drug_licence_banner)
+
+        self._dl_profile_cb = _on_profile_changed
+        SettingsDAO.register_shop_profile_listener(_on_profile_changed)
+
+        def _cleanup(*_args) -> None:
+            SettingsDAO.unregister_shop_profile_listener(_on_profile_changed)
+
+        self.destroyed.connect(_cleanup)
+
+    def refresh_drug_licence_banner(self, *, force_show: bool = False) -> None:
+        """Re-evaluate DL expiry alerts and update the non-blocking MainWindow banner."""
+        if not hasattr(self, "_dl_banner"):
+            return
+        from database.settings_dao import SettingsDAO
+
+        try:
+            prof = SettingsDAO.get_shop_profile()
+            alerts = SettingsDAO.get_drug_licence_alerts(profile=prof)
+        except Exception:
+            prof = {}
+            alerts = []
+
+        sig = (
+            str(prof.get("dl_20_expiry") or ""),
+            str(prof.get("dl_21_expiry") or ""),
+            str(prof.get("dl_20c_expiry") or ""),
+        )
+        if force_show or (self._last_dl_signature is not None and sig != self._last_dl_signature):
+            self._dl_banner_dismissed = False
+        self._last_dl_signature = sig
+
+        can_open_settings = (
+            auth.session.can_access_menu("Master", "Shop & GST Settings")
+            if auth.session.user is not None
+            else True
+        )
+        self._dl_banner.set_can_open_settings(can_open_settings)
+
+        if alerts and not self._dl_banner_dismissed:
+            self._dl_banner.set_alerts(alerts)
+            self._dl_banner.show()
+        else:
+            self._dl_banner.set_alerts(alerts)
+            self._dl_banner.hide()
+
+    def _on_dismiss_dl_banner(self) -> None:
+        self._dl_banner_dismissed = True
+        if hasattr(self, "_dl_banner"):
+            self._dl_banner.hide()
+
+    def _open_shop_settings_from_dl_banner(self) -> None:
+        self._on_menu_action("Master", "Shop & GST Settings")
+
     def _on_shop_settings_saved(self, _profile: dict | None = None):
         for page in getattr(self, "_page_instances", {}).values():
             refresher = getattr(page, "_refresh_license_badge", None)
@@ -725,6 +929,7 @@ class PharmacyMainWindow(QMainWindow):
                     refresher()
                 except Exception:
                     pass
+        self.refresh_drug_licence_banner(force_show=True)
 
     def prompt_initial_shop_settings_if_needed(self) -> bool:
         """Open Shop Settings welcome dialog once on a fresh empty database."""
@@ -755,7 +960,9 @@ class PharmacyMainWindow(QMainWindow):
             self.close()
             return
         self._nav.refresh_user()
+        self._dl_banner_dismissed = False
         self.refresh_permissions()
+        self.refresh_drug_licence_banner()
         self.setWindowTitle(_get_window_title())
         self.prompt_initial_shop_settings_if_needed()
 
@@ -770,6 +977,8 @@ class PharmacyMainWindow(QMainWindow):
             f"QMainWindow, QStackedWidget, QWidget#CentralWorkspace"
             f" {{ background-color: {p['bg']}; }}"
         )
+        if hasattr(self, "_dl_banner"):
+            self._dl_banner.refresh_theme()
 
     def _on_theme_changed(self, mode: str):
         # In-place refresh: every existing page keeps its state (bill

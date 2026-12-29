@@ -22,7 +22,7 @@ import {
 } from '../utils/location';
 import { connectWithNativePermission } from '../screens/LoginScreen';
 import { buildBillWhatsAppText, buildExpiryShareText, buildUdhariReminderText, buildUdhariWhatsAppUrl, buildWhatsAppShareUrl, normalizeWhatsAppPhone } from '../utils/whatsapp';
-import { getAlertFilterRows, getTotalAlertCount } from '../screens/AlertsScreen';
+import { getAlertFilterRows, getDrugLicenceAlerts, getTotalAlertCount } from '../screens/AlertsScreen';
 import {
   DAILY_ALERT_NOTIFICATION_ID,
   type NotificationAdapter,
@@ -1024,6 +1024,31 @@ describe('Feature 1: Alerts helpers, expiry share & local 9 AM notifications', (
     expect(getAlertFilterRows(sampleAlerts, 'expiring_60')).toHaveLength(0);
     expect(getAlertFilterRows(sampleAlerts, 'low_stock')[0].item_name).toBe('Dolo 650');
     expect(getTotalAlertCount(sampleAlerts)).toBe(3);
+
+    const withDl = {
+      ...sampleAlerts,
+      drug_licence_alerts: [
+        {
+          key: 'dl_20_expiry',
+          form: 'Form 20',
+          label: 'Drug Licence (Form 20)',
+          licence_no: '20-MH-AHM-61069',
+          expiry_iso: '2027-01-04',
+          days_left: 6,
+          bucket: '7d' as const,
+          window_days: 7,
+          severity: 'URGENT' as const,
+          is_alert: true,
+          is_expired: false,
+          message: 'Drug Licence (Form 20) expires in 6 days (2027-01-04)',
+        },
+      ],
+      drug_licence_counts: { total: 1, expired: 0, expiring_7: 1, expiring_30: 0, expiring_90: 0 },
+    };
+    expect(getDrugLicenceAlerts(withDl)).toHaveLength(1);
+    expect(getAlertFilterRows(withDl, 'drug_licence')).toHaveLength(1);
+    expect(getTotalAlertCount(withDl)).toBe(4);
+    expect(buildDailyAlertNotificationBody(withDl, 'en')).toContain('1 drug licence alerts');
 
     expect(getAlertFilterRows(null, 'expired')).toEqual([]);
     expect(getTotalAlertCount(null)).toBe(0);

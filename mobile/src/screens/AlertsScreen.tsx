@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bell,
   CheckCircle2,
+  FileWarning,
   MessageCircle,
   X,
 } from 'lucide-react';
@@ -11,6 +12,7 @@ import type {
   AlertLowStock,
   AlertsPayload,
   AlertsResponse,
+  DrugLicenceAlert,
   Lang,
 } from '../types';
 import { t } from '../i18n/translations';
@@ -25,26 +27,52 @@ export type AlertFilterKey =
   | 'expiring_30'
   | 'expiring_60'
   | 'expiring_90'
-  | 'low_stock';
+  | 'low_stock'
+  | 'drug_licence';
+
+export function getDrugLicenceAlerts(
+  alerts: AlertsPayload | null | undefined
+): DrugLicenceAlert[] {
+  return Array.isArray(alerts?.drug_licence_alerts)
+    ? alerts.drug_licence_alerts
+    : [];
+}
 
 export function getAlertFilterRows(
   alerts: AlertsPayload | null | undefined,
+  filter: 'drug_licence'
+): DrugLicenceAlert[];
+export function getAlertFilterRows(
+  alerts: AlertsPayload | null | undefined,
+  filter: Exclude<AlertFilterKey, 'drug_licence'>
+): Array<AlertBatch | AlertLowStock>;
+export function getAlertFilterRows(
+  alerts: AlertsPayload | null | undefined,
   filter: AlertFilterKey
-): Array<AlertBatch | AlertLowStock> {
+): Array<AlertBatch | AlertLowStock | DrugLicenceAlert>;
+export function getAlertFilterRows(
+  alerts: AlertsPayload | null | undefined,
+  filter: AlertFilterKey
+): Array<AlertBatch | AlertLowStock | DrugLicenceAlert> {
   if (!alerts) return [];
   if (filter === 'expired') return alerts.expired || [];
   if (filter === 'expiring_30') return alerts.expiring_30 || [];
   if (filter === 'expiring_60') return alerts.expiring_60 || [];
   if (filter === 'expiring_90') return alerts.expiring_90 || [];
+  if (filter === 'drug_licence') return getDrugLicenceAlerts(alerts);
   return alerts.low_stock || [];
 }
 
 export function getTotalAlertCount(alerts: AlertsPayload | null | undefined): number {
   if (!alerts) return 0;
+  const dlCount = Number(
+    alerts.drug_licence_counts?.total ?? alerts.drug_licence_alerts?.length ?? 0
+  );
   return (
     Number(alerts.counts?.expired ?? alerts.expired?.length ?? 0) +
     Number(alerts.counts?.expiring_30 ?? alerts.expiring_30?.length ?? 0) +
-    Number(alerts.counts?.low_stock ?? alerts.low_stock?.length ?? 0)
+    Number(alerts.counts?.low_stock ?? alerts.low_stock?.length ?? 0) +
+    dlCount
   );
 }
 
@@ -104,9 +132,11 @@ export function AlertsScreen({
   const exp60Count = Number(alerts?.counts?.expiring_60 ?? alerts?.expiring_60?.length ?? 0);
   const exp90Count = Number(alerts?.counts?.expiring_90 ?? alerts?.expiring_90?.length ?? 0);
   const lowStockCount = Number(alerts?.counts?.low_stock ?? alerts?.low_stock?.length ?? 0);
+  const dlAlerts = getDrugLicenceAlerts(alerts);
+  const dlCount = Number(alerts?.drug_licence_counts?.total ?? dlAlerts.length ?? 0);
 
   const anyAlertsAtAll =
-    expiredCount + exp30Count + exp60Count + exp90Count + lowStockCount > 0;
+    expiredCount + exp30Count + exp60Count + exp90Count + lowStockCount + dlCount > 0;
 
   const rows = getAlertFilterRows(alerts, filter);
   const visibleRows = rows.slice(0, visibleLimit);
@@ -118,6 +148,9 @@ export function AlertsScreen({
     count: number;
     tone: string;
   }> = [
+    ...(dlCount > 0
+      ? [{ key: 'drug_licence' as AlertFilterKey, label: strings.dlFilterChip, count: dlCount, tone: 'red' }]
+      : []),
     { key: 'expired', label: strings.alertFilterExpired, count: expiredCount, tone: 'red' },
     { key: 'expiring_30', label: strings.alertFilter30d, count: exp30Count, tone: 'orange' },
     { key: 'expiring_60', label: strings.alertFilter60d, count: exp60Count, tone: 'amber' },
@@ -126,11 +159,18 @@ export function AlertsScreen({
   ];
 
   const getBadgeStyle = (kind: AlertFilterKey) => {
-    if (kind === 'expired') return 'badge-red';
+    if (kind === 'expired' || kind === 'drug_licence') return 'badge-red';
     if (kind === 'expiring_30') return 'badge-orange';
     if (kind === 'expiring_60') return 'badge-amber';
     if (kind === 'expiring_90') return 'badge-sky';
     return 'badge-amber';
+  };
+
+  const getDlBadgeInfo = (dl: DrugLicenceAlert): { className: string; label: string } => {
+    if (dl.bucket === 'expired') return { className: 'badge-red', label: strings.dlCriticalBadge };
+    if (dl.bucket === '7d') return { className: 'badge-red', label: strings.dlUrgentBadge };
+    if (dl.bucket === '30d') return { className: 'badge-orange', label: strings.dlWarningBadge };
+    return { className: 'badge-sky', label: strings.dlNoticeBadge };
   };
 
   const formatDaysLabel = (days: number | null | undefined): string => {
@@ -270,6 +310,64 @@ export function AlertsScreen({
         </div>
       )}
 
+      {/* Drug Licence Expiry Alerts Banner (90 / 30 / 7 / Expired) */}
+      {dlAlerts.length > 0 && filter !== 'drug_licence' && (
+        <div
+          className="card"
+          style={{
+            background: dlAlerts.some((d) => d.bucket === 'expired' || d.bucket === '7d')
+              ? 'var(--red-bg)'
+              : dlAlerts.some((d) => d.bucket === '30d')
+                ? 'var(--orange-bg)'
+                : 'var(--sky-bg)',
+            borderColor: dlAlerts.some((d) => d.bucket === 'expired' || d.bucket === '7d')
+              ? 'var(--red-border)'
+              : dlAlerts.some((d) => d.bucket === '30d')
+                ? 'var(--orange-border)'
+                : 'var(--border)',
+          }}
+        >
+          <div className="card-header-row" style={{ marginBottom: 6 }}>
+            <h2 className="section-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <FileWarning size={16} color="var(--red-text)" />
+              {strings.dlAlertsTitle}
+            </h2>
+            <span className={`badge ${getDlBadgeInfo(dlAlerts[0]).className} tabular-nums`}>
+              {formatNumberIN(dlCount, true)}
+            </span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {dlAlerts.map((dl, idx) => {
+              const bInfo = getDlBadgeInfo(dl);
+              return (
+                <div
+                  key={`${dl.key || dl.form}-${idx}`}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    fontSize: '0.8rem',
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <strong>{dl.label}</strong>
+                    {dl.licence_no ? ` (${dl.licence_no})` : ''}
+                    <div className="muted-label tabular-nums">
+                      {strings.expiryLabel}: {dl.expiry_iso} · {formatDaysLabel(dl.days_left)}
+                    </div>
+                  </div>
+                  <span className={`badge ${bInfo.className}`}>{bInfo.label}</span>
+                </div>
+              );
+            })}
+          </div>
+          <div className="muted-label" style={{ marginTop: 6, fontSize: '0.7rem' }}>
+            {strings.dlNoBillingBlockNote}
+          </div>
+        </div>
+      )}
+
       {/* Share Expiry List to Supplier */}
       <button
         type="button"
@@ -342,7 +440,42 @@ export function AlertsScreen({
         </div>
       ) : (
         <div className="list-stack">
-          {visibleRows.map((row, idx) => {
+          {filter === 'drug_licence'
+            ? (visibleRows as DrugLicenceAlert[]).map((dl, idx) => {
+                const bInfo = getDlBadgeInfo(dl);
+                return (
+                  <div key={`${dl.key || dl.form}-${idx}`} className="card">
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="item-title">{dl.label}</div>
+                        {dl.licence_no && (
+                          <div className="muted-label tabular-nums" style={{ marginTop: 2 }}>
+                            {strings.drugLicenceLabel}: {dl.licence_no}
+                          </div>
+                        )}
+                      </div>
+                      <span className={`badge ${bInfo.className}`}>{bInfo.label}</span>
+                    </div>
+                    <div className="kv-row" style={{ marginTop: 8 }}>
+                      <span className="kv-key">{strings.expiryLabel}</span>
+                      <span className="kv-val tabular-nums">
+                        {dl.expiry_iso} ({formatDaysLabel(dl.days_left)})
+                      </span>
+                    </div>
+                    <div className="muted-label" style={{ marginTop: 6, fontSize: '0.72rem' }}>
+                      {strings.dlNoBillingBlockNote}
+                    </div>
+                  </div>
+                );
+              })
+            : (visibleRows as Array<AlertBatch | AlertLowStock>).map((row, idx) => {
             const isLow = filter === 'low_stock';
             const batchRow = row as AlertBatch;
             const lowRow = row as AlertLowStock;

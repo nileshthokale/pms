@@ -159,6 +159,18 @@ export interface TranslationStrings {
   homeAlertsExpired: string;
   homeAlerts30d: string;
   homeAlertsLowStock: string;
+  dlAlertsTitle: string;
+  dlFilterChip: string;
+  dlCriticalBadge: string;
+  dlUrgentBadge: string;
+  dlWarningBadge: string;
+  dlNoticeBadge: string;
+  dlForm20ExpiryLabel: string;
+  dlForm21ExpiryLabel: string;
+  dlForm20cExpiryLabel: string;
+  dlNoBillingBlockNote: string;
+  dlBannerExpired: string;
+  dlBannerExpiring: string;
 
   // Notifications
   notifSectionTitle: string;
@@ -413,6 +425,18 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     homeAlertsExpired: 'Expired',
     homeAlerts30d: 'Expiring 30d',
     homeAlertsLowStock: 'Low Stock',
+    dlAlertsTitle: 'Drug Licence Expiry',
+    dlFilterChip: 'Drug Licence',
+    dlCriticalBadge: 'EXPIRED',
+    dlUrgentBadge: '7d URGENT',
+    dlWarningBadge: '30d WARNING',
+    dlNoticeBadge: '90d NOTICE',
+    dlForm20ExpiryLabel: 'Form 20 Expiry',
+    dlForm21ExpiryLabel: 'Form 21 Expiry',
+    dlForm20cExpiryLabel: 'Form 20C Expiry',
+    dlNoBillingBlockNote: 'Informational alert only — desktop billing continues normally.',
+    dlBannerExpired: 'Drug Licence Expired',
+    dlBannerExpiring: 'Drug Licence Expiring Soon',
 
     notifSectionTitle: 'Daily 9 AM Alert Reminder',
     notifToggleLabel: 'Daily 9:00 AM alert notification',
@@ -669,6 +693,18 @@ export const TRANSLATIONS: Record<Lang, TranslationStrings> = {
     homeAlertsExpired: 'मुदत संपलेली',
     homeAlerts30d: '३० दिवसांत',
     homeAlertsLowStock: 'कमी साठा',
+    dlAlertsTitle: 'ड्रग लायसन्स मुदत',
+    dlFilterChip: 'ड्रग लायसन्स',
+    dlCriticalBadge: 'मुदत संपलेली',
+    dlUrgentBadge: '७ दिवस तातडीचे',
+    dlWarningBadge: '३० दिवस इशारा',
+    dlNoticeBadge: '९० दिवस सूचना',
+    dlForm20ExpiryLabel: 'फॉर्म २० मुदत',
+    dlForm21ExpiryLabel: 'फॉर्म २१ मुदत',
+    dlForm20cExpiryLabel: 'फॉर्म २०C मुदत',
+    dlNoBillingBlockNote: 'फक्त सूचना — डेस्कटॉप बिलिंग नेहमीप्रमाणे सुरू आहे.',
+    dlBannerExpired: 'ड्रग लायसन्स मुदत संपली आहे',
+    dlBannerExpiring: 'ड्रग लायसन्स मुदत लवकरच संपणार आहे',
 
     notifSectionTitle: 'दररोज सकाळी ९ वाजता सूचना',
     notifToggleLabel: 'दररोज सकाळी ९:०० सूचना',

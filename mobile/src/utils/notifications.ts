@@ -121,12 +121,18 @@ export function buildDailyAlertNotificationBody(
   const exp30 = Math.max(0, Number(alerts.counts?.expiring_30 ?? alerts.expiring_30?.length ?? 0));
   const exp30Value = Number(alerts.values?.expiring_30_mrp ?? 0);
   const lowStock = Math.max(0, Number(alerts.counts?.low_stock ?? alerts.low_stock?.length ?? 0));
+  const dlCount = Math.max(
+    0,
+    Number(alerts.drug_licence_counts?.total ?? alerts.drug_licence_alerts?.length ?? 0)
+  );
   const valueText = formatINR(exp30Value, { synced: true });
 
   if (lang === 'mr') {
-    return `३० दिवसांत मुदत संपणाऱ्या ${exp30} बॅचेस (${valueText}), ${lowStock} औषधे कमी साठा`;
+    const base = `३० दिवसांत मुदत संपणाऱ्या ${exp30} बॅचेस (${valueText}), ${lowStock} औषधे कमी साठा`;
+    return dlCount > 0 ? `${base}, ${dlCount} ड्रग लायसन्स सूचना` : base;
   }
-  return `${exp30} batches expiring in 30 days (${valueText}), ${lowStock} items low stock`;
+  const base = `${exp30} batches expiring in 30 days (${valueText}), ${lowStock} items low stock`;
+  return dlCount > 0 ? `${base}, ${dlCount} drug licence alerts` : base;
 }
 
 export interface NotificationActionOutcome {

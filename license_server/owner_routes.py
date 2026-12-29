@@ -1,9 +1,10 @@
 """Owner mobile app and desktop sync router; strictly tenant-isolated per license."""
-from datetime import datetime
+from datetime import date, datetime
 import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets
 from typing import Literal
 import uuid
@@ -319,6 +320,14 @@ def _empty_alerts() -> dict:
         "expiring_60": [],
         "expiring_90": [],
         "low_stock": [],
+        "drug_licence_alerts": [],
+        "drug_licence_counts": {
+            "total": 0,
+            "expired": 0,
+            "expiring_7": 0,
+            "expiring_30": 0,
+            "expiring_90": 0,
+        },
         "counts": {
             "expired": 0,
             "expiring_30": 0,
@@ -335,6 +344,139 @@ def _empty_alerts() -> dict:
             "expiring_90_mrp": 0.0,
         },
     }
+
+
+_DL_DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%d-%m-%Y",
+    "%d/%m/%Y",
+    "%Y/%m/%d",
+    "%d.%m.%Y",
+)
+
+_DL_FORMS = (
+    ("dl_20_expiry", "Form 20", "Drug Licence (Form 20)"),
+    ("dl_21_expiry", "Form 21", "Drug Licence (Form 21)"),
+    ("dl_20c_expiry", "Form 20C", "Drug Licence (Form 20C)"),
+)
+
+
+def _parse_dl_date(raw_val) -> date | None:
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, datetime):
+        return raw_val.date()
+    if isinstance(raw_val, date):
+        return raw_val
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    for fmt in _DL_DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _summarize_dl_counts(dl_alerts: list[dict]) -> dict[str, int]:
+    counts = {
+        "total": 0,
+        "expired": 0,
+        "expiring_7": 0,
+        "expiring_30": 0,
+        "expiring_90": 0,
+    }
+    for entry in dl_alerts:
+        if not isinstance(entry, dict):
+            continue
+        bucket = str(entry.get("bucket") or "")
+        if bucket == "expired":
+            counts["expired"] += 1
+            counts["total"] += 1
+        elif bucket == "7d":
+            counts["expiring_7"] += 1
+            counts["total"] += 1
+        elif bucket == "30d":
+            counts["expiring_30"] += 1
+            counts["total"] += 1
+        elif bucket == "90d":
+            counts["expiring_90"] += 1
+            counts["total"] += 1
+    return counts
+
+
+def _evaluate_dl_alerts_from_shop(shop: dict | None, ref_date: date | None) -> tuple[list[dict], dict[str, int]]:
+    if not isinstance(shop, dict) or ref_date is None:
+        return [], _summarize_dl_counts([])
+    tokens = [t.strip() for t in re.split(r"[,;\n]+", str(shop.get("licence") or "")) if t.strip()]
+    alerts: list[tuple[int, int, dict]] = []
+    for idx, (key, form, label) in enumerate(_DL_FORMS):
+        raw_val = shop.get(key)
+        if key == "dl_20_expiry" and not str(raw_val or "").strip():
+            raw_val = shop.get("shop_licence_expiry") or ""
+        parsed = _parse_dl_date(raw_val)
+        if parsed is None:
+            continue
+        days_left = (parsed - ref_date).days
+        if days_left > 90:
+            continue
+        if days_left <= 0:
+            bucket, window_days, severity, is_expired = "expired", 0, "CRITICAL", True
+        elif days_left <= 7:
+            bucket, window_days, severity, is_expired = "7d", 7, "URGENT", False
+        elif days_left <= 30:
+            bucket, window_days, severity, is_expired = "30d", 30, "WARNING", False
+        else:
+            bucket, window_days, severity, is_expired = "90d", 90, "NOTICE", False
+
+        lic_no = ""
+        form_up = form.upper()
+        for tok in tokens:
+            up = tok.upper()
+            if form_up == "FORM 20C" and up.startswith("20C"):
+                lic_no = tok
+                break
+            if form_up == "FORM 21" and up.startswith("21"):
+                lic_no = tok
+                break
+            if form_up == "FORM 20" and up.startswith("20") and not up.startswith("20C"):
+                lic_no = tok
+                break
+
+        subject = f"{label} [{lic_no}]" if lic_no else label
+        expiry_iso = parsed.isoformat()
+        if days_left < 0:
+            msg = f"{subject} expired {-days_left} day{'s' if abs(days_left) != 1 else ''} ago ({expiry_iso})"
+        elif days_left == 0:
+            msg = f"{subject} expires today ({expiry_iso})"
+        elif days_left == 1:
+            msg = f"{subject} expires in 1 day ({expiry_iso})"
+        else:
+            msg = f"{subject} expires in {days_left} days ({expiry_iso})"
+
+        alerts.append((
+            days_left,
+            idx,
+            {
+                "key": key,
+                "form": form,
+                "label": label,
+                "licence_no": lic_no,
+                "expiry_raw": str(raw_val).strip(),
+                "expiry_iso": expiry_iso,
+                "days_left": days_left,
+                "bucket": bucket,
+                "window_days": window_days,
+                "severity": severity,
+                "is_alert": True,
+                "is_expired": is_expired,
+                "message": msg,
+            },
+        ))
+    alerts.sort(key=lambda item: (item[0], item[1]))
+    dl_list = [item[2] for item in alerts]
+    return dl_list, _summarize_dl_counts(dl_list)
 
 
 def _empty_gst_period() -> dict:
@@ -483,8 +625,9 @@ def _compute_legacy_alerts(stock_items: list) -> dict:
     return alerts
 
 
-def _resolve_snapshot_alerts(payload: dict) -> dict:
+def _resolve_snapshot_alerts(payload: dict, ref_date: date | None = None) -> dict:
     raw_alerts = payload.get("alerts")
+    effective_ref = _parse_dl_date(payload.get("business_date")) or ref_date
     if isinstance(raw_alerts, dict):
         empty = _empty_alerts()
         resolved = dict(empty)
@@ -493,8 +636,23 @@ def _resolve_snapshot_alerts(payload: dict) -> dict:
             resolved["counts"] = empty["counts"]
         if not isinstance(raw_alerts.get("values"), dict):
             resolved["values"] = empty["values"]
+        if isinstance(raw_alerts.get("drug_licence_alerts"), list):
+            if not isinstance(raw_alerts.get("drug_licence_counts"), dict):
+                resolved["drug_licence_counts"] = _summarize_dl_counts(
+                    raw_alerts["drug_licence_alerts"]
+                )
+        else:
+            dl_list, dl_counts = _evaluate_dl_alerts_from_shop(
+                payload.get("shop"), effective_ref
+            )
+            resolved["drug_licence_alerts"] = dl_list
+            resolved["drug_licence_counts"] = dl_counts
         return resolved
-    return _compute_legacy_alerts(payload.get("stock") or [])
+    alerts = _compute_legacy_alerts(payload.get("stock") or [])
+    dl_list, dl_counts = _evaluate_dl_alerts_from_shop(payload.get("shop"), effective_ref)
+    alerts["drug_licence_alerts"] = dl_list
+    alerts["drug_licence_counts"] = dl_counts
+    return alerts
 
 
 def _resolve_shop_name(snapshot: ShopSyncSnapshot | None, lic: License, session: Session) -> str:
@@ -1105,10 +1263,12 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
                 "alerts_summary": {
                     "counts": empty_alerts["counts"],
                     "values": empty_alerts["values"],
+                    "drug_licence_alerts": empty_alerts["drug_licence_alerts"],
+                    "drug_licence_counts": empty_alerts["drug_licence_counts"],
                 },
             }
         payload = snapshot.payload or {}
-        alerts = _resolve_snapshot_alerts(payload)
+        alerts = _resolve_snapshot_alerts(payload, ref_date=clock().date())
         return {
             "has_snapshot": True,
             "last_synced_at": utc(snapshot.synced_at).isoformat(),
@@ -1118,6 +1278,8 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
             "alerts_summary": {
                 "counts": alerts.get("counts") or {},
                 "values": alerts.get("values") or {},
+                "drug_licence_alerts": alerts.get("drug_licence_alerts") or [],
+                "drug_licence_counts": alerts.get("drug_licence_counts") or {},
             },
         }
 
@@ -1138,7 +1300,7 @@ def create_owner_router(settings, sessions, clock, throttle, request_ip, shutdow
         return {
             "synced_at": utc(snapshot.synced_at).isoformat(),
             "shop_name": shop_name,
-            "alerts": _resolve_snapshot_alerts(payload),
+            "alerts": _resolve_snapshot_alerts(payload, ref_date=clock().date()),
         }
 
     @router.get("/owner/reports")

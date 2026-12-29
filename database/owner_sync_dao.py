@@ -23,6 +23,11 @@ from database.connection import get_connection
 from database.expiry_report_dao import parse_expiry
 from database.pharmacy_a6_receipt import store_profile
 from database.purchase_dao import pack_factor
+from database.settings_dao import (
+    PLACEHOLDER_SHOP_NAME,
+    evaluate_drug_licence_alerts,
+    summarize_drug_licence_alerts,
+)
 from database.stock_dao import StockDAO
 
 EPSILON = 0.005
@@ -85,14 +90,51 @@ def _active_financial_year_name(
     return str(row["name"] or "") if row else ""
 
 
-def _build_shop_info(conn: sqlite3.Connection, tables: set[str]) -> dict[str, str]:
-    profile = dict(store_profile())
+def _read_app_settings_map(
+    conn: sqlite3.Connection, tables: set[str]
+) -> dict[str, str]:
+    if "app_settings" not in tables:
+        return {}
+    rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
     return {
-        "name": str(profile.get("name") or ""),
-        "address": str(profile.get("address") or ""),
-        "phone": str(profile.get("phone") or profile.get("contact_no") or ""),
-        "gstin": str(profile.get("gstin") or ""),
-        "licence": str(profile.get("licence") or ""),
+        str(r["key"]): ("" if r["value"] is None else str(r["value"]))
+        for r in rows
+    }
+
+
+def _build_shop_info(conn: sqlite3.Connection, tables: set[str]) -> dict[str, str]:
+    if "app_settings" in tables:
+        stored = _read_app_settings_map(conn, tables)
+        name = (stored.get("shop_name") or "").strip() or PLACEHOLDER_SHOP_NAME
+        address = (stored.get("shop_address") or "").strip()
+        phone = (stored.get("shop_phone") or "").strip()
+        gstin = (stored.get("shop_gstin") or "").strip()
+        licence = (stored.get("shop_licence") or "").strip()
+        dl_20_expiry = (
+            stored.get("dl_20_expiry") or stored.get("shop_licence_expiry") or ""
+        ).strip()
+        dl_21_expiry = (stored.get("dl_21_expiry") or "").strip()
+        dl_20c_expiry = (stored.get("dl_20c_expiry") or "").strip()
+    else:
+        profile = dict(store_profile())
+        name = str(profile.get("name") or PLACEHOLDER_SHOP_NAME)
+        address = str(profile.get("address") or "")
+        phone = str(profile.get("phone") or profile.get("contact_no") or "")
+        gstin = str(profile.get("gstin") or "")
+        licence = str(profile.get("licence") or "")
+        dl_20_expiry = str(profile.get("dl_20_expiry") or "")
+        dl_21_expiry = str(profile.get("dl_21_expiry") or "")
+        dl_20c_expiry = str(profile.get("dl_20c_expiry") or "")
+
+    return {
+        "name": name,
+        "address": address,
+        "phone": phone,
+        "gstin": gstin,
+        "licence": licence,
+        "dl_20_expiry": dl_20_expiry,
+        "dl_21_expiry": dl_21_expiry,
+        "dl_20c_expiry": dl_20c_expiry,
         "financial_year": _active_financial_year_name(conn, tables),
     }
 
@@ -1300,6 +1342,11 @@ def build_owner_snapshot(
         cash_plus_bank = round(cash_balance + bank_balance, 2)
 
         stock_items, stock_counts, alerts = _build_stock(conn, tables, today_date)
+        dl_alerts = evaluate_drug_licence_alerts(shop, reference_date=today_date)
+        dl_counts = summarize_drug_licence_alerts(dl_alerts)
+        alerts["drug_licence_alerts"] = dl_alerts
+        alerts["drug_licence_counts"] = dl_counts
+
         customers, customer_outstanding_total = _build_outstanding_for_party_type(
             conn, tables, "customer"
         )
@@ -1329,6 +1376,7 @@ def build_owner_snapshot(
                 "expiring_60_count": stock_counts["expiring_60_count"],
                 "expiring_90_count": stock_counts["expiring_90_count"],
                 "low_stock_count": stock_counts["low_stock_count"],
+                "drug_licence_alert_count": dl_counts["total"],
                 "total_stock_items": stock_counts["total_stock_items"],
                 "total_stock_value_mrp": stock_counts["total_stock_value_mrp"],
                 "top_items": top_items,

@@ -95,7 +95,37 @@ export interface ShopProfile {
   phone?: string;
   gstin?: string;
   licence?: string;
+  dl_20_expiry?: string;
+  dl_21_expiry?: string;
+  dl_20c_expiry?: string;
   financial_year?: string;
+}
+
+export type DrugLicenceAlertBucket = 'expired' | '7d' | '30d' | '90d' | 'ok';
+export type DrugLicenceAlertSeverity = 'CRITICAL' | 'URGENT' | 'WARNING' | 'NOTICE' | 'OK';
+
+export interface DrugLicenceAlert {
+  key?: string;
+  form: string;
+  label: string;
+  licence_no?: string;
+  expiry_raw?: string;
+  expiry_iso: string;
+  days_left: number;
+  bucket: DrugLicenceAlertBucket;
+  window_days?: number | null;
+  severity: DrugLicenceAlertSeverity;
+  is_alert?: boolean;
+  is_expired?: boolean;
+  message?: string;
+}
+
+export interface DrugLicenceAlertCounts {
+  total: number;
+  expired: number;
+  expiring_7: number;
+  expiring_30: number;
+  expiring_90: number;
 }
 
 export interface TopSoldItem {
@@ -120,6 +150,7 @@ export interface OwnerSummaryData {
   expiring_60_count?: number | null;
   expiring_90_count?: number | null;
   low_stock_count?: number | null;
+  drug_licence_alert_count?: number | null;
   total_stock_items?: number | null;
   total_stock_value_mrp?: number | null;
   top_items?: TopSoldItem[];
@@ -134,6 +165,8 @@ export interface SummaryResponse {
   alerts_summary?: {
     counts?: Partial<AlertsCounts>;
     values?: Partial<AlertsValues>;
+    drug_licence_alerts?: DrugLicenceAlert[];
+    drug_licence_counts?: Partial<DrugLicenceAlertCounts>;
   } | null;
 }
 
@@ -210,6 +243,8 @@ export interface AlertsPayload {
   expiring_60: AlertBatch[];
   expiring_90: AlertBatch[];
   low_stock: AlertLowStock[];
+  drug_licence_alerts?: DrugLicenceAlert[];
+  drug_licence_counts?: Partial<DrugLicenceAlertCounts>;
   counts: AlertsCounts;
   values: AlertsValues;
 }

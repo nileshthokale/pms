@@ -23,6 +23,8 @@ from database.settings_dao import (
     GST_MODE_COMPOSITION,
     GST_MODE_REGULAR,
     SettingsDAO,
+    classify_drug_licence_expiry,
+    parse_drug_licence_date,
 )
 from database.tax_structures import (
     GST_STATE_CODES,
@@ -117,6 +119,41 @@ class ShopSettingsPage(QWidget):
 
         self._profile_section.add_row(form)
         body.addWidget(self._profile_section)
+
+        # -- Section 1B: Optional Drug Licence Expiry Alerts (90 / 30 / 7 Days) --
+        self._dl_section = ui.FormSection("Drug Licence Expiry Alerts (Optional — 90 / 30 / 7 Days)")
+        dl_form = QFormLayout()
+        dl_form.setSpacing(8)
+        dl_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        self.dl_20_expiry_edit, self._dl_20_badge = self._build_dl_expiry_row(
+            dl_form, "Form 20 Expiry:", "dl_20_expiry", "Form 20"
+        )
+        self.dl_21_expiry_edit, self._dl_21_badge = self._build_dl_expiry_row(
+            dl_form, "Form 21 Expiry:", "dl_21_expiry", "Form 21"
+        )
+        self.dl_20c_expiry_edit, self._dl_20c_badge = self._build_dl_expiry_row(
+            dl_form, "Form 20C Expiry:", "dl_20c_expiry", "Form 20C"
+        )
+        self._dl_fields: tuple[tuple[str, str, QLineEdit, QLabel], ...] = (
+            ("dl_20_expiry", "Form 20 Expiry", self.dl_20_expiry_edit, self._dl_20_badge),
+            ("dl_21_expiry", "Form 21 Expiry", self.dl_21_expiry_edit, self._dl_21_badge),
+            ("dl_20c_expiry", "Form 20C Expiry", self.dl_20c_expiry_edit, self._dl_20c_badge),
+        )
+
+        self._dl_expiry_hint = ui.style_label(
+            QLabel(
+                "Optional. Leave blank if not tracked. Desktop & Owner Mobile warn at 90, 30, "
+                "and 7 days before expiry (and when expired) — billing is never blocked."
+            ),
+            dim=True,
+            bold=False,
+        )
+        self._dl_expiry_hint.setWordWrap(True)
+        dl_form.addRow(QLabel(""), self._dl_expiry_hint)
+
+        self._dl_section.add_row(dl_form)
+        body.addWidget(self._dl_section)
 
         # -- Section 2: GST Calculation Rules --
         self._rules_section = ui.FormSection("Purchase & Sales GST Behavior")
@@ -226,6 +263,9 @@ class ShopSettingsPage(QWidget):
                 self.shop_state_combo,
                 self.shop_licence_edit,
                 self.shop_jurisdiction_edit,
+                self.dl_20_expiry_edit,
+                self.dl_21_expiry_edit,
+                self.dl_20c_expiry_edit,
                 self.gst_mode_combo,
                 self.gst_on_free_qty_combo,
             ],
@@ -235,6 +275,100 @@ class ShopSettingsPage(QWidget):
         self.refresh_theme()
         self.load_settings()
 
+    def _build_dl_expiry_row(
+        self,
+        form: QFormLayout,
+        label_text: str,
+        key: str,
+        form_name: str,
+    ) -> tuple[QLineEdit, QLabel]:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+
+        edit = ui.style_edit(QLineEdit())
+        edit.setObjectName(f"{key}_edit")
+        edit.setPlaceholderText("YYYY-MM-DD or DD-MM-YYYY")
+        edit.setFixedWidth(250)
+        edit.textChanged.connect(self._update_dl_status_badges)
+        row.addWidget(edit)
+
+        badge = QLabel("Unset")
+        badge.setObjectName(f"{key}_badge")
+        badge.setMinimumWidth(165)
+        row.addWidget(badge)
+        row.addStretch(1)
+
+        form.addRow(ui.style_label(QLabel(label_text)), row)
+        return edit, badge
+
+    def _update_dl_status_badges(self) -> None:
+        p = palette()
+        is_dark = p["bg"] == "#000000"
+        styles = {
+            "CRITICAL": (
+                f"background: {'#3b1111' if is_dark else '#fdecec'};"
+                f"color: {'#fecaca' if is_dark else '#991b1b'};"
+                f"border: 1px solid {'#ef4444' if is_dark else '#dc2626'};"
+            ),
+            "URGENT": (
+                f"background: {'#3b1111' if is_dark else '#fdecec'};"
+                f"color: {'#fecaca' if is_dark else '#b91c1c'};"
+                f"border: 1px solid {'#ef4444' if is_dark else '#ef4444'};"
+            ),
+            "WARNING": (
+                f"background: {'#3b2508' if is_dark else '#fff3e0'};"
+                f"color: {'#fde68a' if is_dark else '#92400e'};"
+                f"border: 1px solid {'#f59e0b' if is_dark else '#d97706'};"
+            ),
+            "NOTICE": (
+                f"background: {'#10243b' if is_dark else '#e8f2fc'};"
+                f"color: {'#bfdbfe' if is_dark else '#1e40af'};"
+                f"border: 1px solid {'#3b82f6' if is_dark else '#2f6fb0'};"
+            ),
+            "OK": (
+                f"background: {'#102a17' if is_dark else '#ecfdf5'};"
+                f"color: {'#bbf7d0' if is_dark else '#166534'};"
+                f"border: 1px solid {'#22c55e' if is_dark else '#16a34a'};"
+            ),
+            "UNSET": (
+                f"background: {p['surface_alt']};"
+                f"color: {p['text_dim']};"
+                f"border: 1px solid {p['border']};"
+            ),
+        }
+        common = (
+            f"border-radius: 3px; padding: 2px 8px; font-size: 11px; "
+            f"font-weight: bold; font-family: {FONT_FAMILY};"
+        )
+        for key, title, edit, badge in self._dl_fields:
+            raw = edit.text().strip()
+            if not raw:
+                badge.setText("Unset")
+                badge.setStyleSheet(styles["UNSET"] + common)
+                continue
+            status = classify_drug_licence_expiry(raw, key=key, form=title)
+            if status is None:
+                badge.setText("Invalid date")
+                badge.setStyleSheet(styles["CRITICAL"] + common)
+                continue
+            days = status["days_left"]
+            sev = status["severity"]
+            if days < 0:
+                txt = f"Expired {-days}d ago"
+            elif days == 0:
+                txt = "Expires today (CRITICAL)"
+            elif sev == "URGENT":
+                txt = f"7d Urgent ({days}d left)"
+            elif sev == "WARNING":
+                txt = f"30d Warning ({days}d left)"
+            elif sev == "NOTICE":
+                txt = f"90d Notice ({days}d left)"
+            else:
+                txt = f"Valid ({days}d left)"
+            badge.setText(txt)
+            badge.setStyleSheet(styles.get(sev, styles["UNSET"]) + common)
+
     def load_settings(self) -> None:
         prof = SettingsDAO.get_shop_profile()
         self.shop_name_edit.setText(prof.get("shop_name", ""))
@@ -243,6 +377,9 @@ class ShopSettingsPage(QWidget):
         self.shop_gstin_edit.setText(prof.get("shop_gstin", ""))
         self.shop_licence_edit.setText(prof.get("shop_licence", ""))
         self.shop_jurisdiction_edit.setText(prof.get("shop_jurisdiction", ""))
+        for key, _title, edit, _badge in self._dl_fields:
+            edit.setText(prof.get(key, ""))
+        self._update_dl_status_badges()
 
         target_state = (prof.get("shop_state") or "MAHARASHTRA").strip().upper()
         target_code = prof.get("shop_state_code") or state_to_code(target_state) or "27"
@@ -339,6 +476,26 @@ class ShopSettingsPage(QWidget):
         state_code = extract_gstin_state_code(gstin_norm) or state_to_code(state_name) or "27"
 
         selected_mode = str(self.gst_mode_combo.currentData() or GST_MODE_REGULAR)
+
+        dl_updates: dict[str, str] = {}
+        for key, title, edit, _badge in self._dl_fields:
+            raw_dl = edit.text().strip()
+            if raw_dl:
+                parsed_dl = parse_drug_licence_date(raw_dl)
+                if parsed_dl is None:
+                    QMessageBox.warning(
+                        self,
+                        "Invalid Expiry Date",
+                        f"{title} must be a valid date in YYYY-MM-DD or DD-MM-YYYY format "
+                        "(or leave blank).",
+                    )
+                    edit.setFocus()
+                    edit.selectAll()
+                    return False
+                dl_updates[key] = parsed_dl.isoformat()
+            else:
+                dl_updates[key] = ""
+
         saved_profile = SettingsDAO.save_shop_profile(
             shop_name=shop_name,
             shop_address=self.shop_address_edit.text().strip(),
@@ -349,10 +506,14 @@ class ShopSettingsPage(QWidget):
             shop_licence=self.shop_licence_edit.text().strip(),
             shop_jurisdiction=self.shop_jurisdiction_edit.text().strip(),
             gst_mode=selected_mode,
+            **dl_updates,
         )
         SettingsDAO.set_gst_on_free_qty(bool(self.gst_on_free_qty_combo.currentData()))
         self.shop_gstin_edit.setText(gstin_norm)
         self.load_mode_history()
+        for key, _title, edit, _badge in self._dl_fields:
+            edit.setText(saved_profile.get(key, ""))
+        self._update_dl_status_badges()
         self._status_label.setText("Settings saved.")
         self.settings_saved.emit(saved_profile)
         return True
@@ -363,6 +524,8 @@ class ShopSettingsPage(QWidget):
             f"QWidget {{ background-color: {p['bg']}; font-family: {FONT_FAMILY}; }}"
         )
         ui.refresh_tree(self)
+        if hasattr(self, "_dl_fields"):
+            self._update_dl_status_badges()
 
 
 class ShopSettingsDialog(QDialog):
@@ -375,7 +538,7 @@ class ShopSettingsDialog(QDialog):
             "Welcome — fill your medical details" if self._welcome_mode else "Shop & GST Settings"
         )
         self.setMinimumWidth(680)
-        self.setMinimumHeight(600 if self._welcome_mode else 560)
+        self.setMinimumHeight(650 if self._welcome_mode else 620)
         self.setModal(True)
 
         self._saved = False

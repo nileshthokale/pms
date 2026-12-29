@@ -223,6 +223,24 @@ export function MoreScreen({
           <span className="kv-key">{strings.drugLicenceLabel}</span>
           <span className="kv-val">{shop?.licence || '—'}</span>
         </div>
+        {shop?.dl_20_expiry && (
+          <div className="kv-row">
+            <span className="kv-key">{strings.dlForm20ExpiryLabel}</span>
+            <span className="kv-val tabular-nums">{shop.dl_20_expiry}</span>
+          </div>
+        )}
+        {shop?.dl_21_expiry && (
+          <div className="kv-row">
+            <span className="kv-key">{strings.dlForm21ExpiryLabel}</span>
+            <span className="kv-val tabular-nums">{shop.dl_21_expiry}</span>
+          </div>
+        )}
+        {shop?.dl_20c_expiry && (
+          <div className="kv-row">
+            <span className="kv-key">{strings.dlForm20cExpiryLabel}</span>
+            <span className="kv-val tabular-nums">{shop.dl_20c_expiry}</span>
+          </div>
+        )}
         <div className="kv-row">
           <span className="kv-key">{strings.financialYearLabel}</span>
           <span className="kv-val tabular-nums">{shop?.financial_year || '—'}</span>
