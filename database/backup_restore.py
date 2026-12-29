@@ -47,6 +47,7 @@ EXPECTED_TABLES = [
     "credit_note_items",
     "credit_note_settlements",
     "credit_notes",
+    "customer_advance_applications",
     "customer_receipt_allocations",
     "customer_receipts",
     "customers",
@@ -84,6 +85,7 @@ EXPECTED_TABLES = [
 _COMPAT_OPTIONAL_TABLES = frozenset({
     "app_settings",
     "bill_audit_log",
+    "customer_advance_applications",
     "day_end_closings",
     "gst_filed_periods",
     "gst_mode_logs",

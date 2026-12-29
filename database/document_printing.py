@@ -81,7 +81,14 @@ def _debit_data(note_id: int) -> tuple[dict, list[dict]]:
 
 
 def _receipt_data(receipt_id: int) -> tuple[dict, list[dict]]:
-    return _require(CustomerReceiptDAO.get_by_id(receipt_id), "Customer receipt"), []
+    record = dict(_require(CustomerReceiptDAO.get_by_id(receipt_id), "Customer receipt"))
+    allocations = CustomerReceiptDAO.get_receipt_allocations(receipt_id)
+    adv_summary = CustomerReceiptDAO.get_receipt_advance_summary(receipt_id)
+    record["advance_created"] = adv_summary["advance_created"]
+    record["advance_applied_out"] = adv_summary["advance_applied_out"]
+    record["advance_remaining"] = adv_summary["advance_remaining"]
+    record["advance_applications"] = adv_summary["applications"]
+    return record, allocations
 
 
 def _payment_data(payment_id: int) -> tuple[dict, list[dict]]:
@@ -296,6 +303,34 @@ def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
             f"Payment Mode: {_text(record.get('receipt_mode'))}", f"Amount: {_money(record.get('amount'))}",
             f"Reference No: {_text(record.get('reference_no'))}",
         ])
+        if items:
+            lines.extend([
+                "",
+                "Bill Allocations:",
+                "Bill No | Date | Bill Due | Allocated Now | Balance Left",
+            ])
+            for alloc in items:
+                lines.append(" | ".join([
+                    _text(alloc.get("bill_no")),
+                    _text(alloc.get("sale_date")),
+                    _money(alloc.get("bill_due")),
+                    _money(alloc.get("allocated_amount")),
+                    _money(alloc.get("balance_left")),
+                ]))
+        adv_created = float(record.get("advance_created") or 0.0)
+        adv_applied_out = float(record.get("advance_applied_out") or 0.0)
+        adv_remaining = float(record.get("advance_remaining") or 0.0)
+        if adv_created > 0.005:
+            lines.append(f"Advance Created: {_money(adv_created)}")
+        if adv_applied_out > 0.005:
+            lines.append(f"Advance Applied: {_money(adv_applied_out)}")
+            for app in record.get("advance_applications") or []:
+                lines.append(
+                    f"  -> Bill {_text(app.get('bill_no'))} ({_text(app.get('applied_date'))}): "
+                    f"{_money(app.get('applied_amount'))}"
+                )
+        if adv_created > 0.005:
+            lines.append(f"Advance Remaining: {_money(adv_remaining)}")
     elif title == "Supplier Payment":
         lines.extend([
             f"Payment Mode: {_text(record.get('payment_mode'))}", f"Amount: {_money(record.get('amount'))}",

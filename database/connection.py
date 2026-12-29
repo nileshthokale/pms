@@ -790,9 +790,37 @@ def init_database():
                 receipt_mode    TEXT    DEFAULT 'Cash',
                 amount          REAL    DEFAULT 0.0,
                 reference_no    TEXT    DEFAULT '',
-                remarks         TEXT    DEFAULT ''
+                remarks         TEXT    DEFAULT '',
+                advance_amount  REAL    DEFAULT NULL
             )
             """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS customer_advance_applications (
+                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_receipt_id INTEGER NOT NULL REFERENCES customer_receipts(id) ON DELETE RESTRICT,
+                customer_id         INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+                sales_invoice_id    INTEGER NOT NULL REFERENCES sales_invoices(id) ON DELETE CASCADE,
+                applied_amount      REAL    NOT NULL DEFAULT 0.0,
+                applied_date        TEXT    NOT NULL,
+                applied_time        TEXT    DEFAULT '',
+                remarks             TEXT    DEFAULT '',
+                created_at          TEXT    DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_caa_receipt "
+            "ON customer_advance_applications(customer_receipt_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_caa_customer "
+            "ON customer_advance_applications(customer_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_caa_invoice "
+            "ON customer_advance_applications(sales_invoice_id)"
         )
         conn.execute(
             """
@@ -1359,6 +1387,12 @@ def init_database():
         )
         for tbl, cols in _gst_upgrade_specs:
             _ensure_columns(cur, tbl, cols)
+
+        _ensure_columns(
+            cur,
+            "customer_receipts",
+            (("advance_amount", "REAL DEFAULT NULL"),),
+        )
 
         _seed_legacy_shop_settings_if_existing(conn)
 
