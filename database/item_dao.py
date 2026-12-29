@@ -1,14 +1,17 @@
 from database.connection import get_connection
 from database.tax_structures import (
     VALID_TAX_VALUES,
+    normalize_hsn_code,
     parse_gst_percent,
     rate_percent,
+    validate_hsn_code,
 )
 
 # Sentinel for ItemDAO.update meaning "the caller did not mention provenance",
 # so whatever is stored must be preserved.  Distinct from an explicit ``None``,
 # which deliberately clears it when the user converts a legacy code to GST.
 _KEEP_PROVENANCE = object()
+_KEEP_HSN = object()
 
 
 def is_item_tax_empty(tax_structure: object, legacy_tax_id: object = None) -> bool:
@@ -59,11 +62,11 @@ class ItemDAO:
 
     @staticmethod
     def get_tax_lookup() -> dict[int, dict]:
-        """Lightweight map {item_id: {id, item_name, tax_structure, legacy_tax_id}}."""
+        """Lightweight map {item_id: {id, item_name, tax_structure, legacy_tax_id, hsn_code}}."""
         conn = get_connection()
         try:
             rows = conn.execute(
-                "SELECT id, item_name, tax_structure, legacy_tax_id FROM items"
+                "SELECT id, item_name, tax_structure, legacy_tax_id, COALESCE(hsn_code, '') AS hsn_code FROM items"
             ).fetchall()
             return {int(r["id"]): dict(r) for r in rows}
         finally:
@@ -89,6 +92,7 @@ class ItemDAO:
                     cat.category_name,
                     i.pack_size,
                     i.tax_structure,
+                    COALESCE(i.hsn_code, '') AS hsn_code,
                     i.legacy_tax_id,
                     i.discount,
                     i.mrp,
@@ -133,6 +137,7 @@ class ItemDAO:
                     cat.category_name,
                     i.pack_size,
                     i.tax_structure,
+                    COALESCE(i.hsn_code, '') AS hsn_code,
                     i.legacy_tax_id,
                     i.discount,
                     i.mrp,
@@ -218,6 +223,7 @@ class ItemDAO:
                     cat.category_name,
                     i.pack_size,
                     i.tax_structure,
+                    COALESCE(i.hsn_code, '') AS hsn_code,
                     i.legacy_tax_id,
                     i.discount,
                     i.mrp,
@@ -309,6 +315,7 @@ class ItemDAO:
                     cat.category_name,
                     i.pack_size,
                     i.tax_structure,
+                    COALESCE(i.hsn_code, '') AS hsn_code,
                     i.legacy_tax_id,
                     i.discount,
                     i.mrp,
@@ -368,17 +375,7 @@ class ItemDAO:
             conn.close()
 
     @staticmethod
-    def bulk_update_tax_structure(item_ids: list[int], tax_value: str) -> int:
-        """Assign an explicit GST rate to the selected item IDs in one transaction.
-
-        Validates ``tax_value in VALID_TAX_VALUES`` and clears ``legacy_tax_id``
-        to NULL so the explicit assignment displays as a genuine GST rate.
-        """
-        if not isinstance(tax_value, str) or tax_value not in VALID_TAX_VALUES:
-            raise ValueError(
-                f"Invalid GST tax structure {tax_value!r}; "
-                f"must be one of {VALID_TAX_VALUES}."
-            )
+    def _clean_bulk_item_ids(item_ids: list[int] | tuple[int, ...]) -> list[int]:
         clean_ids: list[int] = []
         seen: set[int] = set()
         for raw_id in item_ids or ():
@@ -388,9 +385,17 @@ class ItemDAO:
             if iid not in seen:
                 seen.add(iid)
                 clean_ids.append(iid)
+        return clean_ids
+
+    @staticmethod
+    def _bulk_update_items(
+        item_ids: list[int],
+        set_clause: str,
+        set_params: tuple[object, ...],
+    ) -> int:
+        clean_ids = ItemDAO._clean_bulk_item_ids(item_ids)
         if not clean_ids:
             return 0
-
         conn = get_connection()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -400,9 +405,8 @@ class ItemDAO:
                 chunk = clean_ids[idx : idx + chunk_size]
                 placeholders = ", ".join("?" for _ in chunk)
                 cur = conn.execute(
-                    f"UPDATE items SET tax_structure = ?, legacy_tax_id = NULL "
-                    f"WHERE id IN ({placeholders})",
-                    [tax_value, *chunk],
+                    f"UPDATE items SET {set_clause} WHERE id IN ({placeholders})",
+                    [*set_params, *chunk],
                 )
                 updated += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
             conn.commit()
@@ -415,6 +419,38 @@ class ItemDAO:
             raise
         finally:
             conn.close()
+
+    @staticmethod
+    def bulk_update_tax_structure(item_ids: list[int], tax_value: str) -> int:
+        """Assign an explicit GST rate to the selected item IDs in one transaction.
+
+        Validates ``tax_value in VALID_TAX_VALUES`` and clears ``legacy_tax_id``
+        to NULL so the explicit assignment displays as a genuine GST rate.
+        """
+        if not isinstance(tax_value, str) or tax_value not in VALID_TAX_VALUES:
+            raise ValueError(
+                f"Invalid GST tax structure {tax_value!r}; "
+                f"must be one of {VALID_TAX_VALUES}."
+            )
+        return ItemDAO._bulk_update_items(
+            item_ids,
+            "tax_structure = ?, legacy_tax_id = NULL",
+            (tax_value,),
+        )
+
+    @staticmethod
+    def bulk_update_hsn_code(item_ids: list[int], hsn_code: str = "") -> int:
+        """Assign or clear ``hsn_code`` on the selected item IDs in one transaction.
+
+        Blank ``''`` is explicitly allowed to clear HSN; non-blank values are
+        cleaned and validated (4-8 digits). Unselected items are untouched.
+        """
+        clean_hsn = validate_hsn_code(hsn_code)
+        return ItemDAO._bulk_update_items(
+            item_ids,
+            "hsn_code = ?",
+            (clean_hsn,),
+        )
 
     @staticmethod
     def insert(
@@ -433,19 +469,21 @@ class ItemDAO:
         dpco: str = "",
         category_id: int | None = None,
         legacy_tax_id: int | None = None,
+        hsn_code: str = "",
     ) -> int:
+        clean_hsn = validate_hsn_code(hsn_code)
         conn = get_connection()
         try:
             ItemDAO._validate_category_assignment(conn, category_id)
             cursor = conn.execute(
                 """INSERT INTO items (
                     item_name, unit_id, company_id, category_id, pack_size,
-                    tax_structure, legacy_tax_id, discount, mrp, rate,
+                    tax_structure, hsn_code, legacy_tax_id, discount, mrp, rate,
                     reorder_stock_level, scheduled, location, pathy, dpco
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     item_name, unit_id, company_id, category_id, pack_size,
-                    tax_structure, legacy_tax_id, discount, mrp, rate,
+                    tax_structure, clean_hsn, legacy_tax_id, discount, mrp, rate,
                     reorder_stock_level, scheduled, location, pathy, dpco,
                 ),
             )
@@ -472,11 +510,15 @@ class ItemDAO:
         dpco: str = "",
         category_id: int | None = None,
         legacy_tax_id: int | None | object = _KEEP_PROVENANCE,
+        hsn_code: str | object = _KEEP_HSN,
     ) -> None:
+        validated_hsn = None if hsn_code is _KEEP_HSN else validate_hsn_code(hsn_code)
         conn = get_connection()
         try:
             existing = conn.execute(
-                "SELECT category_id, legacy_tax_id FROM items WHERE id = ?", (item_id,)
+                "SELECT category_id, legacy_tax_id, COALESCE(hsn_code, '') AS hsn_code "
+                "FROM items WHERE id = ?",
+                (item_id,),
             ).fetchone()
             if not existing:
                 raise ValueError("Item not found.")
@@ -488,6 +530,11 @@ class ItemDAO:
                 if legacy_tax_id is _KEEP_PROVENANCE
                 else legacy_tax_id
             )
+            final_hsn = (
+                normalize_hsn_code(existing["hsn_code"])
+                if hsn_code is _KEEP_HSN
+                else validated_hsn
+            )
             conn.execute(
                 """UPDATE items SET
                     item_name = ?,
@@ -496,6 +543,7 @@ class ItemDAO:
                     category_id = ?,
                     pack_size = ?,
                     tax_structure = ?,
+                    hsn_code = ?,
                     legacy_tax_id = ?,
                     discount = ?,
                     mrp = ?,
@@ -508,7 +556,7 @@ class ItemDAO:
                 WHERE id = ?""",
                 (
                     item_name, unit_id, company_id, category_id, pack_size,
-                    tax_structure, provenance, discount, mrp, rate,
+                    tax_structure, final_hsn, provenance, discount, mrp, rate,
                     reorder_stock_level, scheduled, location, pathy, dpco,
                     item_id,
                 ),

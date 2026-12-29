@@ -40,8 +40,10 @@ from database.tax_structures import (
     VALID_TAX_VALUES,
     is_gst_rate,
     legacy_display,
+    normalize_hsn_code,
     resolve_gst_rate,
     resolve_tax_display,
+    validate_hsn_code,
 )
 
 from ui.components import SearchableComboBox, setup_form_navigation
@@ -660,6 +662,11 @@ class _ItemDialog(QDialog):
             self._tax_structure_combo.findData(DEFAULT_TAX_VALUE))
         form.addRow("Tax Structure:", self._tax_structure_combo)
 
+        self._hsn_code_edit = QLineEdit()
+        self._hsn_code_edit.setPlaceholderText("e.g. 3004 or 30049099 (optional)")
+        self._hsn_code_edit.setMaxLength(8)
+        form.addRow("HSN Code:", self._hsn_code_edit)
+
         self._discount_edit = QLineEdit()
         self._discount_edit.setPlaceholderText("0.0")
         form.addRow("Discount (%):", self._discount_edit)
@@ -760,6 +767,7 @@ class _ItemDialog(QDialog):
                 self._company_combo,
                 self._pack_size_edit,
                 self._tax_structure_combo,
+                self._hsn_code_edit,
                 self._discount_edit,
                 self._mrp_edit,
                 self._rate_edit,
@@ -878,6 +886,7 @@ class _ItemDialog(QDialog):
 
         self._pack_size_edit.setText(item.get("pack_size", ""))
         self._select_tax_structure(item)
+        self._hsn_code_edit.setText(normalize_hsn_code(item.get("hsn_code", "")))
         self._discount_edit.setText(str(item.get("discount", 0.0)))
         self._mrp_edit.setText(str(item.get("mrp", 0.0)))
         self._rate_edit.setText(str(item.get("rate", 0.0)))
@@ -1011,6 +1020,13 @@ class _ItemDialog(QDialog):
             else:
                 new_legacy_tax_id = original_legacy
 
+        try:
+            hsn_code = validate_hsn_code(self._hsn_code_edit.text())
+        except ValueError as exc:
+            self._hsn_code_edit.setFocus()
+            QMessageBox.warning(self, "Validation", str(exc))
+            return
+
         kwargs = {
             "item_name": name,
             "unit_id": unit_id,
@@ -1022,6 +1038,7 @@ class _ItemDialog(QDialog):
             "category_id": self._item.get("category_id") if self._item else None,
             "pack_size": self._pack_size_edit.text().strip(),
             "tax_structure": tax_value,
+            "hsn_code": hsn_code,
             "discount": self._safe_float(self._discount_edit.text()),
             "mrp": self._safe_float(self._mrp_edit.text()),
             "rate": self._safe_float(self._rate_edit.text()),
@@ -1166,13 +1183,27 @@ class ItemMasterPage(QWidget):
         self._assign_tax_btn.clicked.connect(self._on_bulk_assign_tax)
         bulk_layout.addWidget(self._assign_tax_btn)
 
+        self._bulk_hsn_label = QLabel("Bulk HSN:")
+        bulk_layout.addWidget(self._bulk_hsn_label)
+
+        self._bulk_hsn_edit = QLineEdit()
+        self._bulk_hsn_edit.setPlaceholderText("4-8 digits (blank clears)")
+        self._bulk_hsn_edit.setMaxLength(8)
+        self._bulk_hsn_edit.setFixedWidth(165)
+        self._bulk_hsn_edit.returnPressed.connect(self._on_bulk_assign_hsn)
+        bulk_layout.addWidget(self._bulk_hsn_edit)
+
+        self._assign_hsn_btn = QPushButton("Assign HSN")
+        self._assign_hsn_btn.clicked.connect(self._on_bulk_assign_hsn)
+        bulk_layout.addWidget(self._assign_hsn_btn)
+
         root.addWidget(self._bulk_bar)
 
         # -- Table --
         self._table = QTableWidget()
-        self._table.setColumnCount(9)
+        self._table.setColumnCount(10)
         self._table.setHorizontalHeaderLabels([
-            "ID", "Item Name", "Unit", "Category", "Pack Size", "Company", "Pathy", "Tax Structure", "Reorder Level"
+            "ID", "Item Name", "Unit", "Category", "Pack Size", "Company", "Pathy", "Tax Structure", "Reorder Level", "HSN Code"
         ])
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -1194,6 +1225,7 @@ class ItemMasterPage(QWidget):
         header_view.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         header_view.setSectionResizeMode(7, QHeaderView.ResizeToContents)
         header_view.setSectionResizeMode(8, QHeaderView.ResizeToContents)
+        header_view.setSectionResizeMode(9, QHeaderView.ResizeToContents)
 
         root.addWidget(self._table, 1)
         self.refresh_theme()
@@ -1290,6 +1322,17 @@ class ItemMasterPage(QWidget):
             f"}}"
         )
         self._assign_tax_btn.setStyleSheet(primary_btn_style)
+        self._bulk_hsn_label.setStyleSheet(label_style)
+        self._bulk_hsn_edit.setStyleSheet(
+            f"QLineEdit {{"
+            f"  background-color: {bg}; color: {text};"
+            f"  border: 1px solid {border}; border-radius: 2px;"
+            f"  padding: 5px 8px; font-size: 15px;"
+            f"  font-family: 'Segoe UI';"
+            f"}}"
+            f"QLineEdit:focus {{ border: 1px solid {accent}; }}"
+        )
+        self._assign_hsn_btn.setStyleSheet(primary_btn_style)
 
         self._table.horizontalHeader().setStyleSheet(
             f"QHeaderView::section {{"
@@ -1394,6 +1437,9 @@ class ItemMasterPage(QWidget):
                 table.setItem(row, 7, QTableWidgetItem(_tax_cell_text(item)))
                 table.setItem(
                     row, 8, QTableWidgetItem(str(item.get("reorder_stock_level", 0)))
+                )
+                table.setItem(
+                    row, 9, QTableWidgetItem(normalize_hsn_code(item.get("hsn_code", "")))
                 )
         finally:
             for column, mode in resize_modes:
@@ -1523,6 +1569,57 @@ class ItemMasterPage(QWidget):
             "Bulk Assign Tax",
             f"Assigned '{tax_label}' to {updated} item(s).",
         )
+
+    def _on_bulk_assign_hsn(self):
+        checked_ids = self._checked_item_ids_in_table()
+        if not checked_ids:
+            QMessageBox.information(
+                self,
+                "Bulk Edit HSN",
+                "Please check one or more items before assigning an HSN Code.",
+            )
+            return
+
+        try:
+            clean_hsn = validate_hsn_code(self._bulk_hsn_edit.text())
+        except ValueError as exc:
+            self._bulk_hsn_edit.setFocus()
+            QMessageBox.warning(self, "Bulk Edit HSN", str(exc))
+            return
+
+        action_desc = (
+            f"Assign HSN '{clean_hsn}' to {len(checked_ids)} selected item(s)?"
+            if clean_hsn
+            else f"Clear HSN Code on {len(checked_ids)} selected item(s)?"
+        )
+        reply = QMessageBox.question(
+            self,
+            "Confirm Bulk HSN Update",
+            action_desc,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        try:
+            updated = ItemDAO.bulk_update_hsn_code(checked_ids, clean_hsn)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Bulk Edit HSN",
+                f"Failed to update HSN Code: {exc}",
+            )
+            return
+
+        self._checked_item_ids.difference_update(checked_ids)
+        self._reload_items()
+        done_msg = (
+            f"Assigned HSN '{clean_hsn}' to {updated} item(s)."
+            if clean_hsn
+            else f"Cleared HSN Code on {updated} item(s)."
+        )
+        QMessageBox.information(self, "Bulk Edit HSN", done_msg)
 
 
 ItemDialog = _ItemDialog

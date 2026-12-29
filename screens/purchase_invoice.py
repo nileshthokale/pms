@@ -41,6 +41,7 @@ from database.settings_dao import SettingsDAO
 from database.tax_structures import (
     extract_gstin_state_code,
     is_inter_state,
+    normalize_hsn_code,
     parse_gst_percent,
     rate_percent,
 )
@@ -901,7 +902,8 @@ class _InvoiceItemRow:
                  taxable_amount: float | None = None,
                  cgst_amount: float = 0.0,
                  sgst_amount: float = 0.0,
-                 igst_amount: float = 0.0):
+                 igst_amount: float = 0.0,
+                 hsn_code: str = ""):
         self.item_id = item_id
         self.item_name = item_name
         self.pack_size = pack_size
@@ -923,6 +925,7 @@ class _InvoiceItemRow:
         self.net_rate = net_rate
         self.pp = pp
         self.batch_id = batch_id
+        self.hsn_code = normalize_hsn_code(hsn_code)
 
     def to_dict(self) -> dict:
         d = {
@@ -936,6 +939,7 @@ class _InvoiceItemRow:
             "mrp": self.mrp,
             "discount": self.discount,
             "gst_percent": self.gst_percent,
+            "hsn_code": self.hsn_code,
             "amount": self.amount,
             "taxable_amount": self.taxable_amount,
             "gst_amount": self.gst_amount,
@@ -1778,6 +1782,7 @@ class _ItemEntryBar(QWidget):
             "mrp": _safe_float(self.mrp_edit.text()),
             "discount": _safe_float(self.discount_edit.text()),
             "gst_percent": _safe_float(self.gst_edit.text()),
+            "hsn_code": normalize_hsn_code(item_full.get("hsn_code", "")),
             "item_full": item_full,
         }
 
@@ -2522,6 +2527,7 @@ class _InvoiceDialog(QDialog):
             cgst_amount=cgst_amt,
             sgst_amount=sgst_amt,
             igst_amount=igst_amt,
+            hsn_code=data.get("hsn_code", ""),
         )
         self._loaded_legacy_unsplit = False
         self._item_rows.append(row)
@@ -3106,6 +3112,7 @@ class _InvoiceDialog(QDialog):
                 cgst_amount=float(it.get("cgst_amount") or 0.0),
                 sgst_amount=float(it.get("sgst_amount") or 0.0),
                 igst_amount=float(it.get("igst_amount") or 0.0),
+                hsn_code=it.get("hsn_code", ""),
             )
             self._item_rows.append(row)
         self._refresh_table()

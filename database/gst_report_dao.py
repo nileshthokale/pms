@@ -23,7 +23,11 @@ from typing import Optional
 
 from database.connection import get_connection
 from database.settings_dao import SettingsDAO
-from database.tax_structures import extract_gstin_state_code, normalize_gstin
+from database.tax_structures import (
+    extract_gstin_state_code,
+    normalize_gstin,
+    normalize_hsn_code,
+)
 
 STANDARD_GST_SLABS: tuple[float, ...] = (0.0, 5.0, 12.0, 18.0, 28.0)
 
@@ -106,6 +110,8 @@ class GSTReportDAO:
                     COALESCE(s.state, '')                  AS supplier_state,
                     i.item_name                            AS item_name,
                     co.company_name                        AS company_name,
+                    u.unit_name                            AS unit_name,
+                    COALESCE(NULLIF(TRIM(pii.hsn_code), ''), NULLIF(TRIM(i.hsn_code), ''), '') AS hsn_code,
                     pii.batch_no                           AS batch_no,
                     pii.pay_qty                            AS pay_qty,
                     pii.free_qty                           AS free_qty,
@@ -124,6 +130,8 @@ class GSTReportDAO:
                      ON pii.purchase_invoice_id = pi.id
                 LEFT JOIN items i
                        ON i.id = pii.item_id
+                LEFT JOIN units u
+                       ON u.id = i.unit_id
                 LEFT JOIN companies co
                        ON co.id = i.company_id
                 LEFT JOIN suppliers s
@@ -164,6 +172,7 @@ class GSTReportDAO:
             r["taxable_amount"] = _r2(r["taxable_amount"])
             r["gst_amount"] = _r2(r["gst_amount"])
             r["amount"] = _r2(r["amount"])
+            r["hsn_code"] = normalize_hsn_code(r.get("hsn_code", ""))
             rows.append(r)
 
         return {"rows": rows, "summary": GSTReportDAO._summarize(rows)}
@@ -336,6 +345,8 @@ class GSTReportDAO:
                     sii.item_id                    AS item_id,
                     COALESCE(i.item_name, '')      AS item_name,
                     COALESCE(co.company_name, '')  AS company_name,
+                    COALESCE(u.unit_name, '')      AS unit_name,
+                    COALESCE(NULLIF(TRIM(sii.hsn_code), ''), NULLIF(TRIM(i.hsn_code), ''), '') AS hsn_code,
                     sii.batch_no                   AS batch_no,
                     sii.sale_qty                   AS sale_qty,
                     COALESCE(sii.gst_percent, 0.0) AS gst_percent,
@@ -356,6 +367,8 @@ class GSTReportDAO:
                      ON sii.sales_invoice_id = si.id
                 LEFT JOIN items i
                        ON i.id = sii.item_id
+                LEFT JOIN units u
+                       ON u.id = i.unit_id
                 LEFT JOIN companies co
                        ON co.id = i.company_id
                 LEFT JOIN customers c
@@ -397,6 +410,7 @@ class GSTReportDAO:
                 r["cgst_amount"] + r["sgst_amount"] + r["igst_amount"]
             )
             r["amount"] = _r2(r["amount"])
+            r["hsn_code"] = normalize_hsn_code(r.get("hsn_code", ""))
             rows.append(r)
 
         line_filtered = (
@@ -502,6 +516,8 @@ class GSTReportDAO:
                     cni.item_id                   AS item_id,
                     COALESCE(i.item_name, '')     AS item_name,
                     COALESCE(co.company_name, '') AS company_name,
+                    COALESCE(u.unit_name, '')     AS unit_name,
+                    COALESCE(i.hsn_code, '')      AS hsn_code,
                     cni.batch_no                  AS batch_no,
                     cni.return_qty                AS qty,
                     COALESCE(cni.gst_percent, 0.0) AS gst_percent,
@@ -520,6 +536,7 @@ class GSTReportDAO:
                 JOIN credit_note_items cni
                      ON cni.credit_note_id = cn.id
                 LEFT JOIN items i ON i.id = cni.item_id
+                LEFT JOIN units u ON u.id = i.unit_id
                 LEFT JOIN companies co ON co.id = i.company_id
                 LEFT JOIN customers c ON c.id = cn.customer_id
                 LEFT JOIN account_ledgers al ON al.id = c.ledger_id
@@ -551,6 +568,7 @@ class GSTReportDAO:
                 r["cgst_amount"] + r["sgst_amount"] + r["igst_amount"]
             )
             r["amount"] = _r2(r["amount"])
+            r["hsn_code"] = normalize_hsn_code(r.get("hsn_code", ""))
             rows.append(r)
 
         line_filtered = (
@@ -654,6 +672,8 @@ class GSTReportDAO:
                     dni.item_id                   AS item_id,
                     COALESCE(i.item_name, '')     AS item_name,
                     COALESCE(co.company_name, '') AS company_name,
+                    COALESCE(u.unit_name, '')     AS unit_name,
+                    COALESCE(i.hsn_code, '')      AS hsn_code,
                     dni.batch_no                  AS batch_no,
                     dni.return_qty                AS qty,
                     COALESCE(dni.gst_percent, 0.0) AS gst_percent,
@@ -672,6 +692,7 @@ class GSTReportDAO:
                 JOIN debit_note_items dni
                      ON dni.debit_note_id = dn.id
                 LEFT JOIN items i ON i.id = dni.item_id
+                LEFT JOIN units u ON u.id = i.unit_id
                 LEFT JOIN companies co ON co.id = i.company_id
                 LEFT JOIN suppliers s ON s.id = dn.supplier_id
                 LEFT JOIN account_ledgers al ON al.id = s.ledger_id
@@ -704,6 +725,7 @@ class GSTReportDAO:
                 r["cgst_amount"] + r["sgst_amount"] + r["igst_amount"]
             )
             r["amount"] = _r2(r["amount"])
+            r["hsn_code"] = normalize_hsn_code(r.get("hsn_code", ""))
             rows.append(r)
 
         line_filtered = (
@@ -958,6 +980,12 @@ class GSTReportDAO:
         )
 
         gstr1_summary = GSTReportDAO.build_gstr1_summary(sales["rows"])
+        hsn_summary = GSTReportDAO.build_hsn_summary(
+            purchase_rows=purchase["rows"],
+            sales_rows=sales["rows"],
+            credit_note_rows=credit_notes["rows"],
+            debit_note_rows=debit_notes["rows"],
+        )
 
         p_sum = purchase["summary"]
         s_sum = sales["summary"]
@@ -1083,8 +1111,168 @@ class GSTReportDAO:
             "debit_notes": debit_notes,
             "rate_summary_combined": combined_rates,
             "gstr1_summary": gstr1_summary,
+            "hsn_summary": hsn_summary,
             "net_payable": net_payable,
         }
+
+    # ── HSN-wise Summary (Sales & Purchase) ─────────────────────────
+    @staticmethod
+    def build_hsn_summary(
+        *,
+        purchase_rows: list[dict] | None = None,
+        sales_rows: list[dict] | None = None,
+        credit_note_rows: list[dict] | None = None,
+        debit_note_rows: list[dict] | None = None,
+    ) -> dict:
+        """Build HSN-wise GST summary across Sales and Purchase (including blank/'Unassigned')."""
+        buckets: dict[tuple[str, str, str], dict] = {}
+
+        def _accumulate(
+            rows: list[dict],
+            *,
+            txn_type: str,
+            qty_fn,
+            gst_fn,
+            sign: float = 1.0,
+        ) -> None:
+            for r in rows:
+                hsn_raw = normalize_hsn_code(r.get("hsn_code", ""))
+                hsn_display = hsn_raw or "Unassigned"
+                uqc = str(r.get("unit_name") or "").strip() or "NOS"
+                key = (txn_type, hsn_raw, uqc)
+                entry = buckets.setdefault(
+                    key,
+                    {
+                        "hsn_code": hsn_raw,
+                        "hsn_display": hsn_display,
+                        "type": txn_type,
+                        "uqc": uqc,
+                        "total_qty": 0.0,
+                        "taxable_amount": 0.0,
+                        "cgst_amount": 0.0,
+                        "sgst_amount": 0.0,
+                        "igst_amount": 0.0,
+                        "total_gst": 0.0,
+                        "total_value": 0.0,
+                        "has_unrecorded_split": False,
+                    },
+                )
+                entry["total_qty"] += sign * float(qty_fn(r) or 0.0)
+                entry["taxable_amount"] += sign * float(r.get("taxable_amount") or 0.0)
+                if txn_type == "Purchase" and r.get("gst_split_recorded") is False:
+                    entry["has_unrecorded_split"] = True
+                else:
+                    entry["cgst_amount"] += sign * float(r.get("cgst_amount") or 0.0)
+                    entry["sgst_amount"] += sign * float(r.get("sgst_amount") or 0.0)
+                    entry["igst_amount"] += sign * float(r.get("igst_amount") or 0.0)
+                line_gst = float(gst_fn(r) or 0.0)
+                entry["total_gst"] += sign * line_gst
+                entry["total_value"] += sign * (float(r.get("taxable_amount") or 0.0) + line_gst)
+
+        _accumulate(
+            sales_rows or [],
+            txn_type="Sales",
+            qty_fn=lambda r: r.get("sale_qty") or 0.0,
+            gst_fn=lambda r: r.get("total_gst_amount") or 0.0,
+            sign=1.0,
+        )
+        _accumulate(
+            credit_note_rows or [],
+            txn_type="Sales",
+            qty_fn=lambda r: r.get("qty") or 0.0,
+            gst_fn=lambda r: r.get("total_gst_amount") or 0.0,
+            sign=-1.0,
+        )
+        _accumulate(
+            purchase_rows or [],
+            txn_type="Purchase",
+            qty_fn=lambda r: float(r.get("pay_qty") or 0.0) + float(r.get("free_qty") or 0.0),
+            gst_fn=lambda r: r.get("gst_amount") or 0.0,
+            sign=1.0,
+        )
+        _accumulate(
+            debit_note_rows or [],
+            txn_type="Purchase",
+            qty_fn=lambda r: r.get("qty") or 0.0,
+            gst_fn=lambda r: r.get("total_gst_amount") or 0.0,
+            sign=-1.0,
+        )
+
+        rows: list[dict] = []
+        tot_qty = 0.0
+        tot_tax = 0.0
+        tot_c = 0.0
+        tot_s = 0.0
+        tot_i = 0.0
+        tot_g = 0.0
+        tot_val = 0.0
+
+        sorted_keys = sorted(
+            buckets.keys(),
+            key=lambda k: (0 if k[0] == "Sales" else 1, 1 if k[1] == "" else 0, k[1], k[2]),
+        )
+        for k in sorted_keys:
+            b = buckets[k]
+            row_d = {
+                "hsn_code": b["hsn_code"],
+                "hsn_display": b["hsn_display"],
+                "type": b["type"],
+                "uqc": b["uqc"],
+                "total_qty": _r2(b["total_qty"]),
+                "taxable_amount": _r2(b["taxable_amount"]),
+                "cgst_amount": _r2(b["cgst_amount"]),
+                "sgst_amount": _r2(b["sgst_amount"]),
+                "igst_amount": _r2(b["igst_amount"]),
+                "total_gst": _r2(b["total_gst"]),
+                "total_value": _r2(b["total_value"]),
+                "has_unrecorded_split": bool(b["has_unrecorded_split"]),
+            }
+            rows.append(row_d)
+            tot_qty += row_d["total_qty"]
+            tot_tax += row_d["taxable_amount"]
+            tot_c += row_d["cgst_amount"]
+            tot_s += row_d["sgst_amount"]
+            tot_i += row_d["igst_amount"]
+            tot_g += row_d["total_gst"]
+            tot_val += row_d["total_value"]
+
+        return {
+            "rows": rows,
+            "totals": {
+                "total_qty": _r2(tot_qty),
+                "taxable_amount": _r2(tot_tax),
+                "cgst_amount": _r2(tot_c),
+                "sgst_amount": _r2(tot_s),
+                "igst_amount": _r2(tot_i),
+                "total_gst": _r2(tot_g),
+                "total_value": _r2(tot_val),
+            },
+        }
+
+    @staticmethod
+    def get_hsn_summary(
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+        supplier_id: Optional[int] = None,
+        customer_id: Optional[int] = None,
+        item_id: Optional[int] = None,
+        company_id: Optional[int] = None,
+        gst_percent: Optional[float] = None,
+        invoice_no: Optional[str] = None,
+        voucher_no: Optional[str] = None,
+    ) -> dict:
+        """Return HSN-wise Summary respecting all active GST Report filters."""
+        return GSTReportDAO.get_full_gst_report(
+            from_date=from_date,
+            to_date=to_date,
+            supplier_id=supplier_id,
+            customer_id=customer_id,
+            item_id=item_id,
+            company_id=company_id,
+            gst_percent=gst_percent,
+            invoice_no=invoice_no,
+            voucher_no=voucher_no,
+        )["hsn_summary"]
 
     # ── Filter option data (UI combos) ──────────────────────────────
     @staticmethod
@@ -1418,6 +1606,35 @@ class GSTReportDAO:
             ])
         _autofit(ws6)
 
+        # Sheet 7: HSN Summary
+        hsn_data = report.get("hsn_summary") or GSTReportDAO.build_hsn_summary(
+            purchase_rows=pur["rows"],
+            sales_rows=sal["rows"],
+            credit_note_rows=cn["rows"],
+            debit_note_rows=dn["rows"],
+        )
+        ws7 = wb.create_sheet("HSN Summary")
+        h_hdrs = [
+            "HSN Code", "Type", "UQC", "Total Qty",
+            "Taxable Amt", "CGST Amt", "SGST Amt", "IGST Amt", "Total GST", "Total Value",
+        ]
+        ws7.append(h_hdrs)
+        _style_header(ws7, 1, len(h_hdrs))
+        for r in hsn_data["rows"]:
+            ws7.append([
+                r["hsn_display"], r["type"], r["uqc"], r["total_qty"],
+                r["taxable_amount"], r["cgst_amount"], r["sgst_amount"],
+                r["igst_amount"], r["total_gst"], r["total_value"],
+            ])
+        ht = hsn_data["totals"]
+        ws7.append([
+            "TOTAL", "", "", ht["total_qty"],
+            ht["taxable_amount"], ht["cgst_amount"], ht["sgst_amount"],
+            ht["igst_amount"], ht["total_gst"], ht["total_value"],
+        ])
+        _style_total(ws7, ws7.max_row, len(h_hdrs))
+        _autofit(ws7)
+
         wb.save(target)
         return target
 
@@ -1555,6 +1772,33 @@ class GSTReportDAO:
                         f"{r['igst_amount']:.2f}", f"{r['total_gst_amount']:.2f}",
                         f"{r['amount']:.2f}",
                     ])
+                w.writerow([])
+
+            hsn_data = report.get("hsn_summary") or GSTReportDAO.build_hsn_summary(
+                purchase_rows=pur["rows"],
+                sales_rows=sal["rows"],
+                credit_note_rows=cn["rows"],
+                debit_note_rows=dn["rows"],
+            )
+            w.writerow(["HSN SUMMARY"])
+            w.writerow([
+                "HSN Code", "Type", "UQC", "Total Qty",
+                "Taxable Amt", "CGST Amt", "SGST Amt", "IGST Amt", "Total GST", "Total Value",
+            ])
+            for r in hsn_data["rows"]:
+                w.writerow([
+                    r["hsn_display"], r["type"], r["uqc"], f"{r['total_qty']:g}",
+                    f"{r['taxable_amount']:.2f}", f"{r['cgst_amount']:.2f}",
+                    f"{r['sgst_amount']:.2f}", f"{r['igst_amount']:.2f}",
+                    f"{r['total_gst']:.2f}", f"{r['total_value']:.2f}",
+                ])
+            ht = hsn_data["totals"]
+            w.writerow([
+                "TOTAL", "", "", f"{ht['total_qty']:g}",
+                f"{ht['taxable_amount']:.2f}", f"{ht['cgst_amount']:.2f}",
+                f"{ht['sgst_amount']:.2f}", f"{ht['igst_amount']:.2f}",
+                f"{ht['total_gst']:.2f}", f"{ht['total_value']:.2f}",
+            ])
 
         return target
 

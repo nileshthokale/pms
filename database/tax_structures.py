@@ -557,3 +557,56 @@ def is_inter_state(
     if p_state and s_state:
         return p_state != s_state
     return False
+
+
+_HSN_SPACE_RE = re.compile(r"\s+")
+_HSN_VALID_RE = re.compile(r"^\d{4,8}$")
+
+
+def normalize_hsn_code(raw: object) -> str:
+    """Trim and strip whitespace from an HSN code; never guesses a value."""
+    if raw is None:
+        return ""
+    return _HSN_SPACE_RE.sub("", str(raw).strip())
+
+
+def validate_hsn_code(raw: object) -> str:
+    """Clean and validate an HSN code. Blank '' is explicitly allowed."""
+    cleaned = normalize_hsn_code(raw)
+    if not cleaned:
+        return ""
+    if not _HSN_VALID_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid HSN Code {raw!r}; enter 4 to 8 digits (e.g. 3004 or 30049099) or leave blank."
+        )
+    return cleaned
+
+
+def resolve_line_hsn_code(
+    cur,
+    item_id: int | None,
+    line_hsn: object = None,
+    *,
+    has_line_hsn: bool = False,
+    item_hsn_cache: dict[int, str] | None = None,
+) -> str:
+    """Resolve HSN code for a purchase/sale line: explicit line value or Item Master HSN.
+
+    Blank ``''`` is allowed and never guessed.
+    """
+    if has_line_hsn and line_hsn is not None:
+        return validate_hsn_code(line_hsn)
+    if not item_id:
+        return ""
+    iid = int(item_id)
+    if item_hsn_cache is not None and iid in item_hsn_cache:
+        return item_hsn_cache[iid]
+    row = cur.execute(
+        "SELECT COALESCE(hsn_code, '') AS hsn_code FROM items WHERE id = ?",
+        (iid,),
+    ).fetchone()
+    resolved = normalize_hsn_code(row["hsn_code"] if row else "")
+    if item_hsn_cache is not None:
+        item_hsn_cache[iid] = resolved
+    return resolved
+

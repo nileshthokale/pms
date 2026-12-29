@@ -418,6 +418,7 @@ def init_database():
                 category_id         INTEGER REFERENCES categories(id) ON DELETE SET NULL,
                 pack_size           TEXT    DEFAULT '',
                 tax_structure       TEXT    DEFAULT '',
+                hsn_code            TEXT    DEFAULT '',
                 legacy_tax_id       INTEGER DEFAULT NULL,
                 discount            REAL    DEFAULT 0.0,
                 mrp                 REAL    DEFAULT 0.0,
@@ -485,6 +486,7 @@ def init_database():
                 mrp                 REAL    DEFAULT 0.0,
                 discount            REAL    DEFAULT 0.0,
                 gst_percent         REAL    DEFAULT 0.0,
+                hsn_code            TEXT    DEFAULT '',
                 taxable_amount      REAL    DEFAULT NULL,
                 cgst_amount         REAL    DEFAULT NULL,
                 sgst_amount         REAL    DEFAULT NULL,
@@ -563,6 +565,7 @@ def init_database():
                 mrp                 REAL    DEFAULT 0.0,
                 sale_qty            REAL    DEFAULT 0.0,
                 discount_amount     REAL    DEFAULT 0.0,
+                hsn_code            TEXT    DEFAULT '',
                 gst_percent         REAL    DEFAULT NULL,
                 taxable_amount      REAL    DEFAULT NULL,
                 cgst_amount         REAL    DEFAULT NULL,
@@ -1168,9 +1171,11 @@ def init_database():
 
         # ── GST & Party GSTIN schema auto-upgrade (nullable REAL = GST not recorded) ──
         _gst_upgrade_specs: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+            ("items", (("hsn_code", "TEXT DEFAULT ''"),)),
             ("customers", (("gstin", "TEXT DEFAULT ''"),)),
             ("suppliers", (("gstin", "TEXT DEFAULT ''"),)),
             ("sales_invoice_items", (
+                ("hsn_code", "TEXT DEFAULT ''"),
                 ("gst_percent", "REAL DEFAULT NULL"),
                 ("taxable_amount", "REAL DEFAULT NULL"),
                 ("cgst_amount", "REAL DEFAULT NULL"),
@@ -1189,6 +1194,7 @@ def init_database():
                 ("credit_amount", "REAL DEFAULT NULL"),
             )),
             ("purchase_invoice_items", (
+                ("hsn_code", "TEXT DEFAULT ''"),
                 ("taxable_amount", "REAL DEFAULT NULL"),
                 ("cgst_amount", "REAL DEFAULT NULL"),
                 ("sgst_amount", "REAL DEFAULT NULL"),
@@ -1485,7 +1491,7 @@ def _migrate_items_name_unit_unique(conn: sqlite3.Connection) -> None:
 
     target_columns = (
         "id", "item_name", "unit_id", "company_id", "category_id", "pack_size",
-        "tax_structure", "legacy_tax_id", "discount", "mrp", "rate",
+        "tax_structure", "hsn_code", "legacy_tax_id", "discount", "mrp", "rate",
         "reorder_stock_level", "scheduled", "location", "pathy", "dpco",
     )
     existing = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
@@ -1512,6 +1518,7 @@ def _migrate_items_name_unit_unique(conn: sqlite3.Connection) -> None:
                 category_id         INTEGER REFERENCES categories(id) ON DELETE SET NULL,
                 pack_size           TEXT    DEFAULT '',
                 tax_structure       TEXT    DEFAULT '',
+                hsn_code            TEXT    DEFAULT '',
                 legacy_tax_id       INTEGER DEFAULT NULL,
                 discount            REAL    DEFAULT 0.0,
                 mrp                 REAL    DEFAULT 0.0,

@@ -67,6 +67,7 @@ from database.tax_structures import (
     compute_gst_split,
     extract_gstin_state_code,
     is_inter_state,
+    normalize_hsn_code,
     parse_gst_percent,
 )
 from database.draft_stock import reserved_quantity
@@ -2017,7 +2018,8 @@ class _BillItemRow:
                  scheduled: str = "", gst_percent: float = 0.0,
                  taxable_amount: float = 0.0, cgst_amount: float = 0.0,
                  sgst_amount: float = 0.0, igst_amount: float = 0.0,
-                 gst_amount: float = 0.0, tax_missing: bool = False):
+                 gst_amount: float = 0.0, tax_missing: bool = False,
+                 hsn_code: str = ""):
         self.item_id = item_id
         self.item_name = item_name
         self.scheduled = scheduled
@@ -2039,6 +2041,7 @@ class _BillItemRow:
         self.igst_amount = float(igst_amount or 0.0)
         self.gst_amount = float(gst_amount or 0.0)
         self.tax_missing = bool(tax_missing)
+        self.hsn_code = normalize_hsn_code(hsn_code)
 
     def to_dict(self) -> dict:
         return {
@@ -2054,6 +2057,7 @@ class _BillItemRow:
             "amount": self.amount,
             "net_rate": self.net_rate,
             "purchase_rate": self.purchase_rate,
+            "hsn_code": self.hsn_code,
             "gst_percent": self.gst_percent,
             "taxable_amount": self.taxable_amount,
             "cgst_amount": self.cgst_amount,
@@ -3444,6 +3448,7 @@ class _ItemEntryBar(QWidget):
             "item_id": item_id,
             "item_name": item.get("item_name") or self.item_combo.currentText().split("(")[0].strip(),
             "scheduled": item.get("scheduled", ""),
+            "hsn_code": normalize_hsn_code(item.get("hsn_code", "")),
             "tax_structure": tax_structure,
             "legacy_tax_id": legacy_tax_id,
             "gst_percent": float(parsed_gst) if parsed_gst is not None else 0.0,
@@ -5375,6 +5380,8 @@ class _SalePanel(QWidget):
             existing.amount = _round2(combined_gross - existing.discount_amount)
             existing.gst_percent = float(data.get("gst_percent", existing.gst_percent) or 0.0)
             existing.tax_missing = bool(data.get("tax_missing", existing.tax_missing))
+            if data.get("hsn_code"):
+                existing.hsn_code = normalize_hsn_code(data.get("hsn_code"))
             if not getattr(existing, "net_rate", 0.0) and not getattr(existing, "purchase_rate", 0.0):
                 existing.net_rate = net_rate
                 existing.purchase_rate = purchase_rate
@@ -5389,6 +5396,7 @@ class _SalePanel(QWidget):
                 scheduled=data.get("scheduled", ""),
                 gst_percent=float(data.get("gst_percent", 0.0) or 0.0),
                 tax_missing=bool(data.get("tax_missing", False)),
+                hsn_code=data.get("hsn_code", ""),
             )
             self._item_rows.append(row)
         self._refresh_table()
@@ -6422,6 +6430,8 @@ class _SalePanel(QWidget):
             else:
                 eff_pct = float(stored_pct or 0.0)
 
+            stored_hsn = normalize_hsn_code(it.get("hsn_code", ""))
+            eff_hsn = stored_hsn or normalize_hsn_code(item_info.get("hsn_code", ""))
             row = _BillItemRow(
                 item_id=item_id,
                 item_name=it.get("item_name", ""),
@@ -6439,6 +6449,7 @@ class _SalePanel(QWidget):
                 scheduled=item_info.get("scheduled", ""),
                 gst_percent=eff_pct,
                 tax_missing=master_missing,
+                hsn_code=eff_hsn,
             )
             self._item_rows.append(row)
             self._original_batch_qty[row.stock_batch_id] = (
@@ -6963,6 +6974,7 @@ class _SalePanel(QWidget):
                     "purchase_rate": getattr(r, "purchase_rate", 0.0),
                     "scheduled": getattr(r, "scheduled", ""),
                     "gst_percent": getattr(r, "gst_percent", 0.0),
+                    "hsn_code": getattr(r, "hsn_code", ""),
                     "taxable_amount": getattr(r, "taxable_amount", 0.0),
                     "cgst_amount": getattr(r, "cgst_amount", 0.0),
                     "sgst_amount": getattr(r, "sgst_amount", 0.0),
@@ -7079,6 +7091,7 @@ class _SalePanel(QWidget):
                 purchase_rate=float(row.get("purchase_rate") or 0.0),
                 scheduled=row.get("scheduled", ""),
                 gst_percent=float(row.get("gst_percent") or 0.0),
+                hsn_code=row.get("hsn_code", ""),
                 taxable_amount=float(row.get("taxable_amount") or 0.0),
                 cgst_amount=float(row.get("cgst_amount") or 0.0),
                 sgst_amount=float(row.get("sgst_amount") or 0.0),

@@ -17,7 +17,9 @@ from database.tax_structures import (
     compute_gst_split,
     extract_gstin_state_code,
     is_inter_state,
+    normalize_hsn_code,
     parse_gst_percent,
+    validate_hsn_code,
 )
 
 
@@ -387,11 +389,19 @@ def _prepare_sale_items_and_gst(
         if not i_id:
             raise ValueError("Please select a medicine name before saving.")
         row_check = cur.execute(
-            "SELECT id, item_name, tax_structure, legacy_tax_id FROM items WHERE id = ?",
+            "SELECT id, item_name, tax_structure, legacy_tax_id, COALESCE(hsn_code, '') AS hsn_code "
+            "FROM items WHERE id = ?",
             (i_id,),
         ).fetchone()
         if not row_check or not (row_check["item_name"] or "").strip():
             raise ValueError("Please select a medicine name before saving.")
+
+        has_line_hsn = "hsn_code" in itm and itm.get("hsn_code") is not None
+        l_hsn = (
+            validate_hsn_code(itm["hsn_code"])
+            if has_line_hsn
+            else normalize_hsn_code(row_check["hsn_code"])
+        )
 
         gst_pct = _resolve_item_gst_percent(itm.get("gst_percent"), row_check)
         amt = float(itm.get("amount") or 0.0)
@@ -421,6 +431,7 @@ def _prepare_sale_items_and_gst(
             l_igst = split["igst_amount"]
 
         enriched = dict(itm)
+        enriched["hsn_code"] = l_hsn
         enriched["gst_percent"] = float(gst_pct)
         enriched["taxable_amount"] = l_taxable
         enriched["cgst_amount"] = l_cgst
@@ -970,9 +981,9 @@ class SalesDAO:
                         sales_invoice_id, item_id, stock_batch_id,
                         pack_size, location, batch_no, expiry,
                         mrp, sale_qty, discount_amount, amount,
-                        gst_percent, taxable_amount, cgst_amount,
+                        hsn_code, gst_percent, taxable_amount, cgst_amount,
                         sgst_amount, igst_amount
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item["stock_batch_id"],
@@ -980,6 +991,7 @@ class SalesDAO:
                         item["batch_no"], item.get("expiry", ""),
                         item["mrp"], item["sale_qty"],
                         item.get("discount_amount", 0.0), item["amount"],
+                        item.get("hsn_code", ""),
                         item["gst_percent"], item["taxable_amount"],
                         item["cgst_amount"], item["sgst_amount"],
                         item["igst_amount"],
@@ -1238,9 +1250,9 @@ class SalesDAO:
                         sales_invoice_id, item_id, stock_batch_id,
                         pack_size, location, batch_no, expiry,
                         mrp, sale_qty, discount_amount, amount,
-                        gst_percent, taxable_amount, cgst_amount,
+                        hsn_code, gst_percent, taxable_amount, cgst_amount,
                         sgst_amount, igst_amount
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         invoice_id, item["item_id"], item["stock_batch_id"],
@@ -1248,6 +1260,7 @@ class SalesDAO:
                         item["batch_no"], item.get("expiry", ""),
                         item["mrp"], item["sale_qty"],
                         item.get("discount_amount", 0.0), item["amount"],
+                        item.get("hsn_code", ""),
                         item["gst_percent"], item["taxable_amount"],
                         item["cgst_amount"], item["sgst_amount"],
                         item["igst_amount"],

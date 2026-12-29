@@ -446,6 +446,29 @@ class GSTReportPage(QWidget):
         n_vl.addWidget(self._notes_table, 1)
         self._tabs.addTab(tab_notes, "Credit / Debit Notes")
 
+        # Tab 4: HSN Summary
+        tab_hsn = QWidget()
+        hsn_vl = QVBoxLayout(tab_hsn)
+        hsn_vl.setContentsMargins(8, 8, 8, 8)
+        hsn_vl.setSpacing(6)
+
+        hsn_hdr = QHBoxLayout()
+        self._hsn_section_lbl = QLabel("HSN-wise GST Summary (Sales & Purchase)")
+        hsn_hdr.addWidget(self._hsn_section_lbl)
+        hsn_hdr.addStretch()
+        self._hsn_summary_lbl = QLabel("")
+        hsn_hdr.addWidget(self._hsn_summary_lbl)
+        hsn_vl.addLayout(hsn_hdr)
+
+        self._hsn_columns = [
+            "HSN Code", "Type", "UQC", "Total Qty",
+            "Taxable Amt", "CGST Amt", "SGST Amt", "IGST Amt",
+            "Total GST", "Total Value",
+        ]
+        self._hsn_table = self._make_table(self._hsn_columns, stretch_col=0)
+        hsn_vl.addWidget(self._hsn_table, 1)
+        self._tabs.addTab(tab_hsn, "HSN Summary")
+
         root.addWidget(self._tabs, 1)
 
         # ── Net GST Payable + Purchase Summary footer ────────────
@@ -676,11 +699,16 @@ class GSTReportPage(QWidget):
             self._pur_section_lbl, self._sal_section_lbl,
             self._rate_pur_lbl, self._rate_sal_lbl, self._rate_net_lbl,
             self._b2b_title_lbl, self._b2b_party_lbl, self._b2c_title_lbl,
-            self._notes_section_lbl,
+            self._notes_section_lbl, self._hsn_section_lbl,
         ):
             lbl.setStyleSheet(section_css)
 
-        for lbl in (self._pur_subtotal_lbl, self._sal_subtotal_lbl, self._notes_summary_lbl):
+        for lbl in (
+            self._pur_subtotal_lbl,
+            self._sal_subtotal_lbl,
+            self._notes_summary_lbl,
+            self._hsn_summary_lbl,
+        ):
             lbl.setStyleSheet(subtot_css)
 
         self._gstr1_notice_lbl.setStyleSheet(
@@ -693,7 +721,7 @@ class GSTReportPage(QWidget):
             self._table, self._sales_table, self._rate_table,
             self._sales_rate_table, self._combined_rate_table,
             self._gstr1_b2b_table, self._gstr1_b2b_party_table,
-            self._gstr1_b2c_table, self._notes_table,
+            self._gstr1_b2c_table, self._notes_table, self._hsn_table,
         ):
             tbl.horizontalHeader().setStyleSheet(hdr_css)
             tbl.setStyleSheet(tbl_css)
@@ -1020,6 +1048,35 @@ class GSTReportPage(QWidget):
         self._notes_summary_lbl.setText(
             f"Credit Notes (Output Reversal): {cns['total_notes']} (GST {cns['total_gst']:,.2f}) | "
             f"Debit Notes (Input Reversal): {dns['total_notes']} (GST {dns['total_gst']:,.2f})"
+        )
+
+        # 5b. HSN Summary
+        hsn = report.get("hsn_summary") or GSTReportDAO.build_hsn_summary(
+            purchase_rows=pur["rows"],
+            sales_rows=sal["rows"],
+            credit_note_rows=cn["rows"],
+            debit_note_rows=dn["rows"],
+        )
+        hsn_rows = [
+            (
+                r["hsn_display"],
+                r["type"],
+                r["uqc"],
+                f"{r['total_qty']:g}",
+                f"{r['taxable_amount']:,.2f}",
+                f"{r['cgst_amount']:,.2f}" + ("*" if r.get("has_unrecorded_split") else ""),
+                f"{r['sgst_amount']:,.2f}" + ("*" if r.get("has_unrecorded_split") else ""),
+                f"{r['igst_amount']:,.2f}" + ("*" if r.get("has_unrecorded_split") else ""),
+                f"{r['total_gst']:,.2f}",
+                f"{r['total_value']:,.2f}",
+            )
+            for r in hsn["rows"]
+        ]
+        self._populate_table(self._hsn_table, hsn_rows, right_from_col=3)
+        ht = hsn["totals"]
+        self._hsn_summary_lbl.setText(
+            f"Groups: {len(hsn['rows'])} | Qty: {ht['total_qty']:g} | "
+            f"Taxable: {ht['taxable_amount']:,.2f} | Total GST: {ht['total_gst']:,.2f}"
         )
 
         # 6. Net Payable & Purchase Summary Bars
