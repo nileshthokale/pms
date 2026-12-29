@@ -112,6 +112,93 @@ def pack_factor(pack_size) -> float:
     return 1.0
 
 
+def _round2_rate(val: float) -> float:
+    """Round a rate to 2 decimal places using ROUND_HALF_UP."""
+    return float(Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _blend_batch_net_rate(
+    old_stock_qty: float,
+    old_net_rate: float,
+    old_pack_size,
+    incoming_qty: float,
+    incoming_net_rate: float,
+    incoming_pack_size,
+) -> float:
+    """Compute quantity-weighted average net_rate for a stock batch.
+
+    Both ``old_stock_qty`` and ``incoming_qty`` MUST be in loose units
+    (matching ``stock_batches.stock_qty``). Rates are stored per pack, so
+    when pack sizes match this reduces directly to:
+        (old_stock_qty * old_net_rate + incoming_qty * incoming_net_rate)
+        / (old_stock_qty + incoming_qty)
+    When pack sizes differ, each layer is converted via ``pack_factor`` to
+    loose-unit cost and expressed in ``old_pack_size`` (the batch's unit).
+    """
+    old_qty = float(old_stock_qty or 0.0)
+    in_qty = float(incoming_qty or 0.0)
+    old_rate = float(old_net_rate or 0.0)
+    in_rate = float(incoming_net_rate or 0.0)
+    old_factor = pack_factor(old_pack_size)
+    in_factor = pack_factor(incoming_pack_size)
+
+    if in_qty <= 0.0:
+        return _round2_rate(old_rate) if old_qty > 0.0 else _round2_rate(in_rate)
+    if old_qty <= 0.0:
+        if in_factor == old_factor:
+            return _round2_rate(in_rate)
+        return _round2_rate((in_rate / in_factor) * old_factor)
+
+    total_qty = old_qty + in_qty
+    if total_qty <= 0.0:
+        return _round2_rate(in_rate)
+
+    if in_factor == old_factor:
+        blended = (old_qty * old_rate + in_qty * in_rate) / total_qty
+    else:
+        old_cost = old_qty * (old_rate / old_factor)
+        in_cost = in_qty * (in_rate / in_factor)
+        blended = ((old_cost + in_cost) / total_qty) * old_factor
+    return _round2_rate(max(0.0, blended))
+
+
+def _unblend_batch_net_rate(
+    current_stock_qty: float,
+    current_net_rate: float,
+    batch_pack_size,
+    removed_qty: float,
+    removed_net_rate: float,
+    removed_pack_size,
+) -> tuple[float, float]:
+    """Reverse one purchase line's qty and net_rate from a stock batch safely.
+
+    Returns ``(remaining_stock_qty, remaining_net_rate)`` clamped to
+    non-negative values, avoiding divide-by-zero and inflation on zero-rate
+    legacy rows.
+    """
+    cur_qty = float(current_stock_qty or 0.0)
+    cur_rate = float(current_net_rate or 0.0)
+    rem_in_qty = float(removed_qty or 0.0)
+    rem_in_rate = float(removed_net_rate or 0.0)
+    batch_factor = pack_factor(batch_pack_size)
+    rem_factor = pack_factor(removed_pack_size)
+
+    remaining_qty = max(cur_qty - rem_in_qty, 0.0)
+    if remaining_qty <= 0.0 or rem_in_qty <= 0.0 or rem_in_rate <= 0.0 or cur_rate <= 0.0:
+        return (remaining_qty, cur_rate)
+
+    if rem_factor == batch_factor:
+        remaining_cost = cur_qty * cur_rate - rem_in_qty * rem_in_rate
+        remaining_rate = remaining_cost / remaining_qty
+    else:
+        remaining_cost = (
+            cur_qty * (cur_rate / batch_factor) - rem_in_qty * (rem_in_rate / rem_factor)
+        )
+        remaining_rate = (remaining_cost / remaining_qty) * batch_factor
+
+    return (remaining_qty, _round2_rate(max(0.0, remaining_rate)))
+
+
 class PurchaseDAO:
     """Data access for purchase invoices, invoice items, and stock batches."""
 
@@ -396,7 +483,8 @@ class PurchaseDAO:
                 # Stock batch: find existing or create new
                 cur.execute(
                     """
-                    SELECT id, stock_qty FROM stock_batches
+                    SELECT id, stock_qty, net_rate, purchase_rate, pack_size
+                    FROM stock_batches
                     WHERE item_id = ? AND batch_no = ?
                     """,
                     (item["item_id"], item["batch_no"]),
@@ -406,9 +494,20 @@ class PurchaseDAO:
                 qty_to_add = (item["pay_qty"] + item["free_qty"]) * pack_factor(
                     item.get("pack_size", ""))
                 if batch:
+                    old_net = float(batch["net_rate"] or 0.0)
+                    if old_net <= 0.0:
+                        old_net = float(batch["purchase_rate"] or 0.0)
+                    new_net_rate = _blend_batch_net_rate(
+                        old_stock_qty=batch["stock_qty"],
+                        old_net_rate=old_net,
+                        old_pack_size=batch["pack_size"],
+                        incoming_qty=qty_to_add,
+                        incoming_net_rate=item["net_rate"],
+                        incoming_pack_size=item.get("pack_size", ""),
+                    )
                     cur.execute(
-                        "UPDATE stock_batches SET stock_qty = stock_qty + ? WHERE id = ?",
-                        (qty_to_add, batch["id"]),
+                        "UPDATE stock_batches SET stock_qty = stock_qty + ?, net_rate = ? WHERE id = ?",
+                        (qty_to_add, new_net_rate, batch["id"]),
                     )
                 else:
                     cur.execute(
@@ -482,23 +581,54 @@ class PurchaseDAO:
                     settlement_date=voucher_date, settlement_time=voucher_time
                 )
 
-            # Reverse old stock (pay/free are packs; stock is loose units;
-            # the line's own pack_size is authoritative for the reversal).
+            # Reverse old stock & net_rate contribution (pay/free are packs;
+            # stock is loose units; the line's own pack_size is authoritative).
             cur.execute(
-                "SELECT item_id, batch_no, pay_qty, free_qty, pack_size FROM purchase_invoice_items WHERE purchase_invoice_id = ?",
+                """
+                SELECT item_id, batch_no, pay_qty, free_qty, pack_size,
+                       net_rate, purchase_rate
+                FROM purchase_invoice_items
+                WHERE purchase_invoice_id = ?
+                """,
                 (invoice_id,),
             )
             for old in cur.fetchall():
                 qty_to_sub = (old["pay_qty"] + old["free_qty"]) * pack_factor(
                     old["pack_size"])
-                cur.execute(
+                batch = cur.execute(
                     """
-                    UPDATE stock_batches
-                    SET stock_qty = MAX(stock_qty - ?, 0)
+                    SELECT id, stock_qty, net_rate, purchase_rate, pack_size
+                    FROM stock_batches
                     WHERE item_id = ? AND batch_no = ?
                     """,
-                    (qty_to_sub, old["item_id"], old["batch_no"]),
+                    (old["item_id"], old["batch_no"]),
+                ).fetchone()
+                if batch is None:
+                    continue
+                old_line_net = float(old["net_rate"] or 0.0)
+                if old_line_net <= 0.0:
+                    old_line_net = float(old["purchase_rate"] or 0.0)
+                cur_batch_net = float(batch["net_rate"] or 0.0)
+                if cur_batch_net <= 0.0:
+                    cur_batch_net = float(batch["purchase_rate"] or 0.0)
+                rem_qty, rem_net_rate = _unblend_batch_net_rate(
+                    current_stock_qty=batch["stock_qty"],
+                    current_net_rate=cur_batch_net,
+                    batch_pack_size=batch["pack_size"],
+                    removed_qty=qty_to_sub,
+                    removed_net_rate=old_line_net,
+                    removed_pack_size=old["pack_size"],
                 )
+                if rem_qty > 0.0 and old_line_net > 0.0:
+                    cur.execute(
+                        "UPDATE stock_batches SET stock_qty = ?, net_rate = ? WHERE id = ?",
+                        (rem_qty, rem_net_rate, batch["id"]),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE stock_batches SET stock_qty = ? WHERE id = ?",
+                        (rem_qty, batch["id"]),
+                    )
 
             # Delete old items
             cur.execute(
@@ -629,7 +759,8 @@ class PurchaseDAO:
 
                 cur.execute(
                     """
-                    SELECT id, stock_qty FROM stock_batches
+                    SELECT id, stock_qty, net_rate, purchase_rate, pack_size
+                    FROM stock_batches
                     WHERE item_id = ? AND batch_no = ?
                     """,
                     (item["item_id"], item["batch_no"]),
@@ -639,9 +770,20 @@ class PurchaseDAO:
                 qty_to_add = (item["pay_qty"] + item["free_qty"]) * pack_factor(
                     item.get("pack_size", ""))
                 if batch:
+                    old_net = float(batch["net_rate"] or 0.0)
+                    if old_net <= 0.0:
+                        old_net = float(batch["purchase_rate"] or 0.0)
+                    new_net_rate = _blend_batch_net_rate(
+                        old_stock_qty=batch["stock_qty"],
+                        old_net_rate=old_net,
+                        old_pack_size=batch["pack_size"],
+                        incoming_qty=qty_to_add,
+                        incoming_net_rate=item["net_rate"],
+                        incoming_pack_size=item.get("pack_size", ""),
+                    )
                     cur.execute(
-                        "UPDATE stock_batches SET stock_qty = stock_qty + ? WHERE id = ?",
-                        (qty_to_add, batch["id"]),
+                        "UPDATE stock_batches SET stock_qty = stock_qty + ?, net_rate = ? WHERE id = ?",
+                        (qty_to_add, new_net_rate, batch["id"]),
                     )
                 else:
                     cur.execute(
@@ -716,16 +858,25 @@ class PurchaseDAO:
             from database.debit_note_dao import DebitNoteDAO
             DebitNoteDAO.reverse_settlements_for_invoice(invoice_id, cur=cur)
 
-            # Reverse stock (pay/free are packs; stock is loose units).
+            # Reverse stock & net_rate contribution (pay/free are packs; stock is loose units).
             cur.execute(
-                "SELECT item_id, batch_no, pay_qty, free_qty, pack_size FROM purchase_invoice_items WHERE purchase_invoice_id = ?",
+                """
+                SELECT item_id, batch_no, pay_qty, free_qty, pack_size,
+                       net_rate, purchase_rate
+                FROM purchase_invoice_items
+                WHERE purchase_invoice_id = ?
+                """,
                 (invoice_id,),
             )
             for old in cur.fetchall():
                 qty_to_sub = (old["pay_qty"] + old["free_qty"]) * pack_factor(
                     old["pack_size"])
                 batch = cur.execute(
-                    "SELECT id, stock_qty FROM stock_batches WHERE item_id = ? AND batch_no = ?",
+                    """
+                    SELECT id, stock_qty, net_rate, purchase_rate, pack_size
+                    FROM stock_batches
+                    WHERE item_id = ? AND batch_no = ?
+                    """,
                     (old["item_id"], old["batch_no"]),
                 ).fetchone()
                 if batch is None:
@@ -738,14 +889,38 @@ class PurchaseDAO:
                         f"Cannot reverse purchase {invoice_id}: batch "
                         f"{old['batch_no']} has insufficient stock for exact reversal."
                     )
-                cur.execute(
-                    """
-                    UPDATE stock_batches
-                    SET stock_qty = stock_qty - ?
-                    WHERE item_id = ? AND batch_no = ?
-                    """,
-                    (qty_to_sub, old["item_id"], old["batch_no"]),
+                old_line_net = float(old["net_rate"] or 0.0)
+                if old_line_net <= 0.0:
+                    old_line_net = float(old["purchase_rate"] or 0.0)
+                cur_batch_net = float(batch["net_rate"] or 0.0)
+                if cur_batch_net <= 0.0:
+                    cur_batch_net = float(batch["purchase_rate"] or 0.0)
+                rem_qty, rem_net_rate = _unblend_batch_net_rate(
+                    current_stock_qty=batch["stock_qty"],
+                    current_net_rate=cur_batch_net,
+                    batch_pack_size=batch["pack_size"],
+                    removed_qty=qty_to_sub,
+                    removed_net_rate=old_line_net,
+                    removed_pack_size=old["pack_size"],
                 )
+                if rem_qty > 0.0 and old_line_net > 0.0:
+                    cur.execute(
+                        """
+                        UPDATE stock_batches
+                        SET stock_qty = ?, net_rate = ?
+                        WHERE id = ?
+                        """,
+                        (rem_qty, rem_net_rate, batch["id"]),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE stock_batches
+                        SET stock_qty = ?
+                        WHERE id = ?
+                        """,
+                        (rem_qty, batch["id"]),
+                    )
 
             # Delete items (CASCADE should handle, but explicit is safer)
             cur.execute(
