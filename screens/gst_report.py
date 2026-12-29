@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDateEdit,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -21,7 +22,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from database import auth
 from database.financial_year import active_date_range
+from database.gst_period_lock import (
+    STATUS_FILED,
+    get_period_status,
+    mark_period_filed,
+    unfile_period,
+)
 from database.gst_report_dao import GSTReportDAO
 from ui.components import ReportFilterSearchCombo
 from ui.theme import (
@@ -47,6 +55,82 @@ def _format_rate(rate: object) -> str:
     except (TypeError, ValueError):
         return "0"
     return f"{val:g}"
+
+
+class UnfileReasonDialog(QDialog):
+    """Modal prompt requiring a non-empty reason to unfile a GST period."""
+
+    def __init__(self, period_ym: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Unfile GST Period {period_ym}")
+        self.setModal(True)
+        self.setMinimumWidth(420)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        info_lbl = QLabel(
+            f"Re-opening GST period {period_ym} unlocks editing/deleting of "
+            "records in that month. This action will be recorded in the "
+            "immutable audit log."
+        )
+        info_lbl.setWordWrap(True)
+        root.addWidget(info_lbl)
+
+        prompt_lbl = QLabel("Reason for unfiling (mandatory):")
+        prompt_lbl.setStyleSheet("font-weight: bold;")
+        root.addWidget(prompt_lbl)
+
+        self.reason_edit = QLineEdit()
+        self.reason_edit.setPlaceholderText("Enter reason for unfiling (required)...")
+        self.reason_edit.returnPressed.connect(self._on_confirm)
+        root.addWidget(self.reason_edit)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch()
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.cancel_btn)
+
+        self.confirm_btn = QPushButton("Confirm Unfile")
+        self.confirm_btn.clicked.connect(self._on_confirm)
+        btn_row.addWidget(self.confirm_btn)
+
+        root.addLayout(btn_row)
+        p = palette()
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {p['bg']}; color: {p['text']}; font-family: {FONT_FAMILY}; }}"
+            f"QLabel {{ color: {p['text']}; background: transparent; font-size: {TYPE_FORM_LABEL}px; }}"
+            f"QLineEdit {{ background-color: {p['bg']}; color: {p['text']};"
+            f"  border: 1px solid {p['border']}; border-radius: 2px; padding: 5px 8px;"
+            f"  font-size: {TYPE_INPUT}px; }}"
+        )
+        self.cancel_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {p['border']}; color: {p['text']};"
+            f"  border: none; border-radius: 2px; padding: 6px 14px; font-weight: bold; }}"
+        )
+        self.confirm_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {p.get('danger', p['warning'])}; color: white;"
+            f"  border: none; border-radius: 2px; padding: 6px 14px; font-weight: bold; }}"
+        )
+        self.reason_edit.setFocus()
+
+    def _on_confirm(self) -> None:
+        if not self.reason_edit.text().strip():
+            QMessageBox.warning(
+                self,
+                "Unfile Reason Required",
+                "Please enter a non-empty reason before unfiling this GST period.",
+            )
+            self.reason_edit.setFocus()
+            return
+        self.accept()
+
+    def reason(self) -> str:
+        return self.reason_edit.text().strip()
 
 
 class GSTReportPage(QWidget):
@@ -109,6 +193,37 @@ class GSTReportPage(QWidget):
 
         nl.addStretch()
         root.addWidget(self._notice_bar)
+
+        # ── GST Filed Period Lock control bar ────────────────────
+        self._period_lock_bar = QWidget()
+        pl = QHBoxLayout(self._period_lock_bar)
+        pl.setContentsMargins(16, 4, 16, 4)
+        pl.setSpacing(10)
+
+        self._period_lbl = QLabel("Filed Period Lock:")
+        pl.addWidget(self._period_lbl)
+
+        self.period_month_edit = QDateEdit()
+        self.period_month_edit.setCalendarPopup(True)
+        self.period_month_edit.setDisplayFormat("yyyy-MM")
+        self.period_month_edit.setDate(QDate.currentDate())
+        self.period_month_edit.setFixedWidth(96)
+        self.period_month_edit.dateChanged.connect(lambda _d: self._refresh_period_status())
+        pl.addWidget(self.period_month_edit)
+
+        self.period_status_badge = QLabel("OPEN")
+        pl.addWidget(self.period_status_badge)
+
+        self.mark_filed_btn = QPushButton("Mark Filed")
+        self.mark_filed_btn.clicked.connect(self._on_mark_period_filed)
+        pl.addWidget(self.mark_filed_btn)
+
+        self.unfile_period_btn = QPushButton("Unfile")
+        self.unfile_period_btn.clicked.connect(self._on_unfile_period)
+        pl.addWidget(self.unfile_period_btn)
+
+        pl.addStretch()
+        root.addWidget(self._period_lock_bar)
 
         # ── Filter area ──────────────────────────────────────────
         self._filters_panel = QWidget()
@@ -519,6 +634,7 @@ class GSTReportPage(QWidget):
 
         self.refresh_theme()
         self._load_filter_options()
+        self._refresh_period_status()
         self._on_generate()
 
     # ------------------------------------------------------------------
@@ -573,6 +689,13 @@ class GSTReportPage(QWidget):
         )
         self._unsplit_notice_lbl.setStyleSheet(
             f"color: {text_dim}; font-size: {TYPE_HINT}px; font-weight: normal;"
+            f"background: transparent; font-family: {FONT_FAMILY};"
+        )
+        self._period_lock_bar.setStyleSheet(
+            f"background-color: {surface}; border-bottom: 1px solid {border};"
+        )
+        self._period_lbl.setStyleSheet(
+            f"color: {text}; font-size: {TYPE_FORM_LABEL}px; font-weight: bold;"
             f"background: transparent; font-family: {FONT_FAMILY};"
         )
         self._filters_panel.setStyleSheet(
@@ -665,6 +788,7 @@ class GSTReportPage(QWidget):
         self.to_check.setStyleSheet(check_css)
         self.from_edit.setStyleSheet(date_css)
         self.to_edit.setStyleSheet(date_css)
+        self.period_month_edit.setStyleSheet(date_css)
         for lbl in (
             self._lbl_supplier, self._lbl_customer, self._lbl_company,
             self._lbl_item, self._lbl_gst, self._lbl_invoice, self._lbl_voucher,
@@ -686,6 +810,18 @@ class GSTReportPage(QWidget):
         self.export_csv_btn.setStyleSheet(btn_secondary)
         self.refresh_btn.setStyleSheet(btn_secondary)
         self.clear_btn.setStyleSheet(btn_secondary)
+        self.mark_filed_btn.setStyleSheet(btn_primary)
+        self.unfile_period_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {p.get('danger', warning)}; color: white;"
+            f"  border: none; border-radius: 2px; padding: 5px 14px;"
+            f"  font-weight: bold; font-size: {TYPE_BUTTON}px; font-family: {FONT_FAMILY}; }}"
+            f"QPushButton:disabled {{ background-color: {border}; color: {text_dim}; }}"
+        )
+        self._style_period_badge(
+            is_filed=(
+                get_period_status(self._selected_period_ym()).get("status") == STATUS_FILED
+            )
+        )
 
         self._tabs.setStyleSheet(
             f"QTabWidget::pane {{ border: 1px solid {border}; background: {bg}; }}"
@@ -1165,8 +1301,134 @@ class GSTReportPage(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Export Error", f"Failed to export CSV:\n{e}")
 
+    # ------------------------------------------------------------------
+    def _selected_period_ym(self) -> str:
+        return self.period_month_edit.date().toString("yyyy-MM")
+
+    def set_period_month(self, period_ym: str) -> None:
+        qdate = QDate.fromString(f"{period_ym}-01", "yyyy-MM-dd")
+        if qdate.isValid():
+            self.period_month_edit.setDate(qdate)
+        self._refresh_period_status()
+
+    def _style_period_badge(self, *, is_filed: bool) -> None:
+        p = palette()
+        border = p["border"]
+        if is_filed:
+            fg = p.get("warning", "#b45309")
+            bg = p["surface_alt"]
+        else:
+            fg = p.get("accent", p["text"])
+            bg = p["bg"]
+        self.period_status_badge.setStyleSheet(
+            f"color: {fg}; background-color: {bg}; border: 1px solid {border};"
+            f"border-radius: 3px; padding: 2px 10px;"
+            f"font-size: {TYPE_HINT}px; font-weight: bold; font-family: {FONT_FAMILY};"
+        )
+
+    def _refresh_period_status(self) -> None:
+        ym = self._selected_period_ym()
+        status_info = get_period_status(ym)
+        is_filed = str(status_info.get("status") or "").upper() == STATUS_FILED
+        if is_filed:
+            filed_at = str(status_info.get("filed_at") or "").strip()
+            filed_date = filed_at[:10] if filed_at else ""
+            filed_by = str(status_info.get("filed_by") or "").strip() or auth.ROLE_ADMIN
+            if filed_date:
+                badge_text = f"FILED ({filed_date}, {filed_by})"
+            else:
+                badge_text = f"FILED ({filed_by})"
+        else:
+            badge_text = "OPEN"
+        self.period_status_badge.setText(badge_text)
+        self._style_period_badge(is_filed=is_filed)
+
+        is_admin = auth.session.is_admin()
+        self.mark_filed_btn.setVisible(is_admin)
+        self.unfile_period_btn.setVisible(is_admin)
+        self.mark_filed_btn.setEnabled(is_admin and not is_filed)
+        self.unfile_period_btn.setEnabled(is_admin and is_filed)
+
+    def refresh_permissions(self) -> None:
+        self._refresh_period_status()
+
+    def _on_mark_period_filed(self) -> None:
+        if not auth.session.is_admin():
+            QMessageBox.warning(
+                self,
+                "Permission denied",
+                "Owner (ADMIN) permission required to mark a GST period as Filed.",
+            )
+            return
+        ym = self._selected_period_ym()
+        reply = QMessageBox.question(
+            self,
+            "Mark GST Period Filed",
+            f"Mark GST period {ym} as Filed?\n\n"
+            "Bills, purchases, and notes in this month will be locked against "
+            "edit, delete, and backdated entry. Future adjustments must be "
+            "recorded via Credit/Debit Note in the current open month.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            mark_period_filed(ym, actor=auth.session.user)
+            self._refresh_period_status()
+            QMessageBox.information(
+                self,
+                "GST Period Filed",
+                f"GST period {ym} is now marked Filed and locked.",
+            )
+        except auth.PermissionDenied as exc:
+            QMessageBox.warning(self, "Permission denied", str(exc))
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Error", f"Failed to mark period {ym} as Filed:\n{exc}"
+            )
+
+    def _on_unfile_period(self) -> None:
+        if not auth.session.is_admin():
+            QMessageBox.warning(
+                self,
+                "Permission denied",
+                "Owner (ADMIN) permission required to unfile a GST period.",
+            )
+            return
+        ym = self._selected_period_ym()
+        dlg = UnfileReasonDialog(ym, parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        reason = dlg.reason()
+        if not reason:
+            QMessageBox.warning(
+                self,
+                "Unfile Reason Required",
+                "Please enter a non-empty reason before unfiling this GST period.",
+            )
+            return
+        try:
+            unfile_period(ym, reason=reason, actor=auth.session.user)
+            self._refresh_period_status()
+            QMessageBox.information(
+                self,
+                "GST Period Unfiled",
+                f"GST period {ym} has been re-opened and logged in the audit log.",
+            )
+        except auth.PermissionDenied as exc:
+            QMessageBox.warning(self, "Permission denied", str(exc))
+        except ValueError as exc:
+            QMessageBox.warning(self, "Validation", str(exc))
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Error", f"Failed to unfile period {ym}:\n{exc}"
+            )
+
+    # ------------------------------------------------------------------
     def _on_refresh(self):
         self._load_filter_options()
+        self._refresh_period_status()
         self._on_generate()
 
     def _on_clear(self):

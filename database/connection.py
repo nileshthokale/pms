@@ -383,6 +383,26 @@ def init_database():
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS gst_filed_periods (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                period_ym     TEXT    NOT NULL UNIQUE,
+                status        TEXT    NOT NULL DEFAULT 'UNFILED'
+                              CHECK(status IN ('FILED', 'UNFILED')),
+                filed_by      TEXT    NOT NULL DEFAULT '',
+                filed_at      TEXT    NOT NULL DEFAULT '',
+                unfiled_by    TEXT    NOT NULL DEFAULT '',
+                unfiled_at    TEXT    NOT NULL DEFAULT '',
+                unfile_reason TEXT    NOT NULL DEFAULT '',
+                notes         TEXT    NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_gst_filed_periods_status "
+            "ON gst_filed_periods(status)"
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS suppliers (
                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
                 supplier_name    TEXT    NOT NULL UNIQUE,

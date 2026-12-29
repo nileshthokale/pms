@@ -57,6 +57,7 @@ EXPECTED_TABLES = [
     "doctors",
     "drugs",
     "financial_years",
+    "gst_filed_periods",
     "gst_mode_logs",
     "item_ingredients",
     "item_opening_balances",
@@ -84,6 +85,7 @@ _COMPAT_OPTIONAL_TABLES = frozenset({
     "app_settings",
     "bill_audit_log",
     "day_end_closings",
+    "gst_filed_periods",
     "gst_mode_logs",
 })
 

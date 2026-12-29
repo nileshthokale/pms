@@ -1641,6 +1641,13 @@ class CreditNotePage(QWidget):
         if not cn:
             QMessageBox.warning(self, "Error", f"Credit note #{cn_id} not found.")
             return
+        from database.gst_period_lock import GstPeriodLockedError, assert_period_not_filed
+        try:
+            assert_period_not_filed(cn.get("voucher_date"), action="edit")
+            assert_period_not_filed(cn.get("cn_date"), action="edit")
+        except GstPeriodLockedError as exc:
+            QMessageBox.warning(self, "GST Period Locked", str(exc))
+            return
 
         dlg = _CreditNoteEntryDialog(self, cn=cn)
         if dlg.exec() == QDialog.Accepted and dlg.was_saved:
@@ -1669,6 +1676,13 @@ class CreditNotePage(QWidget):
 
         cn = CreditNoteDAO.get_by_id(cn_id)
         if not cn:
+            return
+        from database.gst_period_lock import GstPeriodLockedError, assert_period_not_filed
+        try:
+            assert_period_not_filed(cn.get("voucher_date"), action="delete")
+            assert_period_not_filed(cn.get("cn_date"), action="delete")
+        except GstPeriodLockedError as exc:
+            QMessageBox.warning(self, "GST Period Locked", str(exc))
             return
 
         msg = (

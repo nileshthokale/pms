@@ -535,11 +535,18 @@ class CreditNoteDAO:
             cur.execute("BEGIN")
 
             old_row = cur.execute(
-                "SELECT id, voucher_no, total_amount FROM credit_notes WHERE id = ?",
+                "SELECT id, voucher_no, voucher_date, cn_date, total_amount FROM credit_notes WHERE id = ?",
                 (cn_id,),
             ).fetchone()
             old_vno = str(old_row["voucher_no"] or "") if old_row else ""
             old_total_amount = float(old_row["total_amount"] or 0.0) if old_row else 0.0
+
+            from database.gst_period_lock import assert_period_not_filed
+            if old_row is not None:
+                assert_period_not_filed(old_row["voucher_date"], action="edit", cur=cur)
+                assert_period_not_filed(old_row["cn_date"], action="edit", cur=cur)
+            assert_period_not_filed(header.get("voucher_date"), action="edit", cur=cur)
+            assert_period_not_filed(header.get("cn_date"), action="edit", cur=cur)
 
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_CREDIT_NOTE, cn_id, cur=cur)
@@ -725,9 +732,14 @@ class CreditNoteDAO:
             cur.execute("BEGIN")
 
             old_row = cur.execute(
-                "SELECT id, voucher_no, total_amount FROM credit_notes WHERE id = ?",
+                "SELECT id, voucher_no, voucher_date, cn_date, total_amount FROM credit_notes WHERE id = ?",
                 (cn_id,),
             ).fetchone()
+
+            if old_row is not None:
+                from database.gst_period_lock import assert_period_not_filed
+                assert_period_not_filed(old_row["voucher_date"], action="delete", cur=cur)
+                assert_period_not_filed(old_row["cn_date"], action="delete", cur=cur)
 
             # Reverse the accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_CREDIT_NOTE, cn_id, cur=cur)

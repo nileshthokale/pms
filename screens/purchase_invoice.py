@@ -3421,7 +3421,11 @@ class _InvoiceDialog(QDialog):
             self._saved = True
             self.accept()
         except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to save invoice:\n{e}")
+            from database.gst_period_lock import GstPeriodLockedError
+            if isinstance(e, GstPeriodLockedError):
+                QMessageBox.warning(self, "GST Period Locked", str(e))
+            else:
+                QMessageBox.critical(self, "Error", f"Failed to save invoice:\n{e}")
 
     @property
     def was_saved(self) -> bool:
@@ -3765,6 +3769,12 @@ class PurchaseInvoicePage(QWidget):
                 "Editing this purchase is blocked until an Admin unlocks that date in Day End.",
             )
             return
+        from database.gst_period_lock import GstPeriodLockedError, assert_period_not_filed
+        try:
+            assert_period_not_filed(inv.get("voucher_date"), action="edit")
+        except GstPeriodLockedError as exc:
+            QMessageBox.warning(self, "GST Period Locked", str(exc))
+            return
         self._open_invoice_dialog(invoice=inv)
 
     def _on_print(self):
@@ -3808,6 +3818,12 @@ class PurchaseInvoicePage(QWidget):
                 f"Day End is closed for {invoice.get('voucher_date')}. "
                 "Deleting this purchase is blocked until an Admin unlocks that date in Day End.",
             )
+            return
+        from database.gst_period_lock import GstPeriodLockedError, assert_period_not_filed
+        try:
+            assert_period_not_filed(invoice.get("voucher_date"), action="delete")
+        except GstPeriodLockedError as exc:
+            QMessageBox.warning(self, "GST Period Locked", str(exc))
             return
         summary = (
             f"Voucher: {invoice.get('voucher_no', '')}\n"

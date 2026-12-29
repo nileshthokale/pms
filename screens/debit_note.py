@@ -1669,6 +1669,13 @@ class DebitNotePage(QWidget):
         if not dn:
             QMessageBox.warning(self, "Error", f"Debit note #{dn_id} not found.")
             return
+        from database.gst_period_lock import GstPeriodLockedError, assert_period_not_filed
+        try:
+            assert_period_not_filed(dn.get("voucher_date"), action="edit")
+            assert_period_not_filed(dn.get("dn_date"), action="edit")
+        except GstPeriodLockedError as exc:
+            QMessageBox.warning(self, "GST Period Locked", str(exc))
+            return
 
         dlg = _DebitNoteEntryDialog(self, dn=dn)
         if dlg.exec() == QDialog.Accepted and dlg.was_saved:
@@ -1697,6 +1704,13 @@ class DebitNotePage(QWidget):
 
         dn = DebitNoteDAO.get_by_id(dn_id)
         if not dn:
+            return
+        from database.gst_period_lock import GstPeriodLockedError, assert_period_not_filed
+        try:
+            assert_period_not_filed(dn.get("voucher_date"), action="delete")
+            assert_period_not_filed(dn.get("dn_date"), action="delete")
+        except GstPeriodLockedError as exc:
+            QMessageBox.warning(self, "GST Period Locked", str(exc))
             return
 
         msg = (

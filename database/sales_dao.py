@@ -933,6 +933,8 @@ class SalesDAO:
                 cur=cur,
                 allow_future_date=allow_future_date,
             )
+            from database.gst_period_lock import assert_period_not_filed
+            assert_period_not_filed(sale_date, action="create", cur=cur)
 
             inter_state = (
                 False if eff_comp else _resolve_sale_inter_state(cur, customer_id)
@@ -1188,6 +1190,10 @@ class SalesDAO:
                 cur=cur,
                 allow_future_date=allow_future_date,
             )
+            from database.gst_period_lock import assert_period_not_filed
+            if old_row is not None:
+                assert_period_not_filed(old_sale_date, action="edit", cur=cur)
+            assert_period_not_filed(sale_date, action="edit", cur=cur)
 
             if is_composition is not None:
                 eff_comp = bool(is_composition)
@@ -1453,6 +1459,9 @@ class SalesDAO:
                     actor=actor,
                     cur=cur,
                 )
+            if old_row is not None:
+                from database.gst_period_lock import assert_period_not_filed
+                assert_period_not_filed(old_row["sale_date"], action="delete", cur=cur)
 
             # Restore stock for each item
             cur.execute(

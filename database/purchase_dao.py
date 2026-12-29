@@ -622,6 +622,8 @@ class PurchaseDAO:
                 cur=cur,
                 allow_future_date=allow_future_date,
             )
+            from database.gst_period_lock import assert_period_not_filed
+            assert_period_not_filed(voucher_date, action="create", cur=cur)
 
             inter_state = _resolve_purchase_inter_state(cur, supplier_id) if record_gst_split else False
 
@@ -835,6 +837,10 @@ class PurchaseDAO:
                 cur=cur,
                 allow_future_date=allow_future_date,
             )
+            from database.gst_period_lock import assert_period_not_filed
+            if old_row is not None:
+                assert_period_not_filed(old_row["voucher_date"], action="edit", cur=cur)
+            assert_period_not_filed(voucher_date, action="edit", cur=cur)
 
             if is_composition is not None:
                 eff_comp = bool(is_composition)
@@ -1123,6 +1129,8 @@ class PurchaseDAO:
                     actor=actor,
                     cur=cur,
                 )
+            from database.gst_period_lock import assert_period_not_filed
+            assert_period_not_filed(invoice["voucher_date"], action="delete", cur=cur)
 
             # Reverse the accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_PURCHASE_INVOICE, invoice_id, cur=cur)

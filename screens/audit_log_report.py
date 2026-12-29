@@ -37,12 +37,15 @@ _MODULES = (
     ("Purchase", "PURCHASE"),
     ("Credit Note", "CREDIT_NOTE"),
     ("Debit Note", "DEBIT_NOTE"),
+    ("GST Period", "GST_PERIOD"),
 )
 
 _ACTIONS = (
     ("All Actions", "ALL"),
     ("Edit", "EDIT"),
     ("Delete", "DELETE"),
+    ("File", "FILE"),
+    ("Unfile", "UNFILE"),
 )
 
 
@@ -406,7 +409,7 @@ class AuditLogReportPage(QWidget):
                 elif col_idx in (3, 4):
                     item.setTextAlignment(Qt.AlignCenter)
                 if col_idx == 4:
-                    item.setForeground(delete_fg if act == "DELETE" else edit_fg)
+                    item.setForeground(delete_fg if act in ("DELETE", "UNFILE") else edit_fg)
                 self._table.setItem(row_idx, col_idx, item)
 
         self._summary_label.setText(

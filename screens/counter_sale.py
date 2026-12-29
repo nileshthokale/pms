@@ -6986,7 +6986,11 @@ class _SalePanel(QWidget):
             self.saved.emit()
         except Exception as e:
             self._commit_locked = False
-            QMessageBox.critical(self, "Error", f"Failed to save sale:\n{e}")
+            from database.gst_period_lock import GstPeriodLockedError
+            if isinstance(e, GstPeriodLockedError):
+                QMessageBox.warning(self, "GST Period Locked", str(e))
+            else:
+                QMessageBox.critical(self, "Error", f"Failed to save sale:\n{e}")
 
     # ------------------------------------------------------------------
     # Draft hand-off to / from the Sales Bill review popup
@@ -9912,6 +9916,12 @@ class CounterSalePage(QWidget):
                 "Editing this sale is blocked until an Admin unlocks that date in Day End.",
             )
             return None
+        from database.gst_period_lock import GstPeriodLockedError, assert_period_not_filed
+        try:
+            assert_period_not_filed(inv.get("sale_date"), action="edit")
+        except GstPeriodLockedError as exc:
+            QMessageBox.warning(self, "GST Period Locked", str(exc))
+            return None
 
         # Snapshot current active draft so reservations stay up to date
         try:
@@ -9964,6 +9974,12 @@ class CounterSalePage(QWidget):
                 f"Day End is closed for {inv.get('sale_date')}. "
                 "Deleting this sale is blocked until an Admin unlocks that date in Day End.",
             )
+            return
+        from database.gst_period_lock import GstPeriodLockedError, assert_period_not_filed
+        try:
+            assert_period_not_filed(inv.get("sale_date"), action="delete")
+        except GstPeriodLockedError as exc:
+            QMessageBox.warning(self, "GST Period Locked", str(exc))
             return
         bill_label = (inv.get("bill_no") or "").strip() or f"WALKIN (#{inv_id})"
         patient_label = (inv.get("patient_name") or "").strip() or "WALKIN"

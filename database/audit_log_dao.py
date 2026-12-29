@@ -9,7 +9,14 @@ from typing import Any
 from database import auth
 from database.connection import get_connection
 
-VALID_MODULES = ("SALES", "PURCHASE", "CREDIT_NOTE", "DEBIT_NOTE", "DAY_END")
+VALID_MODULES = (
+    "SALES",
+    "PURCHASE",
+    "CREDIT_NOTE",
+    "DEBIT_NOTE",
+    "DAY_END",
+    "GST_PERIOD",
+)
 VALID_ACTIONS = (
     "EDIT",
     "DELETE",
@@ -17,6 +24,8 @@ VALID_ACTIONS = (
     "BACKDATED_EDIT",
     "DAY_END_CLOSE",
     "DAY_END_UNLOCK",
+    "FILE",
+    "UNFILE",
 )
 
 
