@@ -1158,9 +1158,8 @@ class PostingEngine:
             )
 
         net_r = round(net, 2)
-        is_comp_invoice = bool(
-            "is_composition" in invoice.keys() and invoice["is_composition"]
-        )
+        # Composition mode removed: always post as Regular GST.
+        is_comp_invoice = False
         cgst, sgst, igst, gst_total = self._extract_gst_split(
             invoice, f"Invoice {invoice['voucher_no']}"
         )

@@ -323,31 +323,11 @@ class _CustomerReceiptEntryDialog(QDialog):
         self.reference_no_edit.setStyleSheet(_edit_style(p))
         grid.addWidget(self.reference_no_edit, 3, 3)
 
-        # Row 4: Remarks & Available Advance
+        # Row 4: Remarks
         grid.addWidget(self._lbl("Remarks:"), 4, 0)
         self.remarks_edit = QLineEdit()
         self.remarks_edit.setStyleSheet(_edit_style(p))
-        grid.addWidget(self.remarks_edit, 4, 1)
-
-        grid.addWidget(self._lbl("Available Advance:"), 4, 2)
-        adv_row = QHBoxLayout()
-        adv_row.setContentsMargins(0, 0, 0, 0)
-        adv_row.setSpacing(8)
-        self.advance_available_label = QLabel("₹0.00")
-        self.advance_available_label.setStyleSheet(
-            f"color: {p['accent']}; font-size: 15px; font-weight: bold;"
-            f"background: transparent; font-family: 'Segoe UI';"
-        )
-        adv_row.addWidget(self.advance_available_label)
-        self._apply_adv_btn = QPushButton("Apply Advance...")
-        self._apply_adv_btn.setStyleSheet(btn_secondary_style(p))
-        self._apply_adv_btn.setEnabled(False)
-        self._apply_adv_btn.clicked.connect(self._on_apply_advance)
-        adv_row.addWidget(self._apply_adv_btn)
-        adv_row.addStretch()
-        adv_container = QWidget()
-        adv_container.setLayout(adv_row)
-        grid.addWidget(adv_container, 4, 3)
+        grid.addWidget(self.remarks_edit, 4, 1, 1, 3)
 
         root.addWidget(grp)
 
@@ -368,29 +348,11 @@ class _CustomerReceiptEntryDialog(QDialog):
         bill_layout.setContentsMargins(10, 16, 10, 10)
         bill_layout.setSpacing(6)
 
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(10)
-        mode_lbl = self._lbl("Allocation Mode:")
-        mode_row.addWidget(mode_lbl)
-        self.alloc_mode_combo = QComboBox()
-        self.alloc_mode_combo.setStyleSheet(combo_style(p))
-        self.alloc_mode_combo.addItems([self.MODE_FIFO, self.MODE_MANUAL])
-        self.alloc_mode_combo.setMaximumWidth(200)
-        self.alloc_mode_combo.currentTextChanged.connect(self._on_alloc_mode_changed)
-        mode_row.addWidget(self.alloc_mode_combo)
-        mode_hint = QLabel(
-            "FIFO auto-allocates oldest credit bill first. Switch to Manual to enter custom amounts per bill."
-        )
-        mode_hint.setStyleSheet(f"color: {p['text_dim']}; font-size: 12px; background: transparent;")
-        mode_row.addWidget(mode_hint)
-        mode_row.addStretch()
-        bill_layout.addLayout(mode_row)
-
         self._bill_table = QTableWidget()
         self._bill_table.setColumnCount(6)
         self._bill_table.setHorizontalHeaderLabels([
             "Bill No", "Bill Date", "Bill Amount (₹)",
-            "Outstanding (₹)", "Received / Alloc (₹)", "Remaining (₹)",
+            "Outstanding (₹)", "Received (₹)", "Remaining (₹)",
         ])
         self._bill_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._bill_table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -427,13 +389,9 @@ class _CustomerReceiptEntryDialog(QDialog):
         self._tot_out_lbl.setStyleSheet(f"font-weight: bold; color: {p.get('danger', '#c0392b')}; font-size: 13px;")
         tot_layout.addWidget(self._tot_out_lbl)
 
-        self._tot_paid_lbl = QLabel("Allocated: ₹0.00")
+        self._tot_paid_lbl = QLabel("Total Received: ₹0.00")
         self._tot_paid_lbl.setStyleSheet(f"font-weight: bold; color: {p['accent']}; font-size: 13px;")
         tot_layout.addWidget(self._tot_paid_lbl)
-
-        self._tot_adv_lbl = QLabel("Advance Created: ₹0.00")
-        self._tot_adv_lbl.setStyleSheet(f"font-weight: bold; color: {p.get('warning', '#e67e22')}; font-size: 13px;")
-        tot_layout.addWidget(self._tot_adv_lbl)
 
         self._tot_rem_lbl = QLabel("Total Remaining: ₹0.00")
         self._tot_rem_lbl.setStyleSheet(f"font-weight: bold; color: {p['text']}; font-size: 13px;")
@@ -516,8 +474,6 @@ class _CustomerReceiptEntryDialog(QDialog):
             self.balance_label.setText("0.00")
             self.balance_label.setStyleSheet(f"color: {p['text_dim']}; font-weight: bold;")
             self._available_advance = 0.0
-            self.advance_available_label.setText("₹0.00")
-            self._apply_adv_btn.setEnabled(False)
             self._load_bills([])
             return
 
@@ -549,52 +505,12 @@ class _CustomerReceiptEntryDialog(QDialog):
             self.balance_label.setToolTip(f"Failed to fetch ledger balance: {exc}")
             self.balance_label.setStyleSheet(f"color: {p.get('danger', '#c0392b')}; font-weight: bold;")
 
-        # 2. Fetch available customer advance
-        try:
-            self._available_advance = CustomerReceiptDAO.get_customer_available_advance(cid)
-        except Exception:
-            self._available_advance = 0.0
-        self.advance_available_label.setText(f"₹{self._available_advance:,.2f}")
-        self.advance_available_label.setStyleSheet(
-            f"color: {p.get('warning', '#e67e22') if self._available_advance > 0.005 else p['text_dim']};"
-            f"font-size: 15px; font-weight: bold; background: transparent;"
-        )
-
-        # 3. Fetch outstanding sales bills
+        # 2. Fetch outstanding sales bills
         bills = CustomerReceiptDAO.get_outstanding_bills(cid, exclude_receipt_id=self._receipt_id)
-        self._apply_adv_btn.setEnabled(
-            self._available_advance > 0.005 and any(float(b["outstanding_balance"]) > 0.005 for b in bills)
-        )
         self._load_bills(bills)
 
-    def _on_apply_advance(self):
-        cid = self.customer_selector.selected_id
-        if not cid or self._available_advance <= 0.005:
-            return
-        cust = CustomerDAO.get_by_id(cid)
-        cname = cust.get("customer_name", "") if cust else ""
-        dlg = _ApplyAdvanceDialog(
-            self,
-            customer_id=cid,
-            customer_name=cname,
-            available_advance=self._available_advance,
-            bills=self._bills_data,
-        )
-        dlg.exec()
-        if dlg.was_applied:
-            self._on_customer_changed(-1)
-
     def _is_manual_mode(self) -> bool:
-        return self.alloc_mode_combo.currentText() == self.MODE_MANUAL
-
-    def _on_alloc_mode_changed(self, _text: str):
-        if self._updating_allocations or self._loading_receipt:
-            return
-        if not self._is_manual_mode():
-            amount = _safe_float(self.amount_edit.text(), 0.0)
-            allocations = CustomerReceiptDAO.calculate_fifo_allocation(self._bills_data, amount)
-            alloc_map = {a["sales_invoice_id"]: a["allocated_amount"] for a in allocations}
-            self._render_table(alloc_map)
+        return bool(getattr(self, "_manual_alloc_active", False))
 
     def _load_bills(self, bills: List[dict]):
         self._bills_data = bills
@@ -605,30 +521,22 @@ class _CustomerReceiptEntryDialog(QDialog):
 
         if self._receipt and any(float(b.get("current_allocated", 0.0)) > 0.005 for b in bills):
             saved_map = {b["id"]: round(float(b.get("current_allocated", 0.0)), 2) for b in bills}
-            differs = any(
+            self._manual_alloc_active = any(
                 abs(saved_map.get(b["id"], 0.0) - fifo_map.get(b["id"], 0.0)) > 0.005
                 for b in bills
             )
-            if differs:
-                self._updating_allocations = True
-                try:
-                    self.alloc_mode_combo.setCurrentText(self.MODE_MANUAL)
-                finally:
-                    self._updating_allocations = False
             self._render_table(saved_map)
             return
 
+        self._manual_alloc_active = False
         self._render_table(fifo_map)
 
     def _update_totals_labels(self, total_allocated: float):
-        amount = max(0.0, _safe_float(self.amount_edit.text(), 0.0))
         tot_bill = sum(float(x["bill_amount"]) for x in self._bills_data)
         tot_out = sum(float(x["outstanding_balance"]) for x in self._bills_data)
-        adv_created = max(0.0, round(amount - total_allocated, 2))
         self._tot_bill_lbl.setText(f"Total Bills: ₹{tot_bill:,.2f}")
         self._tot_out_lbl.setText(f"Total Outstanding: ₹{tot_out:,.2f}")
-        self._tot_paid_lbl.setText(f"Allocated: ₹{total_allocated:,.2f}")
-        self._tot_adv_lbl.setText(f"Advance Created: ₹{adv_created:,.2f}")
+        self._tot_paid_lbl.setText(f"Total Received: ₹{total_allocated:,.2f}")
         self._tot_rem_lbl.setText(f"Total Remaining: ₹{max(0.0, round(tot_out - total_allocated, 2)):,.2f}")
 
     def _render_table(self, alloc_map: dict[int, float]):
@@ -713,9 +621,8 @@ class _CustomerReceiptEntryDialog(QDialog):
 
         self._updating_allocations = True
         try:
-            # Editing a bill allocation directly switches to Manual mode
-            if not self._is_manual_mode():
-                self.alloc_mode_combo.setCurrentText(self.MODE_MANUAL)
+            # Mark custom per-bill edit active (no allocation-mode dropdown)
+            self._manual_alloc_active = True
             item.setText(f"{val:.2f}")
             rem = max(0.0, round(out_bal - val, 2))
             rem_item = self._bill_table.item(row, 5)
@@ -988,12 +895,12 @@ class CustomerReceiptPage(QWidget):
         fl.addStretch()
         layout.addWidget(filter_bar)
 
-        # History table
+        # History table (simple receipt view — no Advance column)
         self._hist_table = QTableWidget()
-        self._hist_table.setColumnCount(9)
+        self._hist_table.setColumnCount(8)
         self._hist_table.setHorizontalHeaderLabels([
             "Voucher Type", "Voucher No", "Date", "Time",
-            "Customer", "Receipt Mode", "Reference No", "Amount (₹)", "Advance (₹)"
+            "Customer", "Receipt Mode", "Reference No", "Amount (₹)"
         ])
         self._hist_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._hist_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -1007,7 +914,7 @@ class CustomerReceiptPage(QWidget):
 
         hv = self._hist_table.horizontalHeader()
         hv.setStretchLastSection(False)
-        for col in range(9):
+        for col in range(8):
             if col == 4:
                 hv.setSectionResizeMode(col, QHeaderView.Stretch)
             else:
@@ -1083,11 +990,6 @@ class CustomerReceiptPage(QWidget):
             amt_item = QTableWidgetItem(f"{float(r.get('amount', 0.0)):,.2f}")
             amt_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self._hist_table.setItem(i, 7, amt_item)
-
-            adv_val = float(r.get("advance_amount") or 0.0)
-            adv_item = QTableWidgetItem(f"{adv_val:,.2f}" if adv_val > 0.005 else "—")
-            adv_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self._hist_table.setItem(i, 8, adv_item)
 
         self._hist_table.setSortingEnabled(True)
 

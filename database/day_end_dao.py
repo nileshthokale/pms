@@ -4,12 +4,6 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 from database.connection import get_connection
-from database.payment_split import (
-    sql_card_expr,
-    sql_cash_expr,
-    sql_credit_expr,
-    sql_upi_expr,
-)
 from database.cash_book_dao import CashBookDAO
 from database.bank_book_dao import BankBookDAO
 from database.financial_year import active_date_range
@@ -34,30 +28,21 @@ class DayEndDAO:
     def get_sales_summary(day: str) -> dict[str, Any]:
         conn = get_connection()
         try:
-            cash_expr = sql_cash_expr()
-            upi_expr = sql_upi_expr()
-            card_expr = sql_card_expr()
-            credit_expr = sql_credit_expr()
             row = conn.execute(
-                f"""SELECT COUNT(*) count, COALESCE(SUM(total_amount),0) amount,
-                    COALESCE(SUM({cash_expr}),0) cash_sales,
-                    COALESCE(SUM({upi_expr}),0) upi_sales,
-                    COALESCE(SUM({card_expr}),0) card_sales,
-                    COALESCE(SUM({credit_expr}),0) credit_sales,
+                """SELECT COUNT(*) count, COALESCE(SUM(total_amount),0) amount,
                     COALESCE(SUM(discount),0) discount,
                     COALESCE(SUM(net_amount),0) net
                 FROM sales_invoices WHERE sale_date=?""",
                 (day,),
             ).fetchone()
-            cash_val = round(float(row["cash_sales"] or 0.0), 2)
+            counter = conn.execute(
+                "SELECT COALESCE(SUM(net_amount),0) FROM sales_invoices WHERE sale_date=? AND sale_type='Cash'",
+                (day,),
+            ).fetchone()[0]
             return {
                 "count": row["count"],
                 "amount": row["amount"],
-                "counter_sales": cash_val,
-                "cash_sales": cash_val,
-                "upi_sales": round(float(row["upi_sales"] or 0.0), 2),
-                "card_sales": round(float(row["card_sales"] or 0.0), 2),
-                "credit_sales": round(float(row["credit_sales"] or 0.0), 2),
+                "counter_sales": round(float(counter or 0.0), 2),
                 "discount": row["discount"],
                 "net": row["net"],
             }

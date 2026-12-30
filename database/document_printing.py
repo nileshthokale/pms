@@ -18,7 +18,6 @@ from database.customer_receipt_dao import CustomerReceiptDAO
 from database.debit_note_dao import DebitNoteDAO
 from database.purchase_dao import PurchaseDAO
 from database.sales_dao import SalesDAO
-from database.settings_dao import is_composition_sale_record
 from database.supplier_payment_dao import SupplierPaymentDAO
 
 
@@ -81,14 +80,7 @@ def _debit_data(note_id: int) -> tuple[dict, list[dict]]:
 
 
 def _receipt_data(receipt_id: int) -> tuple[dict, list[dict]]:
-    record = dict(_require(CustomerReceiptDAO.get_by_id(receipt_id), "Customer receipt"))
-    allocations = CustomerReceiptDAO.get_receipt_allocations(receipt_id)
-    adv_summary = CustomerReceiptDAO.get_receipt_advance_summary(receipt_id)
-    record["advance_created"] = adv_summary["advance_created"]
-    record["advance_applied_out"] = adv_summary["advance_applied_out"]
-    record["advance_remaining"] = adv_summary["advance_remaining"]
-    record["advance_applications"] = adv_summary["applications"]
-    return record, allocations
+    return _require(CustomerReceiptDAO.get_by_id(receipt_id), "Customer receipt"), []
 
 
 def _payment_data(payment_id: int) -> tuple[dict, list[dict]]:
@@ -117,10 +109,8 @@ def _header(title: str, record: dict) -> list[str]:
 
 
 def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
-    is_comp = title in {"Sales Bill", "Counter Sale Bill", "Bill of Supply"} and is_composition_sale_record(record)
-    display_title = "Bill of Supply" if is_comp else title
-    lines = _header(display_title, record)
-    if title in {"Sales Bill", "Counter Sale Bill", "Bill of Supply"}:
+    lines = _header(title, record)
+    if title in {"Sales Bill", "Counter Sale Bill"}:
         shop_gstin = ""
         try:
             from database.settings_dao import SettingsDAO
@@ -131,9 +121,8 @@ def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
             _text(record.get("customer_gstin"))
             or _text(record.get("customer_ledger_tax_no"))
         ).strip()
-        has_gst_split = (not is_comp) and (record.get("taxable_amount") is not None)
+        has_gst_split = record.get("taxable_amount") is not None
         lines.extend([
-            *(["Composition Taxable Person"] if is_comp else []),
             f"Sale Type: {_text(record.get('sale_type'))}",
             f"Patient: {_text(record.get('patient_name'))}",
             f"Doctor: {_text(record.get('doctor_name'))}",
@@ -173,17 +162,8 @@ def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
                 gst_totals.append(f"IGST Amount: {_money(ig)}    Total GST: {_money(tot_gst)}")
             else:
                 gst_totals.append(f"CGST Amount: {_money(cg)}    SGST Amount: {_money(sg)}    Total GST: {_money(tot_gst)}")
-        split_lines: list[str] = []
-        if any(record.get(k) is not None for k in ("cash_amount", "upi_amount", "card_amount", "credit_amount")):
-            parts = []
-            for lbl, key in (("Cash", "cash_amount"), ("UPI", "upi_amount"), ("Card", "card_amount"), ("Credit", "credit_amount")):
-                val = float(record.get(key) or 0.0)
-                if val > 0.005:
-                    parts.append(f"{lbl}: {_money(val)}")
-            if parts:
-                split_lines.append("Payment Split: " + "  |  ".join(parts))
         lines.extend([
-            "", f"Total Items: {len(items)}", *gst_totals, *split_lines, f"Total Amount: {_money(record.get('total_amount'))}",
+            "", f"Total Items: {len(items)}", *gst_totals, f"Total Amount: {_money(record.get('total_amount'))}",
             f"Bill Discount: {_money(record.get('discount'))}", f"Round Off: {_money(record.get('round_off'))}",
             f"Paid Amount: {_money(record.get('paid_amount'))}", f"Net Amount: {_money(record.get('net_amount'))}",
         ])
@@ -303,34 +283,6 @@ def _document_lines(title: str, record: dict, items: list[dict]) -> list[str]:
             f"Payment Mode: {_text(record.get('receipt_mode'))}", f"Amount: {_money(record.get('amount'))}",
             f"Reference No: {_text(record.get('reference_no'))}",
         ])
-        if items:
-            lines.extend([
-                "",
-                "Bill Allocations:",
-                "Bill No | Date | Bill Due | Allocated Now | Balance Left",
-            ])
-            for alloc in items:
-                lines.append(" | ".join([
-                    _text(alloc.get("bill_no")),
-                    _text(alloc.get("sale_date")),
-                    _money(alloc.get("bill_due")),
-                    _money(alloc.get("allocated_amount")),
-                    _money(alloc.get("balance_left")),
-                ]))
-        adv_created = float(record.get("advance_created") or 0.0)
-        adv_applied_out = float(record.get("advance_applied_out") or 0.0)
-        adv_remaining = float(record.get("advance_remaining") or 0.0)
-        if adv_created > 0.005:
-            lines.append(f"Advance Created: {_money(adv_created)}")
-        if adv_applied_out > 0.005:
-            lines.append(f"Advance Applied: {_money(adv_applied_out)}")
-            for app in record.get("advance_applications") or []:
-                lines.append(
-                    f"  -> Bill {_text(app.get('bill_no'))} ({_text(app.get('applied_date'))}): "
-                    f"{_money(app.get('applied_amount'))}"
-                )
-        if adv_created > 0.005:
-            lines.append(f"Advance Remaining: {_money(adv_remaining)}")
     elif title == "Supplier Payment":
         lines.extend([
             f"Payment Mode: {_text(record.get('payment_mode'))}", f"Amount: {_money(record.get('amount'))}",
@@ -1992,7 +1944,7 @@ def generate_supplier_payment(payment_id: int, output_path: str | os.PathLike[st
 
 def preview_document(title: str, record: dict, items: list[dict]) -> str:
     """Return plain text preview data for environments without Qt printing."""
-    if title in {"Sales Bill", "Counter Sale Bill", "Bill of Supply"}:
+    if title in {"Sales Bill", "Counter Sale Bill"}:
         blocks = a6.build_layout(dict(record, document_title=title), items)
         return a6.pages_to_preview_text(a6.paginate(blocks))
     return "\n".join(_document_lines(title, record, items))

@@ -4112,7 +4112,7 @@ class _SalePanel(QWidget):
 
         grid.addWidget(self._lbl("Type"), row, 6)
         self.sale_type_combo = _make_combo()
-        self.sale_type_combo.addItems(["Cash", "Credit", "Credit Card", "UPI", "Split"])
+        self.sale_type_combo.addItems(["Cash", "Credit", "Credit Card", "UPI"])
         self.sale_type_combo.setMaximumWidth(110)
         self.sale_type_combo.currentIndexChanged.connect(self._on_sale_type_changed)
         grid.addWidget(self.sale_type_combo, row, 7)
@@ -5922,12 +5922,7 @@ class _SalePanel(QWidget):
         )
 
     def _is_composition_mode(self) -> bool:
-        if getattr(self, "_invoice", None) is not None and self._invoice.get("is_composition"):
-            return True
-        try:
-            return bool(SettingsDAO.is_composition_mode())
-        except Exception:
-            return False
+        return False
 
     def _recompute_line_gsts(self) -> tuple[float, float, float, float, float, list[str]]:
         if self._is_composition_mode():
@@ -6188,56 +6183,20 @@ class _SalePanel(QWidget):
             "credit_amount": parse_non_negative_amount(self.credit_edit.text(), label="Credit amount"),
         }
 
-    def _resolve_panel_payment_split(self) -> tuple[dict[str, float], float, str]:
-        """Resolve validated (split_dict, paid_amount, sale_type) for commit."""
-        net_r = self._panel_net_amount()
+    def _resolve_panel_payment_split(self) -> tuple[dict[str, float | None], float, str]:
+        """Single-payment mode (Multi-Payment Split removed)."""
         st = self.sale_type_combo.currentText() if hasattr(self, "sale_type_combo") else "Cash"
-        has_named = self._has_named_customer_selected()
-
-        if self._split_manual_edited:
-            vals = self._read_split_edit_values()
-            split = validate_and_normalize_split(
-                net_amount=net_r,
-                cash_amount=vals["cash_amount"],
-                upi_amount=vals["upi_amount"],
-                card_amount=vals["card_amount"],
-                credit_amount=vals["credit_amount"],
-                has_named_customer=has_named,
-            )
-            paid_out = _split_round2(
-                split["cash_amount"] + split["upi_amount"] + split["card_amount"]
-            )
-            return split, paid_out, derive_sale_type(split, fallback=st)
-
-        if self._paid_manual_edited:
-            paid_val = _split_round2(max(0.0, _safe_float(self.paid_edit.text())))
-            if not has_named and st in ("Cash", "UPI", "Credit Card", "Card"):
-                # Walk-in single-tender sales cannot carry credit when only
-                # the legacy Paid box was edited without touching split boxes.
-                split = default_split_for_mode(st, net_r, paid_amount=None)
-                paid_out = _split_round2(
-                    split["cash_amount"] + split["upi_amount"] + split["card_amount"]
-                )
-                return split, paid_out, derive_sale_type(split, fallback=st)
-            split = default_split_for_mode(st, net_r, paid_amount=paid_val)
-            if split["credit_amount"] > 0.005 and not has_named:
-                raise PaymentSplitError(
-                    "A named Customer (non-WALKIN) is compulsory when Credit amount is greater than 0."
-                )
-            return split, paid_val, (derive_sale_type(split, fallback=st) if st == "Split" else st)
-
-        split = default_split_for_mode(st, net_r, paid_amount=None)
-        if split["credit_amount"] > 0.005 and not has_named:
-            raise PaymentSplitError(
-                "A named Customer (non-WALKIN) is compulsory when Credit amount is greater than 0."
-            )
-        paid_out = _split_round2(
-            split["cash_amount"] + split["upi_amount"] + split["card_amount"]
+        if st == "Split":
+            st = "Cash"
+        paid_val = _split_round2(max(0.0, _safe_float(self.paid_edit.text())))
+        return (
+            {"cash_amount": None, "upi_amount": None, "card_amount": None, "credit_amount": None},
+            paid_val,
+            st,
         )
-        return split, paid_out, derive_sale_type(split, fallback=st)
 
     def _sync_default_split_if_auto(self) -> None:
-        """Keep default single-payment split synced when user hasn't manually split."""
+        """Keep default single-payment paid_amount synced when user hasn't manually edited."""
         if self._syncing_payment or not hasattr(self, "cash_edit"):
             return
         net_r = self._panel_net_amount()
@@ -6251,6 +6210,14 @@ class _SalePanel(QWidget):
                 split = default_split_for_mode(st, net_r, paid_amount=paid_val)
             else:
                 split = default_split_for_mode(st, net_r, paid_amount=None)
+                if hasattr(self, "paid_edit"):
+                    default_paid = 0.0 if st == "Credit" else net_r
+                    prev = self._syncing_payment
+                    self._syncing_payment = True
+                    try:
+                        self.paid_edit.setText(f"{default_paid:.2f}")
+                    finally:
+                        self._syncing_payment = prev
             self._apply_split_to_edits(split)
         self._update_payment_split_banner(net_r)
 
@@ -6923,19 +6890,7 @@ class _SalePanel(QWidget):
             )
             return False
 
-        # Validate multi-payment split & named-customer rule on credit > 0.
-        if self._in_review_popup or self._split_manual_edited:
-            try:
-                self._resolve_panel_payment_split()
-            except PaymentSplitError as exc:
-                msg = str(exc)
-                if "Customer" in msg and hasattr(self, "customer_combo"):
-                    self.customer_combo.setFocus()
-                elif hasattr(self, "cash_edit"):
-                    self.cash_edit.setFocus()
-                QMessageBox.warning(self, "Validation", msg)
-                return False
-
+        # Single-payment mode (Multi-Payment Split removed).
         return True
 
     def _commit_sale(self):
@@ -7805,7 +7760,7 @@ class SalesBillReviewDialog(QDialog):
         self._payment_split_status = QLabel("")
         self._panel._payment_split_status_label = self._payment_split_status
         split_row.addWidget(self._payment_split_status)
-        main_layout.addWidget(self._payment_split_group)
+        self._payment_split_group.hide()
         self._panel._sync_default_split_if_auto()
 
         # Hidden fallback attributes for backwards compatibility

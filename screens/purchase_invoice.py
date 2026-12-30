@@ -2951,12 +2951,7 @@ class _InvoiceDialog(QDialog):
         )
 
     def _is_composition_mode(self) -> bool:
-        if getattr(self, "_invoice", None) is not None and self._invoice.get("is_composition"):
-            return True
-        try:
-            return bool(SettingsDAO.is_composition_mode())
-        except Exception:
-            return False
+        return False
 
     def _is_gst_on_free_qty_enabled(self) -> bool:
         if hasattr(self, "gst_free_qty_btn"):
@@ -3150,17 +3145,8 @@ class _InvoiceDialog(QDialog):
         self.total_amount_label.setText(f"{total_amount:.2f}")
         self.gst_label.setText(f"{total_gst:.2f}")
         if hasattr(self, "gst_split_label"):
-            is_comp = self._is_composition_mode()
             if getattr(self, "_loaded_legacy_unsplit", False):
                 self.gst_split_label.setText("GST Breakup: Legacy invoice (split not recorded)")
-            elif is_comp:
-                if self._is_current_inter_state() or total_igst > 0:
-                    split_info = f"IGST: {total_igst:.2f}"
-                else:
-                    split_info = f"CGST: {total_cgst:.2f}  SGST: {total_sgst:.2f}"
-                self.gst_split_label.setText(
-                    f"Composition Mode — GST included in Cost (No ITC) | {split_info}"
-                )
             elif self._is_current_inter_state() or total_igst > 0:
                 self.gst_split_label.setText(f"Inter-State | IGST: {total_igst:.2f}")
             else:

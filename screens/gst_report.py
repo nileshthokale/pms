@@ -978,12 +978,10 @@ class GSTReportPage(QWidget):
 
         shop = report.get("shop_profile") or {}
         shop_gstin = (shop.get("shop_gstin") or "").strip()
-        is_comp_mode = str(shop.get("gst_mode") or "").strip().upper() == "COMPOSITION"
-        mode_tag = " [COMPOSITION]" if is_comp_mode else ""
         self._shop_gstin_lbl.setText(
-            f"Shop GSTIN: {shop_gstin} ({shop.get('shop_state', '')}){mode_tag}"
+            f"Shop GSTIN: {shop_gstin} ({shop.get('shop_state', '')})"
             if shop_gstin
-            else f"Shop GSTIN: Not set ({shop.get('shop_state', '')}){mode_tag}"
+            else f"Shop GSTIN: Not set ({shop.get('shop_state', '')})"
         )
 
         # 1. Purchase GST (Input)
@@ -1012,21 +1010,11 @@ class GSTReportPage(QWidget):
             ))
         self._populate_table(self._table, pur_rows, right_from_col=8)
         ps = pur["summary"]
-        eligible_gst = float(ps.get("eligible_gst", ps["total_gst"]) or 0.0)
-        comp_gst = float(ps.get("composition_gst_amount", 0.0) or 0.0)
-        if is_comp_mode or comp_gst > 0.0:
-            self._pur_subtotal_lbl.setText(
-                f"Bills: {ps['total_bills']} | Taxable: {ps['total_taxable']:,.2f} | "
-                f"CGST: {ps['total_cgst']:,.2f} | SGST: {ps['total_sgst']:,.2f} | "
-                f"IGST: {ps['total_igst']:,.2f} | Purchase GST (Cost): {ps['total_gst']:,.2f} | "
-                f"Eligible ITC: {eligible_gst:,.2f}"
-            )
-        else:
-            self._pur_subtotal_lbl.setText(
-                f"Bills: {ps['total_bills']} | Taxable: {ps['total_taxable']:,.2f} | "
-                f"CGST: {ps['total_cgst']:,.2f} | SGST: {ps['total_sgst']:,.2f} | "
-                f"IGST: {ps['total_igst']:,.2f} | Total Input GST: {ps['total_gst']:,.2f}"
-            )
+        self._pur_subtotal_lbl.setText(
+            f"Bills: {ps['total_bills']} | Taxable: {ps['total_taxable']:,.2f} | "
+            f"CGST: {ps['total_cgst']:,.2f} | SGST: {ps['total_sgst']:,.2f} | "
+            f"IGST: {ps['total_igst']:,.2f} | Total Input GST: {ps['total_gst']:,.2f}"
+        )
 
         # 2. Sales GST (Output)
         sal = report["sales"]

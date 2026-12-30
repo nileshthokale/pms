@@ -381,27 +381,8 @@ def _resolve_mode_actor(user_name: str | None = None) -> str:
 
 
 def is_composition_sale_record(record: dict[str, Any] | None) -> bool:
-    """True when a sale record should be treated/printed as Composition Bill of Supply.
-
-    Respects the persisted ``is_composition`` flag on the invoice first; if
-    unset/0, treats the bill as Composition when the shop is currently in
-    Composition mode AND the bill has no positive recorded GST breakdown.
-    """
-    if record is not None:
-        flag = record.get("is_composition")
-        if flag in (1, True, "1", "true", "True"):
-            return True
-    try:
-        if not SettingsDAO.is_composition_mode():
-            return False
-    except Exception:
-        return False
-    if record is not None:
-        for k in ("cgst_amount", "sgst_amount", "igst_amount", "total_gst_amount"):
-            val = record.get(k)
-            if val is not None and float(val or 0.0) > 0.001:
-                return False
-    return True
+    """Composition mode has been removed; all sales print as regular GST bills."""
+    return False
 
 
 def _is_missing_table_error(exc: sqlite3.OperationalError) -> bool:
@@ -695,59 +676,16 @@ class SettingsDAO:
 
     @staticmethod
     def get_gst_mode() -> str:
-        raw = SettingsDAO.get("gst_mode", GST_MODE_REGULAR).strip().upper()
-        return raw if raw in VALID_GST_MODES else GST_MODE_REGULAR
+        return GST_MODE_REGULAR
 
     @staticmethod
     def is_composition_mode() -> bool:
-        return SettingsDAO.get_gst_mode() == GST_MODE_COMPOSITION
+        return False
 
     @staticmethod
     def set_gst_mode(new_mode: object, user_name: str | None = None) -> str:
-        """Persist GST registration mode and append an immutable audit row on change."""
-        target_mode = normalize_gst_mode(new_mode)
-        actor = _resolve_mode_actor(user_name)
-        switched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        conn = get_connection()
-        try:
-            cur = conn.cursor()
-            cur.execute("BEGIN IMMEDIATE")
-            _ensure_table(conn)
-            _ensure_mode_logs_table(conn)
-            row = cur.execute(
-                "SELECT value FROM app_settings WHERE key = 'gst_mode'"
-            ).fetchone()
-            raw_old = (str(row["value"] or "").strip().upper()) if row else GST_MODE_REGULAR
-            old_mode = raw_old if raw_old in VALID_GST_MODES else GST_MODE_REGULAR
-
-            cur.execute(
-                """
-                INSERT INTO app_settings (key, value, updated_at)
-                VALUES ('gst_mode', ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(key) DO UPDATE SET
-                    value = excluded.value,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (target_mode,),
-            )
-            if old_mode != target_mode:
-                cur.execute(
-                    """
-                    INSERT INTO gst_mode_logs (user_name, switched_at, old_mode, new_mode)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (actor, switched_at, old_mode, target_mode),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-        _notify_shop_profile_listeners()
-        return target_mode
+        """Composition mode has been removed; software always stays in Regular GST mode."""
+        return GST_MODE_REGULAR
 
     @staticmethod
     def get_gst_mode_logs(limit: int = 100) -> list[dict[str, Any]]:

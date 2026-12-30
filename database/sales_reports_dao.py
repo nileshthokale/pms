@@ -16,12 +16,6 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 from database.connection import get_connection
-from database.payment_split import (
-    sql_card_expr,
-    sql_cash_expr,
-    sql_credit_expr,
-    sql_upi_expr,
-)
 from database.purchase_dao import pack_factor
 from database.tax_structures import rate_percent
 
@@ -304,11 +298,6 @@ class SalesReportsDAO:
             if not distinct_dates and from_date == to_date:
                 distinct_dates = [from_date]
 
-            cash_expr = sql_cash_expr()
-            upi_expr = sql_upi_expr()
-            card_expr = sql_card_expr()
-            credit_expr = sql_credit_expr()
-
             rows: List[Dict[str, Any]] = []
             for d in distinct_dates:
                 # 1. Cash Receipt: customer receipts in Cash mode
@@ -317,26 +306,11 @@ class SalesReportsDAO:
                     (d,),
                 ).fetchone()[0]
 
-                # 2. Sales by payment leg (day-end cash drawer counts ONLY cash part;
-                # legacy NULL-split rows preserve legacy sale_type='Cash' fallback).
-                sales_split_row = conn.execute(
-                    f"""
-                    SELECT
-                        COALESCE(SUM({cash_expr}), 0.0) AS cash_sales,
-                        COALESCE(SUM({upi_expr}), 0.0) AS upi_sales,
-                        COALESCE(SUM({card_expr}), 0.0) AS card_sales,
-                        COALESCE(SUM({credit_expr}), 0.0) AS credit_sales,
-                        COALESCE(SUM(net_amount), 0.0) AS net_sales
-                    FROM sales_invoices
-                    WHERE sale_date = ?
-                    """,
+                # 2. Cash Sales: sales invoices with sale_type = 'Cash'
+                cs = conn.execute(
+                    "SELECT COALESCE(SUM(net_amount), 0.0) FROM sales_invoices WHERE sale_date = ? AND sale_type = 'Cash'",
                     (d,),
-                ).fetchone()
-                cs = float(sales_split_row[0] or 0.0)
-                upi_s = float(sales_split_row[1] or 0.0)
-                card_s = float(sales_split_row[2] or 0.0)
-                crs = float(sales_split_row[3] or 0.0)
-                ns = float(sales_split_row[4] or 0.0)
+                ).fetchone()[0]
 
                 # 3. Total Cash Received: Cash Receipt + Cash Sales
                 tot_cr = cr + cs
@@ -362,8 +336,17 @@ class SalesReportsDAO:
                     (d,),
                 ).fetchone()[0]
 
-                # 8. Credit Sales: already extracted cleanly via sql_credit_expr()
-                # 9. Net Sales: all sales invoices on that date (ns)
+                # 8. Credit Sales: sales invoices with sale_type != 'Cash'
+                crs = conn.execute(
+                    "SELECT COALESCE(SUM(net_amount), 0.0) FROM sales_invoices WHERE sale_date = ? AND sale_type != 'Cash'",
+                    (d,),
+                ).fetchone()[0]
+
+                # 9. Net Sales: all sales invoices on that date
+                ns = conn.execute(
+                    "SELECT COALESCE(SUM(net_amount), 0.0) FROM sales_invoices WHERE sale_date = ?",
+                    (d,),
+                ).fetchone()[0]
 
                 # 10. Net Purchase: purchase invoices on that date
                 np = conn.execute(
@@ -378,8 +361,6 @@ class SalesReportsDAO:
                     "voucher_date": d,
                     "cash_receipt": round(cr, 2),
                     "cash_sales": round(cs, 2),
-                    "upi_sales": round(upi_s, 2),
-                    "card_sales": round(card_s, 2),
                     "total_cash_received": round(tot_cr, 2),
                     "cash_payment": round(cp, 2),
                     "cash_sales_return": round(csr, 2),
@@ -396,8 +377,6 @@ class SalesReportsDAO:
         totals = {
             "cash_receipt": round(sum(r["cash_receipt"] for r in rows), 2),
             "cash_sales": round(sum(r["cash_sales"] for r in rows), 2),
-            "upi_sales": round(sum(r["upi_sales"] for r in rows), 2),
-            "card_sales": round(sum(r["card_sales"] for r in rows), 2),
             "total_cash_received": round(sum(r["total_cash_received"] for r in rows), 2),
             "cash_payment": round(sum(r["cash_payment"] for r in rows), 2),
             "cash_sales_return": round(sum(r["cash_sales_return"] for r in rows), 2),

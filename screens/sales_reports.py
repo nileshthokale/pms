@@ -1086,11 +1086,7 @@ class DailyProfitCalculationWidget(QWidget):
         self._pages = self._build_report_pages(rows, totals, from_iso, to_iso)
         self.btn_print.setEnabled(bool(rows))
         self.lbl_summary.setText(
-            f"Dates: {len(rows)}  |  Cash Sales: ₹{totals.get('cash_sales', 0.0):,.2f}  |  "
-            f"UPI: ₹{totals.get('upi_sales', 0.0):,.2f}  |  "
-            f"Card: ₹{totals.get('card_sales', 0.0):,.2f}  |  "
-            f"Credit: ₹{totals.get('credit_sales', 0.0):,.2f}  |  "
-            f"Total Sales: ₹{totals.get('net_sales', 0.0):,.2f}  |  "
+            f"Dates: {len(rows)}  |  Total Sales: ₹{totals.get('net_sales', 0.0):,.2f}  |  "
             f"Total Purchase: ₹{totals.get('net_purchase', 0.0):,.2f}  |  "
             f"Net Profit: ₹{totals.get('net_profit', 0.0):,.2f}"
         )
@@ -1111,10 +1107,6 @@ class DailyProfitCalculationWidget(QWidget):
             header_line_1="DAILY PROFIT CALCULATION",
             header_line_2=f"From: {fmt_date_dash(from_iso)} To: {fmt_date_dash(to_iso)}",
             header_line_3=(
-                f"Cash: ₹{float(totals.get('cash_sales', 0.0) or 0.0):,.2f}  |  "
-                f"UPI: ₹{float(totals.get('upi_sales', 0.0) or 0.0):,.2f}  |  "
-                f"Card: ₹{float(totals.get('card_sales', 0.0) or 0.0):,.2f}  |  "
-                f"Credit: ₹{float(totals.get('credit_sales', 0.0) or 0.0):,.2f}  |  "
                 f"Net Sales: ₹{float(totals.get('net_sales', 0.0) or 0.0):,.2f}  |  "
                 f"Net Purchase: ₹{float(totals.get('net_purchase', 0.0) or 0.0):,.2f}  |  "
                 f"Net Profit: ₹{float(totals.get('net_profit', 0.0) or 0.0):,.2f}"

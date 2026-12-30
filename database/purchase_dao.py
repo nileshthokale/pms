@@ -599,11 +599,7 @@ class PurchaseDAO:
         """
         from database import financial_year
 
-        eff_comp = (
-            SettingsDAO.is_composition_mode()
-            if is_composition is None
-            else bool(is_composition)
-        )
+        eff_comp = False
 
         conn = get_connection()
         try:
@@ -842,12 +838,7 @@ class PurchaseDAO:
                 assert_period_not_filed(old_row["voucher_date"], action="edit", cur=cur)
             assert_period_not_filed(voucher_date, action="edit", cur=cur)
 
-            if is_composition is not None:
-                eff_comp = bool(is_composition)
-            elif old_row and old_row["is_composition"]:
-                eff_comp = True
-            else:
-                eff_comp = SettingsDAO.is_composition_mode()
+            eff_comp = False
 
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_PURCHASE_INVOICE, invoice_id, cur=cur)

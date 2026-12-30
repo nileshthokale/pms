@@ -663,25 +663,7 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
         )
 
     # Line 2: Shop Address (centered, 8.0 pt on A6 / 8.5 pt on A5)
-    from database.settings_dao import is_composition_sale_record
-
-    is_comp = is_composition_sale_record(head)
     shop_addr = store.get("address") or ""
-    if is_comp:
-        # Show Bill of Supply cleanly on top-left and subtitle near address without shifting geometry
-        _draw_bold_text(
-            painter,
-            x=x0,
-            y=ry(h_y_start),
-            w=rw(40.0),
-            h=rh(4.5),
-            text="Bill of Supply",
-            pt_size=fonts["meta"],
-            align="left",
-            scale=scale,
-        )
-        if not shop_addr:
-            shop_addr = "Composition Taxable Person"
     addr_y = h_y_start + (6.5 if paper_size == "A5" else 5.2)
     _draw_bold_text(
         painter,
@@ -922,9 +904,7 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
 
     net_amt_y = prof["net_amt_y_mm"]
     left_parts: list[str] = []
-    if is_last and is_comp:
-        left_parts.append("Composition Taxable Person (Not eligible to collect tax)")
-    elif is_last and head.get("taxable_amount") is not None:
+    if is_last and head.get("taxable_amount") is not None:
         taxable_val = float(head.get("taxable_amount") or 0.0)
         cgst_val = float(head.get("cgst_amount") or 0.0)
         sgst_val = float(head.get("sgst_amount") or 0.0)
@@ -936,18 +916,6 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
                 f"Taxable: {taxable_val:.2f}  "
                 f"CGST: {cgst_val:.2f}  SGST: {sgst_val:.2f}"
             )
-    if is_last and (
-        str(bill_type).lower() == "split"
-        or float(head.get("upi_amount") or 0.0) > 0.005
-        or float(head.get("card_amount") or 0.0) > 0.005
-    ):
-        pay_parts = []
-        for lbl, key in (("Cash", "cash_amount"), ("UPI", "upi_amount"), ("Card", "card_amount"), ("Cr", "credit_amount")):
-            v = float(head.get(key) or 0.0)
-            if v > 0.005:
-                pay_parts.append(f"{lbl}:{v:.0f}" if abs(v - round(v)) < 0.005 else f"{lbl}:{v:.2f}")
-        if pay_parts:
-            left_parts.append(" ".join(pay_parts))
     if left_parts:
         left_info = "  |  ".join(left_parts)
         _draw_shrink_to_fit_bold(

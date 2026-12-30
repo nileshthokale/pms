@@ -964,11 +964,7 @@ class SalesDAO:
 
         raw_bno = None if bill_no is None else str(bill_no).strip()
         explicit_blank = (raw_bno == "") or (bill_no is None and patient_was_walkin)
-        eff_comp = (
-            SettingsDAO.is_composition_mode()
-            if is_composition is None
-            else bool(is_composition)
-        )
+        eff_comp = False
 
         conn = get_connection()
         try:
@@ -1019,16 +1015,26 @@ class SalesDAO:
                     items, customer_id, raw_patient_name, doctor_id, cur=cur
                 )
 
-            split_amounts, resolved_paid, resolved_sale_type = resolve_invoice_split(
-                sale_type=sale_type,
-                net_amount=net_amount,
-                paid_amount=paid_amount,
-                has_named_customer=is_named_customer(cur, customer_id),
-                cash_amount=cash_amount,
-                upi_amount=upi_amount,
-                card_amount=card_amount,
-                credit_amount=credit_amount,
-            )
+            if any(v is not None for v in (cash_amount, upi_amount, card_amount, credit_amount)):
+                split_amounts, resolved_paid, resolved_sale_type = resolve_invoice_split(
+                    sale_type=sale_type,
+                    net_amount=net_amount,
+                    paid_amount=paid_amount,
+                    has_named_customer=is_named_customer(cur, customer_id),
+                    cash_amount=cash_amount,
+                    upi_amount=upi_amount,
+                    card_amount=card_amount,
+                    credit_amount=credit_amount,
+                )
+            else:
+                split_amounts = {
+                    "cash_amount": None,
+                    "upi_amount": None,
+                    "card_amount": None,
+                    "credit_amount": None,
+                }
+                resolved_paid = round(float(paid_amount or 0.0), 2)
+                resolved_sale_type = str(sale_type or "Cash").strip() or "Cash"
 
             initial_bno = "" if explicit_blank else raw_bno
             if initial_bno and initial_bno.isdigit():
@@ -1265,12 +1271,7 @@ class SalesDAO:
                 assert_period_not_filed(old_sale_date, action="edit", cur=cur)
             assert_period_not_filed(sale_date, action="edit", cur=cur)
 
-            if is_composition is not None:
-                eff_comp = bool(is_composition)
-            elif old_row and old_row["is_composition"]:
-                eff_comp = True
-            else:
-                eff_comp = SettingsDAO.is_composition_mode()
+            eff_comp = False
 
             needs_generate = False
             if new_is_walkin:
@@ -1317,16 +1318,26 @@ class SalesDAO:
                     items, customer_id, raw_patient_name, doctor_id, cur=cur
                 )
 
-            split_amounts, resolved_paid, resolved_sale_type = resolve_invoice_split(
-                sale_type=sale_type,
-                net_amount=net_amount,
-                paid_amount=paid_amount,
-                has_named_customer=is_named_customer(cur, customer_id),
-                cash_amount=cash_amount,
-                upi_amount=upi_amount,
-                card_amount=card_amount,
-                credit_amount=credit_amount,
-            )
+            if any(v is not None for v in (cash_amount, upi_amount, card_amount, credit_amount)):
+                split_amounts, resolved_paid, resolved_sale_type = resolve_invoice_split(
+                    sale_type=sale_type,
+                    net_amount=net_amount,
+                    paid_amount=paid_amount,
+                    has_named_customer=is_named_customer(cur, customer_id),
+                    cash_amount=cash_amount,
+                    upi_amount=upi_amount,
+                    card_amount=card_amount,
+                    credit_amount=credit_amount,
+                )
+            else:
+                split_amounts = {
+                    "cash_amount": None,
+                    "upi_amount": None,
+                    "card_amount": None,
+                    "credit_amount": None,
+                }
+                resolved_paid = round(float(paid_amount or 0.0), 2)
+                resolved_sale_type = str(sale_type or "Cash").strip() or "Cash"
 
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_COUNTER_SALE, invoice_id, cur=cur)

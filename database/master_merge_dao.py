@@ -1208,8 +1208,8 @@ def merge_masters(
     reason: str = "",
     actor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Merge ``merge_id`` into ``keep_id`` atomically with verified pre-merge backup."""
-    effective_actor = require_admin_access(actor)
+    """Disabled: Duplicate Master Merge feature has been removed."""
+    raise RuntimeError("Duplicate Master Merge has been removed.")
     et = _normalize_entity_type(entity_type)
     keep_id = int(keep_id)
     merge_id = int(merge_id)

@@ -138,7 +138,6 @@ MENUS = {
         "Financial Year",
         "Shop & GST Settings",
         "Category Master",
-        "Duplicate Master Merge",
         "User Master",
         "Backup & Restore",
     ],

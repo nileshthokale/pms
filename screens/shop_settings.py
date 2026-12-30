@@ -161,24 +161,6 @@ class ShopSettingsPage(QWidget):
         rules_form.setSpacing(10)
         rules_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
-        self.gst_mode_combo = ui.style_combo(QComboBox())
-        self.gst_mode_combo.setFixedWidth(360)
-        self.gst_mode_combo.addItem("Regular Scheme (Default)", GST_MODE_REGULAR)
-        self.gst_mode_combo.addItem("Composition Scheme", GST_MODE_COMPOSITION)
-        self.gst_mode_combo.currentIndexChanged.connect(self._update_gst_mode_hint)
-        rules_form.addRow(
-            ui.style_label(QLabel("GST Registration Mode:")),
-            self.gst_mode_combo,
-        )
-
-        self._gst_mode_hint = ui.style_label(
-            QLabel(""),
-            dim=True,
-            bold=False,
-        )
-        self._gst_mode_hint.setWordWrap(True)
-        rules_form.addRow(QLabel(""), self._gst_mode_hint)
-
         self.gst_on_free_qty_combo = ui.style_combo(QComboBox())
         self.gst_on_free_qty_combo.setFixedWidth(360)
         self.gst_on_free_qty_combo.addItem("No - GST on Paid Qty only (Default)", False)
@@ -202,36 +184,6 @@ class ShopSettingsPage(QWidget):
 
         self._rules_section.add_row(rules_form)
         body.addWidget(self._rules_section)
-
-        # -- Section 3: GST Mode Switch Audit History --
-        self._mode_history_section = ui.FormSection("GST Mode Switch History (Audit Log)")
-        hist_hdr = QHBoxLayout()
-        hist_hdr.setSpacing(8)
-        self._mode_history_hint = ui.style_label(
-            QLabel("Every switch between Regular and Composition mode is permanently logged."),
-            dim=True,
-            bold=False,
-        )
-        hist_hdr.addWidget(self._mode_history_hint, 1)
-        self.refresh_history_btn = ui.ActionButton("Refresh History", "secondary")
-        self.refresh_history_btn.clicked.connect(self.load_mode_history)
-        hist_hdr.addWidget(self.refresh_history_btn)
-        self._mode_history_section.add_row(hist_hdr)
-
-        self.mode_history_table = QTableWidget(0, 4)
-        self.mode_history_table.setHorizontalHeaderLabels(
-            ["Switched At", "User", "Old Mode", "New Mode"]
-        )
-        ui.style_data_table(
-            self.mode_history_table,
-            stretch_columns=(0,),
-            resize_to_contents=(1, 2, 3),
-        )
-        self.mode_history_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.mode_history_table.setMinimumHeight(110)
-        self.mode_history_table.setMaximumHeight(160)
-        self._mode_history_section.add_widget(self.mode_history_table)
-        body.addWidget(self._mode_history_section)
 
         # -- Actions + Status --
         action_row = QHBoxLayout()
@@ -266,7 +218,6 @@ class ShopSettingsPage(QWidget):
                 self.dl_20_expiry_edit,
                 self.dl_21_expiry_edit,
                 self.dl_20c_expiry_edit,
-                self.gst_mode_combo,
                 self.gst_on_free_qty_combo,
             ],
             save_btn=self.save_btn,
@@ -390,17 +341,10 @@ class ShopSettingsPage(QWidget):
             self.shop_state_combo.setCurrentIndex(idx)
         self._update_code_badge()
 
-        gst_mode = SettingsDAO.get_gst_mode()
-        m_idx = self.gst_mode_combo.findData(gst_mode)
-        if m_idx >= 0:
-            self.gst_mode_combo.setCurrentIndex(m_idx)
-        self._update_gst_mode_hint()
-
         gst_on_free = SettingsDAO.is_gst_on_free_qty()
         f_idx = self.gst_on_free_qty_combo.findData(gst_on_free)
         if f_idx >= 0:
             self.gst_on_free_qty_combo.setCurrentIndex(f_idx)
-        self.load_mode_history()
         self._status_label.setText("")
 
     def _update_gst_mode_hint(self) -> None:
@@ -475,8 +419,6 @@ class ShopSettingsPage(QWidget):
         state_name = str(self.shop_state_combo.currentData() or "MAHARASHTRA").strip().upper()
         state_code = extract_gstin_state_code(gstin_norm) or state_to_code(state_name) or "27"
 
-        selected_mode = str(self.gst_mode_combo.currentData() or GST_MODE_REGULAR)
-
         dl_updates: dict[str, str] = {}
         for key, title, edit, _badge in self._dl_fields:
             raw_dl = edit.text().strip()
@@ -505,12 +447,10 @@ class ShopSettingsPage(QWidget):
             shop_state_code=state_code,
             shop_licence=self.shop_licence_edit.text().strip(),
             shop_jurisdiction=self.shop_jurisdiction_edit.text().strip(),
-            gst_mode=selected_mode,
             **dl_updates,
         )
         SettingsDAO.set_gst_on_free_qty(bool(self.gst_on_free_qty_combo.currentData()))
         self.shop_gstin_edit.setText(gstin_norm)
-        self.load_mode_history()
         for key, _title, edit, _badge in self._dl_fields:
             edit.setText(saved_profile.get(key, ""))
         self._update_dl_status_badges()
