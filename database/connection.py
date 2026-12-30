@@ -566,10 +566,13 @@ def init_database():
                 purchase_rate   REAL    DEFAULT 0.0,
                 net_rate        REAL    DEFAULT 0.0,
                 stock_qty       REAL    DEFAULT 0.0,
-                is_recalled     INTEGER DEFAULT 0,
-                recalled_at     TEXT    DEFAULT '',
-                recalled_reason TEXT    DEFAULT '',
-                recalled_by     TEXT    DEFAULT '',
+                is_recalled       INTEGER DEFAULT 0,
+                recalled_at       TEXT    DEFAULT '',
+                recalled_reason   TEXT    DEFAULT '',
+                recalled_by       TEXT    DEFAULT '',
+                is_quarantined    INTEGER DEFAULT 0,
+                quarantine_qty    REAL    DEFAULT 0.0,
+                quarantine_reason TEXT    DEFAULT '',
                 UNIQUE(item_id, batch_no)
             )
             """
@@ -658,7 +661,15 @@ def init_database():
                 settled_amount  REAL    DEFAULT 0.0,
                 settlement_status TEXT  DEFAULT 'UNSETTLED',
                 remarks         TEXT    DEFAULT '',
-                added_to_ledger TEXT    DEFAULT 'N'
+                added_to_ledger TEXT    DEFAULT 'N',
+                original_bill_id INTEGER DEFAULT NULL,
+                original_bill_no TEXT   DEFAULT '',
+                no_bill_reason  TEXT    DEFAULT '',
+                is_no_bill_return INTEGER DEFAULT 0,
+                exchange_sale_id INTEGER DEFAULT NULL,
+                exchange_sale_amount REAL DEFAULT 0.0,
+                exchange_diff_amount REAL DEFAULT 0.0,
+                exchange_diff_mode TEXT DEFAULT ''
             )
             """
         )
@@ -684,7 +695,9 @@ def init_database():
                 amount          REAL    DEFAULT 0.0,
                 return_reason   TEXT    DEFAULT '',
                 price_factor    REAL    DEFAULT 1.0,
-                is_pack_qty     INTEGER DEFAULT 0
+                is_pack_qty     INTEGER DEFAULT 0,
+                is_quarantined  INTEGER DEFAULT 0,
+                refund_basis    TEXT    DEFAULT ''
             )
             """
         )
@@ -710,7 +723,15 @@ def init_database():
                 settled_amount  REAL    DEFAULT 0.0,
                 settlement_status TEXT  DEFAULT 'UNSETTLED',
                 remarks         TEXT    DEFAULT '',
-                added_to_ledger TEXT    DEFAULT 'N'
+                added_to_ledger TEXT    DEFAULT 'N',
+                original_bill_id INTEGER DEFAULT NULL,
+                original_bill_no TEXT   DEFAULT '',
+                no_bill_reason  TEXT    DEFAULT '',
+                is_no_bill_return INTEGER DEFAULT 0,
+                exchange_sale_id INTEGER DEFAULT NULL,
+                exchange_sale_amount REAL DEFAULT 0.0,
+                exchange_diff_amount REAL DEFAULT 0.0,
+                exchange_diff_mode TEXT DEFAULT ''
             )
             """
         )
@@ -737,7 +758,9 @@ def init_database():
                 amount          REAL    DEFAULT 0.0,
                 return_reason   TEXT    DEFAULT '',
                 price_factor    REAL    DEFAULT 1.0,
-                is_pack_qty     INTEGER DEFAULT 0
+                is_pack_qty     INTEGER DEFAULT 0,
+                is_quarantined  INTEGER DEFAULT 0,
+                refund_basis    TEXT    DEFAULT ''
             )
             """
         )
@@ -1283,8 +1306,15 @@ def init_database():
                 ("igst_amount", "REAL DEFAULT NULL"),
                 ("is_composition", "INTEGER NOT NULL DEFAULT 0"),
             )),
+            ("stock_batches", (
+                ("is_quarantined", "INTEGER DEFAULT 0"),
+                ("quarantine_qty", "REAL DEFAULT 0.0"),
+                ("quarantine_reason", "TEXT DEFAULT ''"),
+            )),
             ("credit_note_items", (
                 ("is_pack_qty", "INTEGER DEFAULT 0"),
+                ("is_quarantined", "INTEGER DEFAULT 0"),
+                ("refund_basis", "TEXT DEFAULT ''"),
                 ("gst_percent", "REAL DEFAULT NULL"),
                 ("taxable_amount", "REAL DEFAULT NULL"),
                 ("cgst_amount", "REAL DEFAULT NULL"),
@@ -1297,6 +1327,14 @@ def init_database():
                 ("sgst_amount", "REAL DEFAULT NULL"),
                 ("igst_amount", "REAL DEFAULT NULL"),
                 ("total_gst_amount", "REAL DEFAULT NULL"),
+                ("original_bill_id", "INTEGER DEFAULT NULL"),
+                ("original_bill_no", "TEXT DEFAULT ''"),
+                ("no_bill_reason", "TEXT DEFAULT ''"),
+                ("is_no_bill_return", "INTEGER DEFAULT 0"),
+                ("exchange_sale_id", "INTEGER DEFAULT NULL"),
+                ("exchange_sale_amount", "REAL DEFAULT 0.0"),
+                ("exchange_diff_amount", "REAL DEFAULT 0.0"),
+                ("exchange_diff_mode", "TEXT DEFAULT ''"),
             )),
             ("debit_note_items", (
                 ("gst_percent", "REAL DEFAULT NULL"),

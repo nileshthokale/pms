@@ -31,6 +31,7 @@ VALID_ACTIONS = (
     "MERGE",
     "RECALL",
     "UNRECALL",
+    "NO_BILL_RETURN",
 )
 
 

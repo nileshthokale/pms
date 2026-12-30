@@ -116,6 +116,9 @@ class _ReturnItemRow:
         sgst_amount: float = 0.0,
         igst_amount: float = 0.0,
         tax_empty: bool = False,
+        is_quarantined: int = 0,
+        refund_basis: str = "",
+        net_rate: float = 0.0,
     ):
         self.item_id = item_id
         self.item_name = item_name
@@ -137,6 +140,9 @@ class _ReturnItemRow:
         self.sgst_amount = float(sgst_amount or 0.0)
         self.igst_amount = float(igst_amount or 0.0)
         self.tax_empty = bool(tax_empty)
+        self.is_quarantined = int(is_quarantined or 0)
+        self.refund_basis = str(refund_basis or "")
+        self.net_rate = float(net_rate or 0.0)
 
     def to_dict(self) -> dict:
         return {
@@ -157,6 +163,8 @@ class _ReturnItemRow:
             "cgst_amount": self.cgst_amount,
             "sgst_amount": self.sgst_amount,
             "igst_amount": self.igst_amount,
+            "is_quarantined": self.is_quarantined,
+            "refund_basis": self.refund_basis,
         }
 
 
@@ -565,6 +573,7 @@ class _ItemEntryBar(QWidget):
             "return_reason": self.reason_combo.currentText(),
             "price_factor": self.price_factor_combo.currentText(),
             "available_stock": float(batch_data.get("stock_qty", 0.0)),
+            "net_rate": float(batch_data.get("net_rate", 0.0) or 0.0),
         }
 
 
@@ -607,6 +616,9 @@ class _CreditNoteEntryDialog(QDialog):
         # 2. Header row (Type, Date, Customer, Less)
         self._build_header_row(root)
 
+        # 2b. Return Rules row (Original Bill / No-Bill Reason / Mode indicator)
+        self._build_return_rules_row(root)
+
         # 3. Item Entry Bar
         self._entry_bar = _ItemEntryBar(self)
         self._entry_bar.add_btn.clicked.connect(self._on_add_item)
@@ -639,6 +651,9 @@ class _CreditNoteEntryDialog(QDialog):
         gst_info_layout.addWidget(self._gst_summary_label, 0)
         self._gst_info_row.setVisible(False)
         root.addWidget(self._gst_info_row)
+
+        # 4b. Exchange Price Difference row (optional)
+        self._build_exchange_row(root)
 
         # 5. Bottom summary bar
         self._build_bottom_bar(root)
@@ -754,6 +769,154 @@ class _CreditNoteEntryDialog(QDialog):
         hl.addWidget(self.header_less_edit)
 
         parent_layout.addWidget(frame)
+
+    def _build_return_rules_row(self, parent_layout: QVBoxLayout):
+        p = _get_palette()
+        frame = QFrame()
+        frame.setStyleSheet(
+            f"background-color: {p['surface']}; border: 1px solid {p['border']}; border-radius: 3px;"
+        )
+        rl = QHBoxLayout(frame)
+        rl.setContentsMargins(10, 5, 10, 5)
+        rl.setSpacing(10)
+
+        def _lbl(text: str):
+            l = QLabel(text)
+            l.setStyleSheet(
+                f"color: {p['text']}; font-size: 12px; font-weight: bold; background: transparent;"
+            )
+            return l
+
+        self._orig_bill_id: int | None = None
+        rl.addWidget(_lbl("Orig Bill No :"))
+        self.orig_bill_no_edit = QLineEdit()
+        self.orig_bill_no_edit.setFixedWidth(180)
+        self.orig_bill_no_edit.setPlaceholderText("Optional bill no.")
+        self.orig_bill_no_edit.setToolTip("Link original sales bill number (leave blank for No-Bill return)")
+        self.orig_bill_no_edit.textChanged.connect(self._on_return_rule_inputs_changed)
+        rl.addWidget(self.orig_bill_no_edit)
+
+        self.no_bill_cb = QCheckBox("No-Bill Return (NetRate · Admin)")
+        self.no_bill_cb.setStyleSheet(
+            f"color: {p['text']}; font-size: 12px; font-weight: bold; background: transparent;"
+        )
+        self.no_bill_cb.toggled.connect(self._on_return_rule_inputs_changed)
+        rl.addWidget(self.no_bill_cb)
+
+        rl.addWidget(_lbl("No-Bill Reason :"))
+        self.no_bill_reason_edit = QLineEdit()
+        self.no_bill_reason_edit.setPlaceholderText("Mandatory when no original bill is linked")
+        self.no_bill_reason_edit.textChanged.connect(self._on_return_rule_inputs_changed)
+        rl.addWidget(self.no_bill_reason_edit, 1)
+
+        self.refund_basis_badge = QLabel("BILL RATE")
+        self.refund_basis_badge.setStyleSheet(
+            f"color: {p['accent']}; font-size: 11px; font-weight: bold; "
+            f"border: 1px solid {p['accent']}; border-radius: 3px; padding: 2px 6px; background: transparent;"
+        )
+        rl.addWidget(self.refund_basis_badge)
+
+        parent_layout.addWidget(frame)
+
+    def _build_exchange_row(self, parent_layout: QVBoxLayout):
+        p = _get_palette()
+        frame = QFrame()
+        frame.setStyleSheet(
+            f"background-color: {p['surface']}; border: 1px solid {p['border']}; border-radius: 3px;"
+        )
+        el = QHBoxLayout(frame)
+        el.setContentsMargins(10, 5, 10, 5)
+        el.setSpacing(10)
+
+        def _lbl(text: str):
+            l = QLabel(text)
+            l.setStyleSheet(
+                f"color: {p['text']}; font-size: 12px; font-weight: bold; background: transparent;"
+            )
+            return l
+
+        self._exchange_sale_id: int | None = None
+        el.addWidget(_lbl("Exchange Sale Amt :"))
+        self.exchange_sale_amt_edit = QLineEdit("0.00")
+        self.exchange_sale_amt_edit.setFixedWidth(100)
+        self.exchange_sale_amt_edit.setAlignment(Qt.AlignRight)
+        self.exchange_sale_amt_edit.setToolTip("Replacement sale invoice total (0.00 if not an exchange)")
+        self.exchange_sale_amt_edit.textChanged.connect(self._update_exchange_diff)
+        el.addWidget(self.exchange_sale_amt_edit)
+
+        el.addWidget(_lbl("Price Diff :"))
+        self.exchange_diff_edit = QLineEdit("0.00")
+        self.exchange_diff_edit.setReadOnly(True)
+        self.exchange_diff_edit.setFixedWidth(100)
+        self.exchange_diff_edit.setAlignment(Qt.AlignRight)
+        self.exchange_diff_edit.setToolTip("Exchange Sale Amount - Return Total Amount")
+        el.addWidget(self.exchange_diff_edit)
+
+        self.exchange_diff_hint = QLabel("")
+        self.exchange_diff_hint.setStyleSheet(
+            f"color: {p['text_dim']}; font-size: 12px; font-weight: bold; background: transparent;"
+        )
+        el.addWidget(self.exchange_diff_hint)
+
+        el.addStretch()
+
+        el.addWidget(_lbl("Diff Mode :"))
+        self.exchange_diff_mode_combo = ConstrainedComboBox()
+        self.exchange_diff_mode_combo.setFixedWidth(110)
+        self.exchange_diff_mode_combo.addItems(["", "Cash", "UPI", "Card", "Credit"])
+        el.addWidget(self.exchange_diff_mode_combo)
+
+        parent_layout.addWidget(frame)
+
+    def _on_return_rule_inputs_changed(self):
+        if getattr(self, "_populating", False):
+            return
+        p = _get_palette()
+        bill_no = self.orig_bill_no_edit.text().strip() if hasattr(self, "orig_bill_no_edit") else ""
+        if bill_no:
+            if hasattr(self, "no_bill_cb") and self.no_bill_cb.isChecked():
+                self.no_bill_cb.blockSignals(True)
+                self.no_bill_cb.setChecked(False)
+                self.no_bill_cb.blockSignals(False)
+            self.no_bill_reason_edit.setEnabled(False)
+            self.refund_basis_badge.setText("BILL RATE")
+            self.refund_basis_badge.setStyleSheet(
+                f"color: {p['accent']}; font-size: 11px; font-weight: bold; "
+                f"border: 1px solid {p['accent']}; border-radius: 3px; padding: 2px 6px; background: transparent;"
+            )
+        else:
+            self.no_bill_reason_edit.setEnabled(True)
+            is_explicit_nb = hasattr(self, "no_bill_cb") and self.no_bill_cb.isChecked()
+            if is_explicit_nb or self.no_bill_reason_edit.text().strip():
+                self.refund_basis_badge.setText("NET RATE (ADMIN)")
+                self.refund_basis_badge.setStyleSheet(
+                    f"color: {p['warning']}; font-size: 11px; font-weight: bold; "
+                    f"border: 1px solid {p['warning']}; border-radius: 3px; padding: 2px 6px; background: transparent;"
+                )
+            else:
+                self.refund_basis_badge.setText("NO BILL -> NET RATE")
+                self.refund_basis_badge.setStyleSheet(
+                    f"color: {p['text_dim']}; font-size: 11px; font-weight: bold; "
+                    f"border: 1px solid {p['border']}; border-radius: 3px; padding: 2px 6px; background: transparent;"
+                )
+
+    def _update_exchange_diff(self):
+        if not hasattr(self, "exchange_sale_amt_edit"):
+            return
+        ex_amt = max(0.0, _safe_float(self.exchange_sale_amt_edit.text(), 0.0))
+        ret_total = _safe_float(self.total_amount_val.text(), 0.0) if hasattr(self, "total_amount_val") else 0.0
+        if ex_amt <= 0 and not getattr(self, "_exchange_sale_id", None):
+            self.exchange_diff_edit.setText("0.00")
+            self.exchange_diff_hint.setText("")
+            return
+        diff = CreditNoteDAO.compute_exchange_difference(ex_amt, ret_total)
+        self.exchange_diff_edit.setText(f"{diff:.2f}")
+        if diff > 0:
+            self.exchange_diff_hint.setText("Customer Pays Extra")
+        elif diff < 0:
+            self.exchange_diff_hint.setText("Shop Refunds Balance")
+        else:
+            self.exchange_diff_hint.setText("Even Exchange")
 
     def _focus_entry_item(self):
         if hasattr(self, "_entry_bar"):
@@ -956,6 +1119,17 @@ class _CreditNoteEntryDialog(QDialog):
             else:
                 self.header_less_edit.setText("0%")
 
+            # Return rules & Exchange restoration
+            self._orig_bill_id = cn.get("original_bill_id")
+            self.orig_bill_no_edit.setText(str(cn.get("original_bill_no") or ""))
+            self.no_bill_cb.setChecked(bool(cn.get("is_no_bill_return")))
+            self.no_bill_reason_edit.setText(str(cn.get("no_bill_reason") or ""))
+            self._exchange_sale_id = cn.get("exchange_sale_id")
+            self.exchange_sale_amt_edit.setText(f"{float(cn.get('exchange_sale_amount') or 0.0):.2f}")
+            mode_val = str(cn.get("exchange_diff_mode") or "")
+            idx_mode = self.exchange_diff_mode_combo.findText(mode_val)
+            self.exchange_diff_mode_combo.setCurrentIndex(idx_mode if idx_mode >= 0 else 0)
+
             # Load items
             items = CreditNoteDAO.get_items(cn["id"])
             self._item_rows.clear()
@@ -976,12 +1150,16 @@ class _CreditNoteEntryDialog(QDialog):
                         return_reason=it.get("return_reason", "Sales Return"),
                         price_factor="RATE" if it.get("price_factor", 1.0) == 0.0 else "MRP",
                         price_factor_num=float(it.get("price_factor", 1.0)),
+                        is_quarantined=int(it.get("is_quarantined", 0) or 0),
+                        refund_basis=str(it.get("refund_basis") or ""),
                     )
                 )
             self._refresh_table()
             self._recalc_totals()
         finally:
             self._populating = False
+        self._on_return_rule_inputs_changed()
+        self._update_exchange_diff()
 
     def _on_add_item(self):
         data = self._entry_bar.get_current_data()
@@ -1001,8 +1179,16 @@ class _CreditNoteEntryDialog(QDialog):
 
         p_factor = pack_factor(data["pack_size"])
 
-        # Customer return calculates loose unit price from either MRP or Rate:
-        if data["price_factor"] == "RATE":
+        # Customer return calculates loose unit price from either NetRate (no-bill) or MRP/Rate:
+        is_explicit_no_bill = (
+            hasattr(self, "no_bill_cb")
+            and self.no_bill_cb.isChecked()
+            and not self.orig_bill_no_edit.text().strip()
+        )
+        if is_explicit_no_bill:
+            base_rate = float(data.get("net_rate", 0.0) or 0.0) or data["rate"]
+            unit_price = base_rate / p_factor
+        elif data["price_factor"] == "RATE":
             unit_price = data["rate"] / p_factor
         else:
             unit_price = data["mrp"] / p_factor
@@ -1012,19 +1198,30 @@ class _CreditNoteEntryDialog(QDialog):
         disc_amt = round(gross * (less_pct / 100.0), 2)
         amount = round(gross - disc_amt, 2)
 
-        # Inventory check for expired or damaged items
+        # Inventory check for expired, near-expiry (<= threshold days), or damaged items
+        v_date_str = self.date_edit.date().toString("yyyy-MM-dd")
+        exp_q, exp_reason = CreditNoteDAO.classify_return_expiry(
+            data["expiry"], return_date=v_date_str
+        )
         is_exp = SalesDAO.is_expired(data["expiry"])
         reason_lower = data["return_reason"].lower()
-        is_dmg = any(w in reason_lower for w in ["damage", "breakage", "defect", "expired", "waste"])
+        is_dmg = any(w in reason_lower for w in ["damage", "breakage", "defect", "expired", "waste", "quarantine"])
+        is_quar = 1 if (exp_q or is_exp or is_dmg) else 0
 
-        if is_exp or is_dmg:
-            status_text = "EXPIRED" if is_exp else "DAMAGED/BREAKAGE"
+        if is_quar:
+            if exp_reason == "EXPIRED" or is_exp:
+                status_text = "EXPIRED"
+            elif exp_reason == "NEAR_EXPIRY":
+                days = CreditNoteDAO.get_near_expiry_quarantine_days()
+                status_text = f"NEAR-EXPIRY (≤{days} DAYS)"
+            else:
+                status_text = "DAMAGED/BREAKAGE"
             QMessageBox.information(
                 self,
-                "Unsellable Stock Notice",
+                "Quarantine Stock Notice",
                 f"Item '{data['item_name']}' is marked as {status_text}.\n\n"
-                "According to pharmacy safety rules, this returned stock will NOT "
-                "be added back into saleable inventory.",
+                "According to pharmacy safety rules, this returned stock will be "
+                "placed in QUARANTINE and will NOT be added back into sellable inventory.",
             )
 
         row = _ReturnItemRow(
@@ -1040,8 +1237,11 @@ class _CreditNoteEntryDialog(QDialog):
             less_amount=disc_amt,
             amount=amount,
             return_reason=data["return_reason"],
-            price_factor=data["price_factor"],
+            price_factor="NET_RATE" if is_explicit_no_bill else data["price_factor"],
             price_factor_num=1.0,
+            is_quarantined=is_quar,
+            refund_basis="NET_RATE" if is_explicit_no_bill else "BILL_RATE",
+            net_rate=float(data.get("net_rate", 0.0) or 0.0),
         )
         self._item_rows.append(row)
         self._refresh_table()
@@ -1283,6 +1483,7 @@ class _CreditNoteEntryDialog(QDialog):
 
         self.total_items_val.setText(str(total_items))
         self.total_amount_val.setText(f"{total_amount:.2f}")
+        self._update_exchange_diff()
 
     def _on_save(self):
         v_date_str = self.date_edit.date().toString("yyyy-MM-dd")
@@ -1309,6 +1510,19 @@ class _CreditNoteEntryDialog(QDialog):
         voucher_time = self.banner_time_lbl.text() or datetime.now().strftime("%I:%M %p")
         cn_date = voucher_date
 
+        orig_bill_no = self.orig_bill_no_edit.text().strip() if hasattr(self, "orig_bill_no_edit") else ""
+        orig_bill_id = getattr(self, "_orig_bill_id", None) if orig_bill_no else None
+        no_bill_reason = self.no_bill_reason_edit.text().strip() if hasattr(self, "no_bill_reason_edit") else ""
+        is_no_bill = 0 if (orig_bill_id or orig_bill_no) else 1
+        ex_sale_amt = max(0.0, _safe_float(self.exchange_sale_amt_edit.text(), 0.0)) if hasattr(self, "exchange_sale_amt_edit") else 0.0
+        ex_sale_id = getattr(self, "_exchange_sale_id", None)
+        ex_diff_mode = self.exchange_diff_mode_combo.currentText().strip() if hasattr(self, "exchange_diff_mode_combo") else ""
+        ex_diff_amt = (
+            CreditNoteDAO.compute_exchange_difference(ex_sale_amt, total_amount)
+            if (ex_sale_id or ex_sale_amt > 0)
+            else 0.0
+        )
+
         header = {
             "voucher_no": (
                 getattr(self, "_full_voucher_no", "")
@@ -1331,6 +1545,14 @@ class _CreditNoteEntryDialog(QDialog):
             "igst_amount": hdr_igst,
             "total_gst_amount": hdr_gst,
             "remarks": "",
+            "original_bill_id": orig_bill_id,
+            "original_bill_no": orig_bill_no,
+            "no_bill_reason": no_bill_reason,
+            "is_no_bill_return": is_no_bill,
+            "exchange_sale_id": ex_sale_id,
+            "exchange_sale_amount": ex_sale_amt,
+            "exchange_diff_amount": ex_diff_amt,
+            "exchange_diff_mode": ex_diff_mode,
         }
         items_data = [r.to_dict() for r in self._item_rows]
 
@@ -1342,6 +1564,8 @@ class _CreditNoteEntryDialog(QDialog):
             self._saved = True
             QMessageBox.information(self, "Success", "Credit Note saved successfully.")
             self.accept()
+        except auth.PermissionDenied as e:
+            QMessageBox.warning(self, "Permission Denied", str(e))
         except ValueError as e:
             QMessageBox.warning(self, "Validation", str(e))
         except Exception as e:

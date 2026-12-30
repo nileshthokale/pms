@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional, List
 
@@ -9,16 +10,401 @@ from database.accounting_posting import (
     SOURCE_CREDIT_NOTE,
     posting_engine,
 )
+from database.expiry_report_dao import parse_expiry
 from database.sales_dao import (
     SalesDAO,
     _resolve_item_gst_percent,
     _resolve_sale_inter_state,
 )
+from database.settings_dao import SettingsDAO
 from database.tax_structures import compute_gst_split
+
+DEFAULT_NEAR_EXPIRY_QUARANTINE_DAYS = 30
+SETTING_NEAR_EXPIRY_QUARANTINE_DAYS = "near_expiry_quarantine_days"
+REFUND_BASIS_BILL_RATE = "BILL_RATE"
+REFUND_BASIS_NET_RATE = "NET_RATE"
+VALID_EXCHANGE_DIFF_MODES = ("Cash", "UPI", "Card", "Credit")
+_EXCHANGE_MODE_MAP = {m.lower(): m for m in VALID_EXCHANGE_DIFF_MODES}
+_RETURN_RULE_HEADER_KEYS = (
+    "original_bill_id",
+    "original_bill_no",
+    "no_bill_reason",
+    "is_no_bill_return",
+    "enforce_no_bill_rules",
+)
+_UNSELLABLE_REASONS = ("Breakage/Damage", "Expiry Return", "Quarantine")
+_UNSELLABLE_KEYWORDS = ("damage", "breakage", "defect", "expired", "waste", "quarantine")
 
 
 def _r2(val: Decimal) -> Decimal:
     return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def get_near_expiry_quarantine_days() -> int:
+    """Return configured near-expiry quarantine threshold in days (default 30)."""
+    try:
+        raw = SettingsDAO.get(
+            SETTING_NEAR_EXPIRY_QUARANTINE_DAYS,
+            str(DEFAULT_NEAR_EXPIRY_QUARANTINE_DAYS),
+        )
+        val = int(str(raw).strip())
+        return max(0, val)
+    except (TypeError, ValueError):
+        return DEFAULT_NEAR_EXPIRY_QUARANTINE_DAYS
+
+
+def parse_return_date(value: object) -> Optional[date]:
+    """Parse an ISO / DD-MM-YYYY / DD/MM/YYYY return date, falling back to today."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_return_expiry(expiry: object) -> Optional[date]:
+    """Reuse ``expiry_report_dao.parse_expiry`` and also handle DD-MM-YYYY / DD/MM/YYYY."""
+    parsed = parse_expiry(expiry)
+    if parsed is not None:
+        return parsed
+    text = str(expiry or "").strip()
+    if not text:
+        return None
+    for fmt in ("%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def classify_return_expiry(
+    expiry: object,
+    *,
+    return_date: date | datetime | str | None = None,
+    near_expiry_days: int | None = None,
+) -> tuple[bool, str]:
+    """Return ``(should_quarantine, reason)`` for a returned item expiry.
+
+    Reuses ``expiry_report_dao.parse_expiry`` semantics:
+      - ``expiry_date < ref_date`` => ``(True, 'EXPIRED')``
+      - ``ref_date <= expiry_date <= ref_date + threshold`` => ``(True, 'NEAR_EXPIRY')``
+      - otherwise / blank / unparseable => ``(False, '')``
+    """
+    exp_date = parse_return_expiry(expiry)
+    if exp_date is None:
+        return False, ""
+    ref_date = parse_return_date(return_date) or date.today()
+    threshold = (
+        get_near_expiry_quarantine_days()
+        if near_expiry_days is None
+        else max(0, int(near_expiry_days))
+    )
+    if exp_date < ref_date:
+        return True, "EXPIRED"
+    if threshold > 0 and exp_date <= ref_date + timedelta(days=threshold):
+        return True, "NEAR_EXPIRY"
+    return False, ""
+
+
+def _is_unsellable_reason(reason: object) -> bool:
+    raw = str(reason or "").strip()
+    if not raw:
+        return False
+    if raw in _UNSELLABLE_REASONS:
+        return True
+    low = raw.lower()
+    return any(w in low for w in _UNSELLABLE_KEYWORDS)
+
+
+def normalize_exchange_diff_mode(mode: object, *, required: bool = False) -> str:
+    """Validate and normalize exchange price difference mode (Cash/UPI/Card/Credit)."""
+    raw = str(mode or "").strip()
+    if not raw:
+        if required:
+            raise ValueError(
+                "Exchange difference mode is required (Cash, UPI, Card, or Credit)."
+            )
+        return ""
+    canonical = _EXCHANGE_MODE_MAP.get(raw.lower())
+    if canonical is None:
+        raise ValueError(
+            f"Invalid exchange difference mode {raw!r}. "
+            f"Expected one of: {', '.join(VALID_EXCHANGE_DIFF_MODES)}."
+        )
+    return canonical
+
+
+def compute_exchange_difference(
+    exchange_sale_amount: float, return_total_amount: float
+) -> float:
+    """Return ``exchange_sale_amount - return_total_amount`` rounded to 2 decimals.
+
+    Positive => customer pays extra; negative => shop refunds balance; 0 => even.
+    """
+    return round(
+        float(exchange_sale_amount or 0.0) - float(return_total_amount or 0.0), 2
+    )
+
+
+def _resolve_item_pack_net_rate(
+    cur: sqlite3.Cursor,
+    item_id: int | None,
+    stock_batch_id: int | None,
+) -> float:
+    """Resolve per-pack NetRate for a no-bill return (never falls back to MRP).
+
+    Priority: ``stock_batches.net_rate`` -> ``stock_batches.purchase_rate``
+    -> ``items.rate`` -> ``0.0``.
+    """
+    if stock_batch_id:
+        b = cur.execute(
+            "SELECT net_rate, purchase_rate FROM stock_batches WHERE id = ?",
+            (stock_batch_id,),
+        ).fetchone()
+        if b is not None:
+            nr = float(b["net_rate"] or 0.0)
+            if nr > 0:
+                return nr
+            pr = float(b["purchase_rate"] or 0.0)
+            if pr > 0:
+                return pr
+    if item_id:
+        it = cur.execute(
+            "SELECT rate FROM items WHERE id = ?",
+            (item_id,),
+        ).fetchone()
+        if it is not None:
+            ir = float(it["rate"] or 0.0)
+            if ir > 0:
+                return ir
+    return 0.0
+
+
+def _resolve_return_rule_metadata(
+    cur: sqlite3.Cursor,
+    header: dict,
+    *,
+    actor: dict | None = None,
+    existing_cn: sqlite3.Row | None = None,
+) -> dict:
+    """Validate original-bill / no-bill return rules and exchange fields."""
+    from database import auth
+
+    has_explicit_keys = any(k in header for k in _RETURN_RULE_HEADER_KEYS)
+    effective_user = actor if actor is not None else getattr(auth.session, "user", None)
+    is_signed_in_non_admin = (
+        effective_user is not None
+        and (
+            not isinstance(effective_user, dict)
+            or not effective_user.get("is_active")
+            or effective_user.get("role") != auth.ROLE_ADMIN
+        )
+    )
+
+    if "original_bill_id" in header:
+        raw_bid = header.get("original_bill_id")
+        original_bill_id = int(raw_bid) if raw_bid not in (None, "", 0, "0") else None
+    elif existing_cn is not None:
+        original_bill_id = existing_cn["original_bill_id"]
+    else:
+        original_bill_id = None
+
+    if "original_bill_no" in header:
+        original_bill_no = str(header.get("original_bill_no") or "").strip()
+    elif existing_cn is not None:
+        original_bill_no = str(existing_cn["original_bill_no"] or "").strip()
+    else:
+        original_bill_no = ""
+
+    # If bill id given without bill no (or vice versa), resolve from sales_invoices when found
+    if original_bill_id and not original_bill_no:
+        srow = cur.execute(
+            "SELECT bill_no FROM sales_invoices WHERE id = ?",
+            (original_bill_id,),
+        ).fetchone()
+        if srow:
+            original_bill_no = str(srow["bill_no"] or "").strip()
+    elif original_bill_no and not original_bill_id:
+        srow = cur.execute(
+            "SELECT id FROM sales_invoices WHERE bill_no = ? LIMIT 1",
+            (original_bill_no,),
+        ).fetchone()
+        if srow:
+            original_bill_id = int(srow["id"])
+
+    if "no_bill_reason" in header:
+        no_bill_reason = str(header.get("no_bill_reason") or "").strip()
+    elif existing_cn is not None:
+        no_bill_reason = str(existing_cn["no_bill_reason"] or "").strip()
+    else:
+        no_bill_reason = ""
+
+    has_original_bill = bool(original_bill_id) or bool(original_bill_no)
+    explicit_no_bill_flag = bool(header.get("is_no_bill_return"))
+    existing_was_no_bill = bool(
+        existing_cn is not None and existing_cn["is_no_bill_return"]
+    )
+
+    enforce_no_bill = (not has_original_bill) and (
+        explicit_no_bill_flag
+        or has_explicit_keys
+        or existing_was_no_bill
+        or is_signed_in_non_admin
+    )
+
+    if has_original_bill:
+        is_no_bill_return = 0
+        no_bill_reason = ""
+    elif enforce_no_bill:
+        if is_signed_in_non_admin:
+            raise auth.PermissionDenied(
+                "ADMIN permission is required to process a return without an original bill."
+            )
+        if not no_bill_reason:
+            raise ValueError(
+                "A mandatory non-empty reason is required for returns without an original bill."
+            )
+        is_no_bill_return = 1
+    else:
+        is_no_bill_return = 0
+
+    # Exchange metadata
+    raw_ex_id = header.get("exchange_sale_id") if "exchange_sale_id" in header else (
+        existing_cn["exchange_sale_id"] if existing_cn is not None else None
+    )
+    exchange_sale_id = int(raw_ex_id) if raw_ex_id not in (None, "", 0, "0") else None
+
+    if "exchange_sale_amount" in header and header.get("exchange_sale_amount") is not None:
+        exchange_sale_amount = round(float(header.get("exchange_sale_amount") or 0.0), 2)
+    elif exchange_sale_id and existing_cn is None:
+        srow = cur.execute(
+            "SELECT net_amount FROM sales_invoices WHERE id = ?",
+            (exchange_sale_id,),
+        ).fetchone()
+        exchange_sale_amount = round(float(srow["net_amount"] or 0.0), 2) if srow else 0.0
+    elif existing_cn is not None and "exchange_sale_amount" not in header:
+        exchange_sale_amount = round(float(existing_cn["exchange_sale_amount"] or 0.0), 2)
+    else:
+        exchange_sale_amount = 0.0
+
+    if exchange_sale_amount < 0:
+        raise ValueError("Exchange sale amount cannot be negative.")
+
+    if exchange_sale_id and exchange_sale_amount <= 0:
+        srow = cur.execute(
+            "SELECT net_amount FROM sales_invoices WHERE id = ?",
+            (exchange_sale_id,),
+        ).fetchone()
+        if srow:
+            exchange_sale_amount = round(float(srow["net_amount"] or 0.0), 2)
+
+    raw_ex_mode = header.get("exchange_diff_mode") if "exchange_diff_mode" in header else (
+        existing_cn["exchange_diff_mode"] if existing_cn is not None else ""
+    )
+    has_exchange = bool(exchange_sale_id) or exchange_sale_amount > 0
+    exchange_diff_mode = normalize_exchange_diff_mode(
+        raw_ex_mode, required=False
+    )
+
+    return {
+        "original_bill_id": original_bill_id,
+        "original_bill_no": original_bill_no,
+        "no_bill_reason": no_bill_reason,
+        "is_no_bill_return": is_no_bill_return,
+        "enforce_no_bill": enforce_no_bill,
+        "exchange_sale_id": exchange_sale_id,
+        "exchange_sale_amount": exchange_sale_amount,
+        "exchange_diff_mode": exchange_diff_mode,
+        "has_exchange": has_exchange,
+    }
+
+
+def _apply_no_bill_net_rate_pricing(
+    cur: sqlite3.Cursor,
+    items: list[dict],
+    *,
+    discount_pct: float,
+    less_amount: float,
+) -> tuple[list[dict], float, float]:
+    """Re-price all return lines on ``NET_RATE`` basis (never MRP) for no-bill returns."""
+    from database.purchase_dao import pack_factor
+
+    repriced: list[dict] = []
+    subtotal = 0.0
+    for itm in items:
+        item_copy = dict(itm)
+        ret_qty = float(item_copy.get("return_qty", 0.0) or 0.0)
+        if ret_qty < 0:
+            raise ValueError("Return quantity cannot be negative")
+        pack_net_rate = _resolve_item_pack_net_rate(
+            cur,
+            item_copy.get("item_id"),
+            item_copy.get("stock_batch_id"),
+        )
+        pf = pack_factor(item_copy.get("pack_size") or "1")
+        is_pack_qty = bool(item_copy.get("is_pack_qty"))
+        unit_rate = pack_net_rate if is_pack_qty else (pack_net_rate / pf if pf else pack_net_rate)
+        gross = round(ret_qty * unit_rate, 2)
+        line_less = round(max(0.0, float(item_copy.get("less_amount") or 0.0)), 2)
+        if line_less > gross:
+            line_less = gross
+        line_amt = max(0.0, round(gross - line_less, 2))
+        item_copy["rate"] = round(pack_net_rate, 2)
+        item_copy["less_amount"] = line_less
+        item_copy["amount"] = line_amt
+        item_copy["refund_basis"] = REFUND_BASIS_NET_RATE
+        # Clear any pre-supplied GST split so it recomputes from the NetRate amount
+        for k in ("taxable_amount", "cgst_amount", "sgst_amount", "igst_amount"):
+            item_copy.pop(k, None)
+        subtotal = round(subtotal + line_amt, 2)
+        repriced.append(item_copy)
+
+    if discount_pct > 0:
+        hdr_less = round(subtotal * (min(100.0, max(0.0, discount_pct)) / 100.0), 2)
+    else:
+        hdr_less = min(max(0.0, round(float(less_amount or 0.0), 2)), subtotal)
+    new_total = max(0.0, round(subtotal - hdr_less, 2))
+    return repriced, new_total, hdr_less
+
+
+def _reconcile_batch_quarantine_flag(
+    cur: sqlite3.Cursor, stock_batch_id: int, ref_date: date | None = None
+) -> None:
+    """Clear batch quarantine flag only when quarantine_qty hits 0 and no active reason remains."""
+    row = cur.execute(
+        "SELECT expiry, COALESCE(quarantine_qty, 0.0) AS quarantine_qty "
+        "FROM stock_batches WHERE id = ?",
+        (stock_batch_id,),
+    ).fetchone()
+    if row is None:
+        return
+    if float(row["quarantine_qty"] or 0.0) > 0.0001:
+        return
+    other = cur.execute(
+        "SELECT 1 FROM credit_note_items "
+        "WHERE stock_batch_id = ? AND COALESCE(is_quarantined, 0) = 1 LIMIT 1",
+        (stock_batch_id,),
+    ).fetchone()
+    if other is not None:
+        return
+    exp_q, _ = classify_return_expiry(row["expiry"] or "", return_date=ref_date)
+    if not exp_q:
+        cur.execute(
+            "UPDATE stock_batches SET is_quarantined = 0, quarantine_qty = 0.0, "
+            "quarantine_reason = '' WHERE id = ?",
+            (stock_batch_id,),
+        )
 
 
 def _prepare_credit_note_items_and_gst(
@@ -223,7 +609,15 @@ class CreditNoteDAO:
                        COALESCE(c.less_amount, 0.0) AS less_amount,
                        COALESCE(c.added_to_ledger, 'N') AS added_to_ledger,
                        COALESCE(c.settled_amount, 0.0) AS settled_amount,
-                       COALESCE(c.settlement_status, 'UNSETTLED') AS settlement_status
+                       COALESCE(c.settlement_status, 'UNSETTLED') AS settlement_status,
+                       c.original_bill_id,
+                       COALESCE(c.original_bill_no, '') AS original_bill_no,
+                       COALESCE(c.no_bill_reason, '') AS no_bill_reason,
+                       COALESCE(c.is_no_bill_return, 0) AS is_no_bill_return,
+                       c.exchange_sale_id,
+                       COALESCE(c.exchange_sale_amount, 0.0) AS exchange_sale_amount,
+                       COALESCE(c.exchange_diff_amount, 0.0) AS exchange_diff_amount,
+                       COALESCE(c.exchange_diff_mode, '') AS exchange_diff_mode
                 FROM credit_notes c
                 LEFT JOIN customers cu ON cu.id = c.customer_id
                 LEFT JOIN account_ledgers al ON al.id = cu.ledger_id
@@ -253,7 +647,15 @@ class CreditNoteDAO:
                        COALESCE(c.less_amount, 0.0) AS less_amount,
                        COALESCE(c.added_to_ledger, 'N') AS added_to_ledger,
                        COALESCE(c.settled_amount, 0.0) AS settled_amount,
-                       COALESCE(c.settlement_status, 'UNSETTLED') AS settlement_status
+                       COALESCE(c.settlement_status, 'UNSETTLED') AS settlement_status,
+                       c.original_bill_id,
+                       COALESCE(c.original_bill_no, '') AS original_bill_no,
+                       COALESCE(c.no_bill_reason, '') AS no_bill_reason,
+                       COALESCE(c.is_no_bill_return, 0) AS is_no_bill_return,
+                       c.exchange_sale_id,
+                       COALESCE(c.exchange_sale_amount, 0.0) AS exchange_sale_amount,
+                       COALESCE(c.exchange_diff_amount, 0.0) AS exchange_diff_amount,
+                       COALESCE(c.exchange_diff_mode, '') AS exchange_diff_mode
                 FROM credit_notes c
                 LEFT JOIN customers cu ON cu.id = c.customer_id
                 LEFT JOIN account_ledgers al ON al.id = cu.ledger_id
@@ -278,6 +680,8 @@ class CreditNoteDAO:
                        ci.pack_size, ci.rate, ci.mrp,
                        ci.return_qty, ci.less_amount, ci.amount,
                        ci.return_reason, ci.price_factor,
+                       COALESCE(ci.is_quarantined, 0) AS is_quarantined,
+                       COALESCE(ci.refund_basis, '') AS refund_basis,
                        ci.gst_percent, ci.taxable_amount,
                        ci.cgst_amount, ci.sgst_amount, ci.igst_amount
                 FROM credit_note_items ci
@@ -335,7 +739,15 @@ class CreditNoteDAO:
                        COALESCE(c.less_amount, 0.0) AS less_amount,
                        COALESCE(c.added_to_ledger, 'N') AS added_to_ledger,
                        COALESCE(c.settled_amount, 0.0) AS settled_amount,
-                       COALESCE(c.settlement_status, 'UNSETTLED') AS settlement_status
+                       COALESCE(c.settlement_status, 'UNSETTLED') AS settlement_status,
+                       c.original_bill_id,
+                       COALESCE(c.original_bill_no, '') AS original_bill_no,
+                       COALESCE(c.no_bill_reason, '') AS no_bill_reason,
+                       COALESCE(c.is_no_bill_return, 0) AS is_no_bill_return,
+                       c.exchange_sale_id,
+                       COALESCE(c.exchange_sale_amount, 0.0) AS exchange_sale_amount,
+                       COALESCE(c.exchange_diff_amount, 0.0) AS exchange_diff_amount,
+                       COALESCE(c.exchange_diff_mode, '') AS exchange_diff_mode
                 FROM credit_notes c
                 LEFT JOIN customers cu ON cu.id = c.customer_id
                 LEFT JOIN account_ledgers al ON al.id = cu.ledger_id
@@ -358,7 +770,10 @@ class CreditNoteDAO:
                 """
                 SELECT sb.id, sb.item_id, sb.batch_no, sb.expiry,
                        sb.pack_size, sb.mrp, sb.purchase_rate, sb.net_rate,
-                       sb.stock_qty
+                       sb.stock_qty,
+                       COALESCE(sb.is_quarantined, 0) AS is_quarantined,
+                       COALESCE(sb.quarantine_qty, 0.0) AS quarantine_qty,
+                       COALESCE(sb.quarantine_reason, '') AS quarantine_reason
                 FROM stock_batches sb
                 WHERE sb.item_id = ?
                 ORDER BY sb.expiry ASC, sb.id ASC
@@ -368,19 +783,59 @@ class CreditNoteDAO:
             rows = [dict(r) for r in cur.fetchall()]
             for b in rows:
                 b["is_expired"] = SalesDAO.is_expired(b.get("expiry") or "")
+                exp_q, exp_reason = classify_return_expiry(b.get("expiry") or "")
+                b["is_near_expiry"] = exp_reason == "NEAR_EXPIRY"
+                b["quarantine_check_reason"] = exp_reason if exp_q else ""
             return rows
         finally:
             conn.close()
 
+    @staticmethod
+    def get_quarantined_batches() -> list[dict]:
+        """Return stock batches currently holding quarantined quantity or flagged quarantined."""
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT sb.id, sb.item_id, i.item_name, sb.batch_no, sb.expiry,
+                       sb.pack_size, sb.mrp, sb.purchase_rate, sb.net_rate,
+                       sb.stock_qty,
+                       COALESCE(sb.is_quarantined, 0) AS is_quarantined,
+                       COALESCE(sb.quarantine_qty, 0.0) AS quarantine_qty,
+                       COALESCE(sb.quarantine_reason, '') AS quarantine_reason
+                FROM stock_batches sb
+                LEFT JOIN items i ON i.id = sb.item_id
+                WHERE COALESCE(sb.is_quarantined, 0) = 1
+                   OR COALESCE(sb.quarantine_qty, 0.0) > 0
+                ORDER BY sb.expiry ASC, sb.id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    # Expose module-level helpers as staticmethods for convenient caller discovery
+    get_near_expiry_quarantine_days = staticmethod(get_near_expiry_quarantine_days)
+    classify_return_expiry = staticmethod(classify_return_expiry)
+    compute_exchange_difference = staticmethod(compute_exchange_difference)
+    normalize_exchange_diff_mode = staticmethod(normalize_exchange_diff_mode)
+
     # ── write (single transaction) ─────────────────────────────────────
     @staticmethod
-    def insert_credit_note(header: dict, items: list[dict]) -> int:
+    def insert_credit_note(
+        header: dict,
+        items: list[dict],
+        *,
+        actor: dict | None = None,
+    ) -> int:
         from database import financial_year
 
         conn = get_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
+
+            rr = _resolve_return_rule_metadata(cur, header, actor=actor)
 
             if "add_to_ledger" in header:
                 add_to_ledger = bool(header["add_to_ledger"])
@@ -390,10 +845,36 @@ class CreditNoteDAO:
                 add_to_ledger = float(header.get("ledger_amount", 0.0)) > 0
 
             added_to_ledger = "Y" if add_to_ledger else "N"
-            total_amount = round(float(header.get("total_amount", 0.0)), 2)
-            ledger_amount = total_amount if add_to_ledger else 0.0
             discount_pct = float(header.get("discount_pct", 0.0))
             less_amount = round(float(header.get("less_amount", 0.0)), 2)
+
+            effective_items = items
+            gst_header = header
+            if rr["is_no_bill_return"]:
+                effective_items, total_amount, less_amount = _apply_no_bill_net_rate_pricing(
+                    cur,
+                    items,
+                    discount_pct=discount_pct,
+                    less_amount=less_amount,
+                )
+                # Clear explicit header GST overrides so GST recomputes from NetRate total
+                gst_header = {
+                    k: v for k, v in header.items()
+                    if k not in ("taxable_amount", "cgst_amount", "sgst_amount", "igst_amount", "total_gst_amount")
+                }
+            else:
+                total_amount = round(float(header.get("total_amount", 0.0)), 2)
+
+            ledger_amount = total_amount if add_to_ledger else 0.0
+            exchange_diff_amount = (
+                compute_exchange_difference(rr["exchange_sale_amount"], total_amount)
+                if rr["has_exchange"]
+                else 0.0
+            )
+            ref_return_date = (
+                parse_return_date(header.get("cn_date") or header.get("voucher_date"))
+                or date.today()
+            )
 
             inter_state = _resolve_sale_inter_state(cur, header.get("customer_id"))
             prepared_items, (
@@ -404,10 +885,10 @@ class CreditNoteDAO:
                 hdr_total_gst,
             ) = _prepare_credit_note_items_and_gst(
                 cur,
-                items,
+                effective_items,
                 inter_state=inter_state,
                 total_amount=total_amount,
-                header=header,
+                header=gst_header,
             )
 
             def _do_insert(cand_vno: str) -> int:
@@ -417,8 +898,10 @@ class CreditNoteDAO:
                         (voucher_no, voucher_date, voucher_time, cn_date, cn_type,
                          customer_id, total_amount, ledger_amount, remarks, added_to_ledger,
                          discount_pct, less_amount,
-                         taxable_amount, cgst_amount, sgst_amount, igst_amount, total_gst_amount)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         taxable_amount, cgst_amount, sgst_amount, igst_amount, total_gst_amount,
+                         original_bill_id, original_bill_no, no_bill_reason, is_no_bill_return,
+                         exchange_sale_id, exchange_sale_amount, exchange_diff_amount, exchange_diff_mode)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cand_vno,
@@ -438,6 +921,14 @@ class CreditNoteDAO:
                         hdr_sgst,
                         hdr_igst,
                         hdr_total_gst,
+                        rr["original_bill_id"],
+                        rr["original_bill_no"],
+                        rr["no_bill_reason"],
+                        rr["is_no_bill_return"],
+                        rr["exchange_sale_id"],
+                        rr["exchange_sale_amount"],
+                        exchange_diff_amount,
+                        rr["exchange_diff_mode"],
                     ),
                 )
                 return cur.lastrowid
@@ -451,11 +942,45 @@ class CreditNoteDAO:
                 column_name="voucher_no",
             )
 
+            default_basis = (
+                REFUND_BASIS_NET_RATE if rr["is_no_bill_return"] else REFUND_BASIS_BILL_RATE
+            )
+
             for item in prepared_items:
                 stock_batch_id = item["stock_batch_id"]
                 ret_qty = float(item.get("return_qty", 0.0))
                 if ret_qty < 0:
                     raise ValueError("Return quantity cannot be negative")
+
+                # Determine quarantine status from expiry (expired or near-expiry <= threshold)
+                # or explicit unsellable/damaged return reason.
+                item_expiry = item.get("expiry") or ""
+                if not item_expiry:
+                    brow = cur.execute(
+                        "SELECT expiry FROM stock_batches WHERE id = ?",
+                        (stock_batch_id,),
+                    ).fetchone()
+                    if brow:
+                        item_expiry = brow["expiry"] or ""
+
+                exp_quarantine, exp_reason = classify_return_expiry(
+                    item_expiry,
+                    return_date=ref_return_date,
+                )
+                is_expired_legacy = SalesDAO.is_expired(item_expiry)
+                reason = (item.get("return_reason") or "").strip()
+                is_damaged = bool(item.get("unsellable")) or _is_unsellable_reason(reason)
+                is_quarantined = 1 if (exp_quarantine or is_expired_legacy or is_damaged) else 0
+                q_reason = (
+                    exp_reason
+                    if exp_quarantine
+                    else ("EXPIRED" if is_expired_legacy else (reason or "UNSELLABLE"))
+                )
+                refund_basis = (
+                    REFUND_BASIS_NET_RATE
+                    if rr["is_no_bill_return"]
+                    else (str(item.get("refund_basis") or "").strip() or default_basis)
+                )
 
                 cur.execute(
                     """
@@ -463,8 +988,9 @@ class CreditNoteDAO:
                         (credit_note_id, item_id, stock_batch_id, batch_no,
                          expiry, pack_size, rate, mrp, return_qty,
                          less_amount, amount, return_reason, price_factor,
+                         is_quarantined, refund_basis,
                          gst_percent, taxable_amount, cgst_amount, sgst_amount, igst_amount)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cn_id,
@@ -480,6 +1006,8 @@ class CreditNoteDAO:
                         round(float(item.get("amount", 0.0)), 2),
                         item.get("return_reason", "Sales Return"),
                         float(item["price_factor_num"]) if "price_factor_num" in item and str(item["price_factor_num"]).replace(".", "", 1).isdigit() else (float(item["price_factor"]) if str(item.get("price_factor", "")).replace(".", "", 1).isdigit() else 1.0),
+                        is_quarantined,
+                        refund_basis,
                         float(item.get("gst_percent", 0.0)),
                         float(item.get("taxable_amount", 0.0)),
                         float(item.get("cgst_amount", 0.0)),
@@ -488,29 +1016,49 @@ class CreditNoteDAO:
                     ),
                 )
 
-                # Inventory safety: Do NOT restore expired or damaged items to saleable stock
-                is_expired = SalesDAO.is_expired(item.get("expiry") or "")
-                reason = (item.get("return_reason") or "").strip()
-                is_unsellable = (
-                    bool(item.get("unsellable"))
-                    or reason in ("Breakage/Damage", "Expiry Return", "Quarantine")
-                    or is_expired
-                )
-
-                if ret_qty > 0 and not is_unsellable:
-                    # Credit note RESTORES stock (opposite of sale) in loose units
-                    cur.execute(
-                        """
-                        UPDATE stock_batches
-                        SET stock_qty = stock_qty + ?
-                        WHERE id = ?
-                        """,
-                        (ret_qty, stock_batch_id),
-                    )
+                if ret_qty > 0:
+                    if is_quarantined:
+                        # Quarantined expired/near-expiry/damaged stock NEVER enters sellable stock_qty.
+                        # For expired/near-expiry batches, flag the batch itself so Counter Sale excludes it.
+                        flag_batch = 1 if (exp_quarantine or is_expired_legacy) else 0
+                        cur.execute(
+                            """
+                            UPDATE stock_batches
+                            SET quarantine_qty = COALESCE(quarantine_qty, 0.0) + ?,
+                                is_quarantined = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(is_quarantined, 0) END,
+                                quarantine_reason = ?
+                            WHERE id = ?
+                            """,
+                            (ret_qty, flag_batch, q_reason, stock_batch_id),
+                        )
+                    else:
+                        # Healthy non-expired return RESTORES sellable stock in loose units
+                        cur.execute(
+                            """
+                            UPDATE stock_batches
+                            SET stock_qty = stock_qty + ?
+                            WHERE id = ?
+                            """,
+                            (ret_qty, stock_batch_id),
+                        )
 
             # Accounting posting joins THIS transaction only if requested
             if add_to_ledger:
                 posting_engine.post_credit_note(cn_id, cur=cur)
+
+            if rr["is_no_bill_return"]:
+                from database.audit_log_dao import AuditLogDAO
+                AuditLogDAO.record(
+                    module="CREDIT_NOTE",
+                    doc_id=cn_id,
+                    doc_no=voucher_no,
+                    action="NO_BILL_RETURN",
+                    old_amount=0.0,
+                    new_amount=total_amount,
+                    reason=rr["no_bill_reason"],
+                    actor=actor,
+                    cur=cur,
+                )
 
             conn.commit()
             return cn_id
@@ -535,7 +1083,13 @@ class CreditNoteDAO:
             cur.execute("BEGIN")
 
             old_row = cur.execute(
-                "SELECT id, voucher_no, voucher_date, cn_date, total_amount FROM credit_notes WHERE id = ?",
+                """
+                SELECT id, voucher_no, voucher_date, cn_date, total_amount,
+                       original_bill_id, original_bill_no, no_bill_reason,
+                       is_no_bill_return, exchange_sale_id,
+                       exchange_sale_amount, exchange_diff_amount, exchange_diff_mode
+                FROM credit_notes WHERE id = ?
+                """,
                 (cn_id,),
             ).fetchone()
             old_vno = str(old_row["voucher_no"] or "") if old_row else ""
@@ -548,34 +1102,51 @@ class CreditNoteDAO:
             assert_period_not_filed(header.get("voucher_date"), action="edit", cur=cur)
             assert_period_not_filed(header.get("cn_date"), action="edit", cur=cur)
 
+            rr = _resolve_return_rule_metadata(
+                cur, header, actor=actor, existing_cn=old_row
+            )
+
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_CREDIT_NOTE, cn_id, cur=cur)
 
-            # Reverse old stock increases (only for lines that were actually restored)
+            # Reverse old stock / quarantine increases
             old_items = cur.execute(
                 """
-                SELECT stock_batch_id, return_qty, expiry, return_reason
+                SELECT stock_batch_id, return_qty, expiry, return_reason,
+                       COALESCE(is_quarantined, 0) AS is_quarantined
                 FROM credit_note_items WHERE credit_note_id = ?
                 """,
                 (cn_id,),
             ).fetchall()
+            ref_return_date = (
+                parse_return_date(header.get("cn_date") or header.get("voucher_date"))
+                or date.today()
+            )
+            affected_q_batches: set[int] = set()
             for oi in old_items:
-                is_exp = SalesDAO.is_expired(oi["expiry"] or "")
-                reason_lower = (oi["return_reason"] or "").lower()
-                is_dmg = any(
-                    w in reason_lower
-                    for w in ["damage", "breakage", "defect", "expired", "waste"]
-                )
-                if not (is_exp or is_dmg):
+                if oi["is_quarantined"]:
                     cur.execute(
-                        "UPDATE stock_batches SET stock_qty = stock_qty - ? WHERE id = ?",
+                        "UPDATE stock_batches "
+                        "SET quarantine_qty = MAX(0.0, COALESCE(quarantine_qty, 0.0) - ?) "
+                        "WHERE id = ?",
                         (oi["return_qty"], oi["stock_batch_id"]),
                     )
+                    affected_q_batches.add(int(oi["stock_batch_id"]))
+                else:
+                    is_exp = SalesDAO.is_expired(oi["expiry"] or "")
+                    is_dmg = _is_unsellable_reason(oi["return_reason"] or "")
+                    if not (is_exp or is_dmg):
+                        cur.execute(
+                            "UPDATE stock_batches SET stock_qty = stock_qty - ? WHERE id = ?",
+                            (oi["return_qty"], oi["stock_batch_id"]),
+                        )
 
             cur.execute(
                 "DELETE FROM credit_note_items WHERE credit_note_id = ?",
                 (cn_id,),
             )
+            for q_bid in affected_q_batches:
+                _reconcile_batch_quarantine_flag(cur, q_bid, ref_date=ref_return_date)
 
             if "add_to_ledger" in header:
                 add_to_ledger = bool(header["add_to_ledger"])
@@ -585,10 +1156,31 @@ class CreditNoteDAO:
                 add_to_ledger = float(header.get("ledger_amount", 0.0)) > 0
 
             added_to_ledger = "Y" if add_to_ledger else "N"
-            total_amount = round(float(header.get("total_amount", 0.0)), 2)
-            ledger_amount = total_amount if add_to_ledger else 0.0
             discount_pct = float(header.get("discount_pct", 0.0))
             less_amount = round(float(header.get("less_amount", 0.0)), 2)
+
+            effective_items = items
+            gst_header = header
+            if rr["is_no_bill_return"]:
+                effective_items, total_amount, less_amount = _apply_no_bill_net_rate_pricing(
+                    cur,
+                    items,
+                    discount_pct=discount_pct,
+                    less_amount=less_amount,
+                )
+                gst_header = {
+                    k: v for k, v in header.items()
+                    if k not in ("taxable_amount", "cgst_amount", "sgst_amount", "igst_amount", "total_gst_amount")
+                }
+            else:
+                total_amount = round(float(header.get("total_amount", 0.0)), 2)
+
+            ledger_amount = total_amount if add_to_ledger else 0.0
+            exchange_diff_amount = (
+                compute_exchange_difference(rr["exchange_sale_amount"], total_amount)
+                if rr["has_exchange"]
+                else 0.0
+            )
 
             inter_state = _resolve_sale_inter_state(cur, header.get("customer_id"))
             prepared_items, (
@@ -599,10 +1191,10 @@ class CreditNoteDAO:
                 hdr_total_gst,
             ) = _prepare_credit_note_items_and_gst(
                 cur,
-                items,
+                effective_items,
                 inter_state=inter_state,
                 total_amount=total_amount,
-                header=header,
+                header=gst_header,
             )
 
             cur.execute(
@@ -613,7 +1205,11 @@ class CreditNoteDAO:
                     ledger_amount = ?, remarks = ?, added_to_ledger = ?,
                     discount_pct = ?, less_amount = ?,
                     taxable_amount = ?, cgst_amount = ?, sgst_amount = ?,
-                    igst_amount = ?, total_gst_amount = ?
+                    igst_amount = ?, total_gst_amount = ?,
+                    original_bill_id = ?, original_bill_no = ?,
+                    no_bill_reason = ?, is_no_bill_return = ?,
+                    exchange_sale_id = ?, exchange_sale_amount = ?,
+                    exchange_diff_amount = ?, exchange_diff_mode = ?
                 WHERE id = ?
                 """,
                 (
@@ -633,8 +1229,20 @@ class CreditNoteDAO:
                     hdr_sgst,
                     hdr_igst,
                     hdr_total_gst,
+                    rr["original_bill_id"],
+                    rr["original_bill_no"],
+                    rr["no_bill_reason"],
+                    rr["is_no_bill_return"],
+                    rr["exchange_sale_id"],
+                    rr["exchange_sale_amount"],
+                    exchange_diff_amount,
+                    rr["exchange_diff_mode"],
                     cn_id,
                 ),
+            )
+
+            default_basis = (
+                REFUND_BASIS_NET_RATE if rr["is_no_bill_return"] else REFUND_BASIS_BILL_RATE
             )
 
             for item in prepared_items:
@@ -643,14 +1251,43 @@ class CreditNoteDAO:
                 if ret_qty < 0:
                     raise ValueError("Return quantity cannot be negative")
 
+                item_expiry = item.get("expiry") or ""
+                if not item_expiry:
+                    brow = cur.execute(
+                        "SELECT expiry FROM stock_batches WHERE id = ?",
+                        (stock_batch_id,),
+                    ).fetchone()
+                    if brow:
+                        item_expiry = brow["expiry"] or ""
+
+                exp_quarantine, exp_reason = classify_return_expiry(
+                    item_expiry,
+                    return_date=ref_return_date,
+                )
+                is_expired_legacy = SalesDAO.is_expired(item_expiry)
+                reason_txt = (item.get("return_reason") or "").strip()
+                is_damaged = bool(item.get("unsellable")) or _is_unsellable_reason(reason_txt)
+                is_quarantined = 1 if (exp_quarantine or is_expired_legacy or is_damaged) else 0
+                q_reason = (
+                    exp_reason
+                    if exp_quarantine
+                    else ("EXPIRED" if is_expired_legacy else (reason_txt or "UNSELLABLE"))
+                )
+                refund_basis = (
+                    REFUND_BASIS_NET_RATE
+                    if rr["is_no_bill_return"]
+                    else (str(item.get("refund_basis") or "").strip() or default_basis)
+                )
+
                 cur.execute(
                     """
                     INSERT INTO credit_note_items
                         (credit_note_id, item_id, stock_batch_id, batch_no,
                          expiry, pack_size, rate, mrp, return_qty,
                          less_amount, amount, return_reason, price_factor,
+                         is_quarantined, refund_basis,
                          gst_percent, taxable_amount, cgst_amount, sgst_amount, igst_amount)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cn_id,
@@ -666,6 +1303,8 @@ class CreditNoteDAO:
                         round(float(item.get("amount", 0.0)), 2),
                         item.get("return_reason", "Sales Return"),
                         float(item["price_factor_num"]) if "price_factor_num" in item and str(item["price_factor_num"]).replace(".", "", 1).isdigit() else (float(item["price_factor"]) if str(item.get("price_factor", "")).replace(".", "", 1).isdigit() else 1.0),
+                        is_quarantined,
+                        refund_basis,
                         float(item.get("gst_percent", 0.0)),
                         float(item.get("taxable_amount", 0.0)),
                         float(item.get("cgst_amount", 0.0)),
@@ -674,18 +1313,24 @@ class CreditNoteDAO:
                     ),
                 )
 
-                # Re-apply stock increase if not expired/damaged
-                is_expired = SalesDAO.is_expired(item.get("expiry") or "")
-                reason_lower = (item.get("return_reason") or "").lower()
-                is_damaged = any(
-                    w in reason_lower
-                    for w in ["damage", "breakage", "defect", "expired", "waste"]
-                )
-                if ret_qty > 0 and not (is_expired or is_damaged):
-                    cur.execute(
-                        "UPDATE stock_batches SET stock_qty = stock_qty + ? WHERE id = ?",
-                        (ret_qty, stock_batch_id),
-                    )
+                if ret_qty > 0:
+                    if is_quarantined:
+                        flag_batch = 1 if (exp_quarantine or is_expired_legacy) else 0
+                        cur.execute(
+                            """
+                            UPDATE stock_batches
+                            SET quarantine_qty = COALESCE(quarantine_qty, 0.0) + ?,
+                                is_quarantined = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(is_quarantined, 0) END,
+                                quarantine_reason = ?
+                            WHERE id = ?
+                            """,
+                            (ret_qty, flag_batch, q_reason, stock_batch_id),
+                        )
+                    else:
+                        cur.execute(
+                            "UPDATE stock_batches SET stock_qty = stock_qty + ? WHERE id = ?",
+                            (ret_qty, stock_batch_id),
+                        )
 
             # Post new accounting effect only if requested
             if add_to_ledger:
@@ -744,31 +1389,44 @@ class CreditNoteDAO:
             # Reverse the accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_CREDIT_NOTE, cn_id, cur=cur)
 
-            # Reverse stock increases (deduct stock) for saleable items
+            # Reverse stock / quarantine increases
             items = cur.execute(
                 """
-                SELECT stock_batch_id, return_qty, expiry, return_reason
+                SELECT stock_batch_id, return_qty, expiry, return_reason,
+                       COALESCE(is_quarantined, 0) AS is_quarantined
                 FROM credit_note_items WHERE credit_note_id = ?
                 """,
                 (cn_id,),
             ).fetchall()
+            affected_q_batches: set[int] = set()
             for it in items:
-                is_exp = SalesDAO.is_expired(it["expiry"] or "")
-                reason_txt = (it["return_reason"] or "").strip()
-                is_unsellable = (
-                    reason_txt in ("Breakage/Damage", "Expiry Return", "Quarantine")
-                    or is_exp
-                )
-                if not is_unsellable:
+                if it["is_quarantined"]:
                     cur.execute(
-                        "UPDATE stock_batches SET stock_qty = stock_qty - ? WHERE id = ?",
+                        "UPDATE stock_batches "
+                        "SET quarantine_qty = MAX(0.0, COALESCE(quarantine_qty, 0.0) - ?) "
+                        "WHERE id = ?",
                         (it["return_qty"], it["stock_batch_id"]),
                     )
+                    affected_q_batches.add(int(it["stock_batch_id"]))
+                else:
+                    is_exp = SalesDAO.is_expired(it["expiry"] or "")
+                    reason_txt = (it["return_reason"] or "").strip()
+                    is_unsellable = (
+                        reason_txt in _UNSELLABLE_REASONS
+                        or is_exp
+                    )
+                    if not is_unsellable:
+                        cur.execute(
+                            "UPDATE stock_batches SET stock_qty = stock_qty - ? WHERE id = ?",
+                            (it["return_qty"], it["stock_batch_id"]),
+                        )
 
             cur.execute(
                 "DELETE FROM credit_note_items WHERE credit_note_id = ?",
                 (cn_id,),
             )
+            for q_bid in affected_q_batches:
+                _reconcile_batch_quarantine_flag(cur, q_bid)
             cur.execute("DELETE FROM credit_notes WHERE id = ?", (cn_id,))
 
             if old_row is not None:

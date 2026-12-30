@@ -56,6 +56,7 @@ _ACTIONS = (
     ("Merge", "MERGE"),
     ("Recall", "RECALL"),
     ("Recall Clear", "UNRECALL"),
+    ("No-Bill Return", "NO_BILL_RETURN"),
 )
 
 

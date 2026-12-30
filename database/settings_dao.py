@@ -56,6 +56,7 @@ _DEFAULTS: dict[str, str] = {
     # does not change silently unless the owner explicitly switches to "1".
     "gst_on_free_qty": "0",
     "gst_mode": GST_MODE_REGULAR,
+    "near_expiry_quarantine_days": "30",
 }
 
 DRUG_LICENCE_ALERT_DAYS: tuple[int, ...] = (90, 30, 7)

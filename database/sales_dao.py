@@ -1112,6 +1112,7 @@ class SalesDAO:
                            COALESCE(sb.recalled_reason, '') AS recalled_reason,
                            COALESCE(sb.recalled_at, '') AS recalled_at,
                            COALESCE(sb.recalled_by, '') AS recalled_by,
+                           COALESCE(sb.is_quarantined, 0) AS is_quarantined,
                            COALESCE(i.item_name, '') AS item_name
                     FROM stock_batches sb
                     LEFT JOIN items i ON i.id = sb.item_id
@@ -1125,6 +1126,10 @@ class SalesDAO:
                         f"Stock batch id {item['stock_batch_id']} not found."
                     )
                 _raise_if_batch_recalled(batch, item.get("batch_no", ""))
+                if batch["is_quarantined"]:
+                    raise ValueError(
+                        f"Batch {item['batch_no']} is quarantined and cannot be sold."
+                    )
                 if SalesDAO.is_expired(batch["expiry"] or ""):
                     raise ValueError(
                         f"Batch {item['batch_no']} expired on "
@@ -1436,6 +1441,7 @@ class SalesDAO:
                            COALESCE(sb.recalled_reason, '') AS recalled_reason,
                            COALESCE(sb.recalled_at, '') AS recalled_at,
                            COALESCE(sb.recalled_by, '') AS recalled_by,
+                           COALESCE(sb.is_quarantined, 0) AS is_quarantined,
                            COALESCE(i.item_name, '') AS item_name
                     FROM stock_batches sb
                     LEFT JOIN items i ON i.id = sb.item_id
@@ -1449,6 +1455,10 @@ class SalesDAO:
                         f"Stock batch id {item['stock_batch_id']} not found."
                     )
                 _raise_if_batch_recalled(batch, item.get("batch_no", ""))
+                if batch["is_quarantined"]:
+                    raise ValueError(
+                        f"Batch {item['batch_no']} is quarantined and cannot be sold."
+                    )
                 if SalesDAO.is_expired(batch["expiry"] or ""):
                     raise ValueError(
                         f"Batch {item['batch_no']} expired on "
@@ -1617,7 +1627,7 @@ class SalesDAO:
                 SELECT sb.*, i.item_name, i.location
                 FROM stock_batches sb
                 LEFT JOIN items i ON i.id = sb.item_id
-                WHERE sb.item_id = ? AND sb.stock_qty > 0
+                WHERE sb.item_id = ? AND sb.stock_qty > 0 AND COALESCE(sb.is_quarantined, 0) = 0
                 ORDER BY sb.expiry, sb.batch_no
                 """,
                 (item_id,),
