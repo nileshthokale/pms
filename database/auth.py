@@ -42,6 +42,7 @@ PERM_FINANCIAL_YEAR_MANAGEMENT = "financial_year_management"
 PERM_CATEGORY_MANAGEMENT = "category_management"
 PERM_STOCK_ADJUSTMENT = "stock_adjustment"
 PERM_ACCOUNT_VOUCHERS = "account_vouchers"
+PERM_MASTER_MERGE = "master_merge"
 
 # Granular permission ticks shown on the New User / Edit Permissions screen.
 # Each entry is (storage_key, display_label, tuple_of_granted_permissions).
@@ -70,6 +71,7 @@ ADMIN_ONLY_PERMISSIONS = frozenset({
     PERM_CATEGORY_MANAGEMENT,
     PERM_IMPORT_DATA,
     PERM_RESTORE,
+    PERM_MASTER_MERGE,
 })
 
 STAFF_PERMISSIONS = frozenset({
@@ -89,6 +91,7 @@ ADMIN_PERMISSIONS = frozenset({
     PERM_PASSWORD_RESET_OTHERS, PERM_DEACTIVATE_USERS,
     PERM_FINANCIAL_YEAR_MANAGEMENT,
     PERM_CATEGORY_MANAGEMENT,
+    PERM_MASTER_MERGE,
 })
 PERMISSIONS = {
     ROLE_ADMIN: ADMIN_PERMISSIONS,
@@ -103,6 +106,7 @@ MENU_PERMISSIONS = {
     "Financial Year": PERM_FINANCIAL_YEAR_MANAGEMENT,
     "Category Master": PERM_CATEGORY_MANAGEMENT,
     "Today's Edits & Deletes": PERM_SECURITY_AUDIT,
+    "Duplicate Master Merge": PERM_MASTER_MERGE,
 }
 
 # Exact permission required for every (menu, action) route in the app.
@@ -146,6 +150,7 @@ _ACTION_PERMISSIONS = {
     ("Master", "Financial Year"): PERM_FINANCIAL_YEAR_MANAGEMENT,
     ("Master", "Category Master"): PERM_CATEGORY_MANAGEMENT,
     ("Master", "Backup & Restore"): PERM_BACKUP,
+    ("Master", "Duplicate Master Merge"): PERM_MASTER_MERGE,
     ("Reports", "Today's Edits & Deletes"): PERM_SECURITY_AUDIT,
     ("Master", "Today's Edits & Deletes"): PERM_SECURITY_AUDIT,
 }
@@ -679,6 +684,7 @@ __all__ = [
     "PERM_CATEGORY_MANAGEMENT",
     "PERM_STOCK_ADJUSTMENT",
     "PERM_ACCOUNT_VOUCHERS",
+    "PERM_MASTER_MERGE",
     "STAFF_PERMISSION_TICKS",
     "STAFF_PERMISSION_KEYS",
     "STAFF_ASSIGNABLE_PERMISSIONS",

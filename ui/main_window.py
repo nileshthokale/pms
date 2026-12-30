@@ -546,6 +546,8 @@ class PharmacyMainWindow(QMainWindow):
             page = screens.ItemMasterPage()
         elif menu_name == "Master" and item_name == "Category Master":
             page = screens.CategoryMasterPage()
+        elif menu_name == "Master" and item_name == "Duplicate Master Merge":
+            page = screens.MasterMergePage()
         elif menu_name == "Master" and item_name == "Backup & Restore":
             page = screens.BackupRestorePage()
         elif menu_name == "Master" and item_name == "Import Data":

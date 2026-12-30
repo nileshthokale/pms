@@ -16,6 +16,7 @@ VALID_MODULES = (
     "DEBIT_NOTE",
     "DAY_END",
     "GST_PERIOD",
+    "MASTER_MERGE",
 )
 VALID_ACTIONS = (
     "EDIT",
@@ -26,6 +27,7 @@ VALID_ACTIONS = (
     "DAY_END_UNLOCK",
     "FILE",
     "UNFILE",
+    "MERGE",
 )
 
 

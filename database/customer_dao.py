@@ -31,13 +31,15 @@ class PatientOption(str):
 class CustomerDAO:
 
     @staticmethod
-    def get_all() -> list[dict]:
+    def get_all(include_inactive: bool = False) -> list[dict]:
         conn = get_connection()
         try:
+            where = "" if include_inactive else "WHERE COALESCE(c.is_active, 1) = 1"
             rows = conn.execute(
-                """SELECT c.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
+                f"""SELECT c.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
                    FROM customers c
                    LEFT JOIN account_ledgers al ON al.id = c.ledger_id
+                   {where}
                    ORDER BY c.customer_name"""
             ).fetchall()
             return [dict(row) for row in rows]
@@ -78,14 +80,16 @@ class CustomerDAO:
             conn.close()
 
     @staticmethod
-    def search(name: str) -> list[dict]:
+    def search(name: str, include_inactive: bool = False) -> list[dict]:
         conn = get_connection()
         try:
+            active_clause = "" if include_inactive else "AND COALESCE(c.is_active, 1) = 1"
             rows = conn.execute(
-                """SELECT c.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
+                f"""SELECT c.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
                    FROM customers c
                    LEFT JOIN account_ledgers al ON al.id = c.ledger_id
                    WHERE c.customer_name LIKE ?
+                   {active_clause}
                    ORDER BY c.customer_name""",
                 (f"{name.strip()}%",),
             ).fetchall()
@@ -126,15 +130,15 @@ class CustomerDAO:
         conn = get_connection()
         try:
             row = conn.execute(
-                "SELECT id FROM customers WHERE UPPER(TRIM(customer_name)) = 'WALKIN' ORDER BY id ASC LIMIT 1"
+                "SELECT id FROM customers WHERE UPPER(TRIM(customer_name)) = 'WALKIN' AND COALESCE(is_active, 1) = 1 ORDER BY id ASC LIMIT 1"
             ).fetchone()
             if not row:
                 row = conn.execute(
-                    "SELECT id FROM customers WHERE UPPER(TRIM(customer_name)) = 'WALKIN CUSTOMER' ORDER BY id ASC LIMIT 1"
+                    "SELECT id FROM customers WHERE UPPER(TRIM(customer_name)) = 'WALKIN CUSTOMER' AND COALESCE(is_active, 1) = 1 ORDER BY id ASC LIMIT 1"
                 ).fetchone()
             if not row:
                 row = conn.execute(
-                    "SELECT id FROM customers WHERE UPPER(TRIM(customer_name)) LIKE 'WALKIN%' ORDER BY id ASC LIMIT 1"
+                    "SELECT id FROM customers WHERE UPPER(TRIM(customer_name)) LIKE 'WALKIN%' AND COALESCE(is_active, 1) = 1 ORDER BY id ASC LIMIT 1"
                 ).fetchone()
             if row:
                 return row["id"]
@@ -428,6 +432,7 @@ class CustomerDAO:
                 SELECT customer_name as patient_name, address, contact_no, 2 as priority
                 FROM customers
                 WHERE customer_name IS NOT NULL AND TRIM(customer_name) <> ''
+                  AND COALESCE(is_active, 1) = 1
                   AND UPPER(TRIM(customer_name)) NOT IN ('WALKIN', 'WALKIN CUSTOMER')
 
                 UNION ALL

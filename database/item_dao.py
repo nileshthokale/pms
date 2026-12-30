@@ -40,7 +40,7 @@ def _has_legacy_id_map(conn) -> bool:
 
 class ItemDAO:
     @staticmethod
-    def get_items_for_selector() -> list[dict]:
+    def get_items_for_selector(include_inactive: bool = False) -> list[dict]:
         """Fast, lightweight query for item selection combos.
 
         Fetches only id, item_name, and unit_name using the index on (item_name, unit_id),
@@ -48,11 +48,13 @@ class ItemDAO:
         """
         conn = get_connection()
         try:
+            where = "" if include_inactive else "WHERE COALESCE(i.is_active, 1) = 1"
             rows = conn.execute(
-                """
+                f"""
                 SELECT i.id, i.item_name, u.unit_name
                 FROM items i
                 LEFT JOIN units u ON i.unit_id = u.id
+                {where}
                 ORDER BY i.item_name
                 """
             ).fetchall()
@@ -73,12 +75,13 @@ class ItemDAO:
             conn.close()
 
     @staticmethod
-    def get_all() -> list[dict]:
+    def get_all(include_inactive: bool = False) -> list[dict]:
         conn = get_connection()
         try:
             has_lim = _has_legacy_id_map(conn)
             lim_col = "GROUP_CONCAT(DISTINCT lim.legacy_id) AS legacy_id" if has_lim else "NULL AS legacy_id"
             lim_join = "LEFT JOIN legacy_id_map lim ON lim.entity = 'item' AND lim.new_id = i.id" if has_lim else ""
+            where = "" if include_inactive else "WHERE COALESCE(i.is_active, 1) = 1"
             rows = conn.execute(
                 f"""SELECT
                     i.id,
@@ -114,6 +117,7 @@ class ItemDAO:
                     JOIN drugs d ON d.id = ii.drug_id
                     GROUP BY ii.item_id
                 ) generic_names ON generic_names.item_id = i.id
+                {where}
                 GROUP BY i.id
                 ORDER BY i.item_name"""
             ).fetchall()
@@ -200,7 +204,7 @@ class ItemDAO:
         return clean, ""
 
     @staticmethod
-    def find_all_by_name(name: str) -> list[dict]:
+    def find_all_by_name(name: str, include_inactive: bool = False) -> list[dict]:
         """Find all existing items matching a display 'NAME (UNIT)' or base 'NAME'.
 
         If 'name' matches exact 'ITEM_NAME (UNIT_NAME)', returns only exact display
@@ -210,6 +214,7 @@ class ItemDAO:
         clean_name = (name or "").strip()
         if not clean_name:
             return []
+        active_clause = "" if include_inactive else " AND COALESCE(i.is_active, 1) = 1"
         conn = get_connection()
         try:
             select_sql = """SELECT
@@ -240,9 +245,9 @@ class ItemDAO:
 
             exact_rows = conn.execute(
                 select_sql
-                + """
+                + f"""
                 WHERE TRIM(COALESCE(u.unit_name, '')) <> ''
-                  AND (TRIM(i.item_name) || ' (' || TRIM(u.unit_name) || ')') = ? COLLATE NOCASE
+                  AND (TRIM(i.item_name) || ' (' || TRIM(u.unit_name) || ')') = ? COLLATE NOCASE{active_clause}
                 ORDER BY i.id ASC""",
                 (clean_name,),
             ).fetchall()
@@ -251,8 +256,8 @@ class ItemDAO:
 
             base_rows = conn.execute(
                 select_sql
-                + """
-                WHERE TRIM(i.item_name) = ? COLLATE NOCASE
+                + f"""
+                WHERE TRIM(i.item_name) = ? COLLATE NOCASE{active_clause}
                 ORDER BY i.id ASC""",
                 (clean_name,),
             ).fetchall()
@@ -294,6 +299,7 @@ class ItemDAO:
         name: str = "",
         category_id: int | None = None,
         empty_tax_only: bool = False,
+        include_inactive: bool = False,
     ) -> list[dict]:
         conn = get_connection()
         try:
@@ -302,6 +308,7 @@ class ItemDAO:
             lim_col = "GROUP_CONCAT(DISTINCT lim.legacy_id) AS legacy_id" if has_lim else "NULL AS legacy_id"
             lim_join = "LEFT JOIN legacy_id_map lim ON lim.entity = 'item' AND lim.new_id = i.id" if has_lim else ""
             where_match = "(i.item_name LIKE ? OR lim.legacy_id = ? OR CAST(i.id AS TEXT) = ?)" if has_lim else "(i.item_name LIKE ? OR CAST(i.id AS TEXT) = ?)"
+            active_clause = "" if include_inactive else "AND COALESCE(i.is_active, 1) = 1"
             params = (f"{clean}%", clean, clean, category_id, category_id) if has_lim else (f"{clean}%", clean, category_id, category_id)
             rows = conn.execute(
                 f"""SELECT
@@ -333,6 +340,7 @@ class ItemDAO:
                 LEFT JOIN categories cat ON i.category_id = cat.id
                 WHERE {where_match}
                 AND (? IS NULL OR i.category_id = ?)
+                {active_clause}
                 GROUP BY i.id
                 ORDER BY i.item_name""",
                 params,
@@ -360,11 +368,11 @@ class ItemDAO:
 
     @staticmethod
     def count_empty_tax_items() -> int:
-        """Count items with empty or unmapped tax structures."""
+        """Count active items with empty or unmapped tax structures."""
         conn = get_connection()
         try:
             rows = conn.execute(
-                "SELECT tax_structure, legacy_tax_id FROM items"
+                "SELECT tax_structure, legacy_tax_id FROM items WHERE COALESCE(is_active, 1) = 1"
             ).fetchall()
             return sum(
                 1

@@ -8,13 +8,15 @@ from database.tax_structures import normalize_gstin
 class SupplierDAO:
 
     @staticmethod
-    def get_all() -> list[dict]:
+    def get_all(include_inactive: bool = False) -> list[dict]:
         conn = get_connection()
         try:
+            where = "" if include_inactive else "WHERE COALESCE(s.is_active, 1) = 1"
             rows = conn.execute(
-                """SELECT s.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
+                f"""SELECT s.*, al.ledger_name, COALESCE(al.tax_no, '') AS ledger_tax_no
                    FROM suppliers s
                    LEFT JOIN account_ledgers al ON al.id = s.ledger_id
+                   {where}
                    ORDER BY s.supplier_name"""
             ).fetchall()
             return [dict(row) for row in rows]

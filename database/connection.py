@@ -418,7 +418,9 @@ def init_database():
                 credit_limit     REAL    DEFAULT 0.0,
                 credit_period    INTEGER DEFAULT 0,
                 vat_tin          TEXT    DEFAULT '',
-                opening_balance  REAL    DEFAULT 0.0
+                opening_balance  REAL    DEFAULT 0.0,
+                is_active        INTEGER DEFAULT 1,
+                merged_into_id   INTEGER DEFAULT NULL
             )
             """
         )
@@ -436,7 +438,9 @@ def init_database():
                 discount         REAL    DEFAULT 0.0,
                 credit_limit     REAL    DEFAULT 0.0,
                 credit_period    INTEGER DEFAULT 0,
-                opening_balance  REAL    DEFAULT 0.0
+                opening_balance  REAL    DEFAULT 0.0,
+                is_active        INTEGER DEFAULT 1,
+                merged_into_id   INTEGER DEFAULT NULL
             )
             """
         )
@@ -1227,6 +1231,18 @@ def init_database():
             ("items", (("hsn_code", "TEXT DEFAULT ''"),)),
             ("customers", (("gstin", "TEXT DEFAULT ''"),)),
             ("suppliers", (("gstin", "TEXT DEFAULT ''"),)),
+            ("customers", (
+                ("is_active", "INTEGER DEFAULT 1"),
+                ("merged_into_id", "INTEGER DEFAULT NULL"),
+            )),
+            ("suppliers", (
+                ("is_active", "INTEGER DEFAULT 1"),
+                ("merged_into_id", "INTEGER DEFAULT NULL"),
+            )),
+            ("items", (
+                ("is_active", "INTEGER DEFAULT 1"),
+                ("merged_into_id", "INTEGER DEFAULT NULL"),
+            )),
             ("sales_invoice_items", (
                 ("hsn_code", "TEXT DEFAULT ''"),
                 ("header_discount_share", "REAL DEFAULT 0.0"),

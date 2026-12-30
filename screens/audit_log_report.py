@@ -37,15 +37,22 @@ _MODULES = (
     ("Purchase", "PURCHASE"),
     ("Credit Note", "CREDIT_NOTE"),
     ("Debit Note", "DEBIT_NOTE"),
+    ("Day End", "DAY_END"),
     ("GST Period", "GST_PERIOD"),
+    ("Master Merge", "MASTER_MERGE"),
 )
 
 _ACTIONS = (
     ("All Actions", "ALL"),
     ("Edit", "EDIT"),
     ("Delete", "DELETE"),
+    ("Backdated Save", "BACKDATED_SAVE"),
+    ("Backdated Edit", "BACKDATED_EDIT"),
+    ("Day End Close", "DAY_END_CLOSE"),
+    ("Day End Unlock", "DAY_END_UNLOCK"),
     ("File", "FILE"),
     ("Unfile", "UNFILE"),
+    ("Merge", "MERGE"),
 )
 
 
