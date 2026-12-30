@@ -9041,7 +9041,6 @@ class CounterSalePage(QWidget):
             ("Edit", _BTN_SECONDARY, self._on_edit),
             ("Delete", _BTN_DANGER, self._on_delete),
             ("Print", _BTN_SECONDARY, self._on_direct_print),
-            ("Reprint", _BTN_SECONDARY, self._on_reprint),
             ("Print / PDF", _BTN_SECONDARY, self._on_print),
         ):
             btn = QPushButton(text)
