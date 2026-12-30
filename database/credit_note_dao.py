@@ -40,6 +40,36 @@ def _r2(val: Decimal) -> Decimal:
     return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def normalize_price_factor(value: object, fallback_mode: str = "MRP") -> tuple[str, float]:
+    """Normalize a Credit Note line price factor to ``(mode, numeric_flag)``.
+
+    Mapping:
+      - ``'RATE'`` / ``0`` / ``0.0`` -> ``('RATE', 0.0)``
+      - ``'MRP'``  / ``1`` / ``1.0`` / blank -> ``('MRP', 1.0)``
+      - Any other positive number (legacy callers) -> ``(fallback_mode, float(value))``
+    """
+    if value is None or str(value).strip() == "":
+        mode = "RATE" if str(fallback_mode).strip().upper() == "RATE" else "MRP"
+        return mode, (0.0 if mode == "RATE" else 1.0)
+    raw = str(value).strip().upper()
+    if raw == "RATE":
+        return "RATE", 0.0
+    if raw == "MRP":
+        return "MRP", 1.0
+    if raw == "NET_RATE":
+        return "NET_RATE", 0.0
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        mode = "RATE" if str(fallback_mode).strip().upper() == "RATE" else "MRP"
+        return mode, (0.0 if mode == "RATE" else 1.0)
+    if abs(num) < 1e-9:
+        return "RATE", 0.0
+    if abs(num - 1.0) < 1e-9:
+        return "MRP", 1.0
+    return (fallback_mode if fallback_mode in ("RATE", "MRP") else "MRP"), num
+
+
 def get_near_expiry_quarantine_days() -> int:
     """Return configured near-expiry quarantine threshold in days (default 30)."""
     try:
@@ -680,6 +710,9 @@ class CreditNoteDAO:
                        ci.pack_size, ci.rate, ci.mrp,
                        ci.return_qty, ci.less_amount, ci.amount,
                        ci.return_reason, ci.price_factor,
+                       COALESCE(NULLIF(ci.price_factor_mode, ''),
+                                CASE WHEN COALESCE(ci.price_factor, 1.0) = 0.0 THEN 'RATE' ELSE 'MRP' END
+                       ) AS price_factor_mode,
                        COALESCE(ci.is_quarantined, 0) AS is_quarantined,
                        COALESCE(ci.refund_basis, '') AS refund_basis,
                        ci.gst_percent, ci.taxable_amount,
@@ -982,15 +1015,27 @@ class CreditNoteDAO:
                     else (str(item.get("refund_basis") or "").strip() or default_basis)
                 )
 
+                pf_input = (
+                    item.get("price_factor_mode")
+                    if item.get("price_factor_mode") not in (None, "")
+                    else item.get("price_factor")
+                )
+                pf_mode, pf_num = normalize_price_factor(pf_input)
+                if "price_factor_num" in item and item.get("price_factor_num") not in (None, ""):
+                    try:
+                        pf_num = float(item["price_factor_num"])
+                    except (TypeError, ValueError):
+                        pass
+
                 cur.execute(
                     """
                     INSERT INTO credit_note_items
                         (credit_note_id, item_id, stock_batch_id, batch_no,
                          expiry, pack_size, rate, mrp, return_qty,
-                         less_amount, amount, return_reason, price_factor,
+                         less_amount, amount, return_reason, price_factor, price_factor_mode,
                          is_quarantined, refund_basis,
                          gst_percent, taxable_amount, cgst_amount, sgst_amount, igst_amount)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cn_id,
@@ -1005,7 +1050,8 @@ class CreditNoteDAO:
                         float(item.get("less_amount", 0.0)),
                         round(float(item.get("amount", 0.0)), 2),
                         item.get("return_reason", "Sales Return"),
-                        float(item["price_factor_num"]) if "price_factor_num" in item and str(item["price_factor_num"]).replace(".", "", 1).isdigit() else (float(item["price_factor"]) if str(item.get("price_factor", "")).replace(".", "", 1).isdigit() else 1.0),
+                        pf_num,
+                        pf_mode,
                         is_quarantined,
                         refund_basis,
                         float(item.get("gst_percent", 0.0)),
@@ -1279,15 +1325,27 @@ class CreditNoteDAO:
                     else (str(item.get("refund_basis") or "").strip() or default_basis)
                 )
 
+                pf_input = (
+                    item.get("price_factor_mode")
+                    if item.get("price_factor_mode") not in (None, "")
+                    else item.get("price_factor")
+                )
+                pf_mode, pf_num = normalize_price_factor(pf_input)
+                if "price_factor_num" in item and item.get("price_factor_num") not in (None, ""):
+                    try:
+                        pf_num = float(item["price_factor_num"])
+                    except (TypeError, ValueError):
+                        pass
+
                 cur.execute(
                     """
                     INSERT INTO credit_note_items
                         (credit_note_id, item_id, stock_batch_id, batch_no,
                          expiry, pack_size, rate, mrp, return_qty,
-                         less_amount, amount, return_reason, price_factor,
+                         less_amount, amount, return_reason, price_factor, price_factor_mode,
                          is_quarantined, refund_basis,
                          gst_percent, taxable_amount, cgst_amount, sgst_amount, igst_amount)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cn_id,
@@ -1302,7 +1360,8 @@ class CreditNoteDAO:
                         float(item.get("less_amount", 0.0)),
                         round(float(item.get("amount", 0.0)), 2),
                         item.get("return_reason", "Sales Return"),
-                        float(item["price_factor_num"]) if "price_factor_num" in item and str(item["price_factor_num"]).replace(".", "", 1).isdigit() else (float(item["price_factor"]) if str(item.get("price_factor", "")).replace(".", "", 1).isdigit() else 1.0),
+                        pf_num,
+                        pf_mode,
                         is_quarantined,
                         refund_basis,
                         float(item.get("gst_percent", 0.0)),

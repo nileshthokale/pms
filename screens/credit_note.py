@@ -145,6 +145,8 @@ class _ReturnItemRow:
         self.net_rate = float(net_rate or 0.0)
 
     def to_dict(self) -> dict:
+        pf_mode = str(self.price_factor or "MRP").strip().upper()
+        pf_num = 0.0 if pf_mode == "RATE" else (0.0 if pf_mode == "NET_RATE" else 1.0)
         return {
             "item_id": self.item_id,
             "stock_batch_id": self.stock_batch_id,
@@ -157,7 +159,9 @@ class _ReturnItemRow:
             "less_amount": self.less_amount,
             "amount": self.amount,
             "return_reason": self.return_reason,
-            "price_factor": self.price_factor_num,
+            "price_factor": pf_num,
+            "price_factor_num": pf_num,
+            "price_factor_mode": pf_mode,
             "gst_percent": self.gst_percent,
             "taxable_amount": self.taxable_amount,
             "cgst_amount": self.cgst_amount,
@@ -199,43 +203,45 @@ class _ItemEntryBar(QWidget):
                 l.setFixedWidth(width)
             return l
 
-        lbl_row.addWidget(_make_lbl("* Item Name", 300, bold=True))
-        lbl_row.addWidget(_make_lbl("Batch #", 210))
-        lbl_row.addWidget(_make_lbl("Expiry", 85))
-        lbl_row.addWidget(_make_lbl("Pack Size", 75))
+        lbl_item = _make_lbl("* Item Name", bold=True)
+        lbl_item.setMinimumWidth(240)
+        lbl_row.addWidget(lbl_item, 1)
+        lbl_row.addWidget(_make_lbl("Batch #", 180))
+        lbl_row.addWidget(_make_lbl("Expiry", 82))
+        lbl_row.addWidget(_make_lbl("Pack Size", 70))
         lbl_row.addWidget(_make_lbl("Rate", 75))
         lbl_row.addWidget(_make_lbl("MRP", 75))
         lbl_row.addWidget(_make_lbl("Return Qty", 75))
-        lbl_row.addWidget(_make_lbl("Less %", 70))
-        lbl_row.addWidget(_make_lbl("Return Reason", 140))
-        lbl_row.addWidget(_make_lbl("Price Factor", 90))
-        lbl_row.addWidget(_make_lbl("", 40))
+        lbl_row.addWidget(_make_lbl("Less", 70))
+        lbl_row.addWidget(_make_lbl("Return Reason", 135))
+        lbl_row.addWidget(_make_lbl("Price Factor", 88))
+        lbl_row.addWidget(_make_lbl("", 46))
         layout.addLayout(lbl_row)
 
-        # Controls row
+        # Controls row (full width: Item Name stretches to fill available width)
         ctrl_row = QHBoxLayout()
         ctrl_row.setContentsMargins(0, 0, 0, 0)
         ctrl_row.setSpacing(4)
 
         self.item_combo = SearchableComboBox(placeholder="Type medicine name to search...")
-        self.item_combo.setFixedWidth(300)
+        self.item_combo.setMinimumWidth(240)
         attach_uppercase(self.item_combo)
-        ctrl_row.addWidget(self.item_combo)
+        ctrl_row.addWidget(self.item_combo, 1)
 
         self.batch_combo = TableComboBox(placeholder="-- Select Batch --", min_width=320)
-        self.batch_combo.setFixedWidth(210)
+        self.batch_combo.setFixedWidth(180)
         self.batch_combo.currentIndexChanged.connect(self._on_batch_changed)
         ctrl_row.addWidget(self.batch_combo)
 
         self.expiry_edit = QLineEdit()
-        self.expiry_edit.setFixedWidth(85)
+        self.expiry_edit.setFixedWidth(82)
         self.expiry_edit.setReadOnly(True)
         self.expiry_edit.setFocusPolicy(Qt.NoFocus)
         self.expiry_edit.setAlignment(Qt.AlignCenter)
         ctrl_row.addWidget(self.expiry_edit)
 
         self.pack_edit = QLineEdit()
-        self.pack_edit.setFixedWidth(75)
+        self.pack_edit.setFixedWidth(70)
         self.pack_edit.setReadOnly(True)
         self.pack_edit.setFocusPolicy(Qt.NoFocus)
         self.pack_edit.setAlignment(Qt.AlignCenter)
@@ -261,12 +267,15 @@ class _ItemEntryBar(QWidget):
         self.less_edit = QLineEdit("0.00")
         self.less_edit.setFixedWidth(70)
         self.less_edit.setAlignment(Qt.AlignRight)
+        self.less_edit.setToolTip("Flat less amount deducted from line total: Qty × (MRP or Rate) / Pack - Less")
         ctrl_row.addWidget(self.less_edit)
 
         self.reason_combo = ConstrainedComboBox()
-        self.reason_combo.setFixedWidth(140)
+        self.reason_combo.setFixedWidth(135)
         self.reason_combo.addItems([
             "Sales Return",
+            "Damaged",
+            "Expired",
             "Expiry Return",
             "Breakage/Damage",
             "Customer Exchange",
@@ -275,19 +284,19 @@ class _ItemEntryBar(QWidget):
         ctrl_row.addWidget(self.reason_combo)
 
         self.price_factor_combo = ConstrainedComboBox()
-        self.price_factor_combo.setFixedWidth(90)
+        self.price_factor_combo.setFixedWidth(88)
         self.price_factor_combo.addItems(["MRP", "RATE"])
         ctrl_row.addWidget(self.price_factor_combo)
 
-        self.add_btn = QPushButton("▼")
+        self.add_btn = QPushButton("Add")
         self.add_btn.setToolTip("Add item to return list")
-        self.add_btn.setFixedWidth(40)
+        self.add_btn.setFixedWidth(46)
         self.add_btn.setFixedHeight(30)
         self.add_btn.setAutoDefault(False)
         self.add_btn.setDefault(False)
         self.add_btn.setStyleSheet(
             f"QPushButton {{ background-color: {p['accent']}; color: white; "
-            f"font-weight: bold; font-size: 14px; border: none; border-radius: 3px; }}"
+            f"font-weight: bold; font-size: 13px; border: none; border-radius: 3px; }}"
             f"QPushButton:hover {{ background-color: {p['accent_hover']}; }}"
         )
         ctrl_row.addWidget(self.add_btn)
@@ -314,6 +323,7 @@ class _ItemEntryBar(QWidget):
         self.less_edit.returnPressed.connect(self.add_btn.click)
         self.qty_edit.installEventFilter(self)
         self.rate_edit.installEventFilter(self)
+        self.less_edit.installEventFilter(self)
 
     def _focus_batch(self):
         line = self.batch_combo.lineEdit()
@@ -401,6 +411,13 @@ class _ItemEntryBar(QWidget):
                 if key == Qt.Key_Backtab or (key == Qt.Key_Tab and (event.modifiers() & Qt.ShiftModifier)):
                     self.qty_edit.setFocus()
                     self.qty_edit.selectAll()
+                    return True
+        elif hasattr(self, "less_edit") and watched is self.less_edit:
+            if event.type() == QEvent.KeyPress:
+                key = event.key()
+                if key == Qt.Key_Backtab or (key == Qt.Key_Tab and (event.modifiers() & Qt.ShiftModifier)):
+                    self.rate_edit.setFocus()
+                    self.rate_edit.selectAll()
                     return True
         return super().eventFilter(watched, event)
 
@@ -549,6 +566,11 @@ class _ItemEntryBar(QWidget):
         self.qty_edit.setText("1")
         self.rate_edit.setText("0.00")
         self.less_edit.setText("0.00")
+        if self.reason_combo.count() > 0:
+            self.reason_combo.setCurrentIndex(0)
+        idx_mrp = self.price_factor_combo.findText("MRP")
+        if idx_mrp >= 0:
+            self.price_factor_combo.setCurrentIndex(idx_mrp)
         line = self.batch_combo.lineEdit()
         if line:
             line.setPlaceholderText("Select item first")
@@ -569,7 +591,7 @@ class _ItemEntryBar(QWidget):
             "rate": _safe_float(self.rate_edit.text(), 0.0),
             "mrp": _safe_float(self.mrp_edit.text(), 0.0),
             "return_qty": _safe_float(self.qty_edit.text(), 0.0),
-            "less_pct": _safe_float(self.less_edit.text(), 0.0),
+            "less_amount": max(0.0, _safe_float(self.less_edit.text(), 0.0)),
             "return_reason": self.reason_combo.currentText(),
             "price_factor": self.price_factor_combo.currentText(),
             "available_stock": float(batch_data.get("stock_qty", 0.0)),
@@ -728,7 +750,10 @@ class _CreditNoteEntryDialog(QDialog):
     def _build_header_row(self, parent_layout: QVBoxLayout):
         p = _get_palette()
         frame = QFrame()
-        frame.setStyleSheet(f"background-color: {p['surface']}; border: 1px solid {p['border']}; border-radius: 3px;")
+        frame.setObjectName("cnHeaderFrame")
+        frame.setStyleSheet(
+            f"QFrame#cnHeaderFrame {{ background-color: {p['surface']}; border: 1px solid {p['border']}; border-radius: 3px; }}"
+        )
         hl = QHBoxLayout(frame)
         hl.setContentsMargins(10, 8, 10, 8)
         hl.setSpacing(12)
@@ -764,7 +789,7 @@ class _CreditNoteEntryDialog(QDialog):
         self.header_less_edit.setFixedWidth(80)
         self.header_less_edit.setAlignment(Qt.AlignRight)
         self.header_less_edit.setToolTip("Discount percentage (e.g. 5%) or flat amount (e.g. 10.00)")
-        self.header_less_edit.textChanged.connect(self._recalc_totals)
+        self.header_less_edit.textChanged.connect(self._on_header_less_changed)
         self.header_less_edit.returnPressed.connect(self._focus_entry_item)
         hl.addWidget(self.header_less_edit)
 
@@ -773,8 +798,9 @@ class _CreditNoteEntryDialog(QDialog):
     def _build_return_rules_row(self, parent_layout: QVBoxLayout):
         p = _get_palette()
         frame = QFrame()
+        frame.setObjectName("cnRulesFrame")
         frame.setStyleSheet(
-            f"background-color: {p['surface']}; border: 1px solid {p['border']}; border-radius: 3px;"
+            f"QFrame#cnRulesFrame {{ background-color: {p['surface']}; border: 1px solid {p['border']}; border-radius: 3px; }}"
         )
         rl = QHBoxLayout(frame)
         rl.setContentsMargins(10, 5, 10, 5)
@@ -821,8 +847,9 @@ class _CreditNoteEntryDialog(QDialog):
     def _build_exchange_row(self, parent_layout: QVBoxLayout):
         p = _get_palette()
         frame = QFrame()
+        frame.setObjectName("cnExchangeFrame")
         frame.setStyleSheet(
-            f"background-color: {p['surface']}; border: 1px solid {p['border']}; border-radius: 3px;"
+            f"QFrame#cnExchangeFrame {{ background-color: {p['surface']}; border: 1px solid {p['border']}; border-radius: 3px; }}"
         )
         el = QHBoxLayout(frame)
         el.setContentsMargins(10, 5, 10, 5)
@@ -932,7 +959,7 @@ class _CreditNoteEntryDialog(QDialog):
         self._table.setColumnCount(12)
         self._table.setHorizontalHeaderLabels([
             "ItemName", "PackSize", "BatchNo", "Expiry", "Rate", "MRP",
-            "Qty", "DiscAmt", "Amount", "Reason", "PriceFactor", "Del"
+            "Qty", "DiscAmt", "Amount", "Reason", "Factor", "Del"
         ])
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -1040,6 +1067,7 @@ class _CreditNoteEntryDialog(QDialog):
         self._entry_bar.set_customer_id(cid)
         if getattr(self, "_populating", False):
             return
+        self._loaded_unmodified = False
         if cid:
             cust = getattr(self, "_customer_cache", {}).get(cid) or CustomerDAO.get_by_id(cid)
             disc = float(cust.get("discount") or 0.0) if cust else 0.0
@@ -1130,10 +1158,16 @@ class _CreditNoteEntryDialog(QDialog):
             idx_mode = self.exchange_diff_mode_combo.findText(mode_val)
             self.exchange_diff_mode_combo.setCurrentIndex(idx_mode if idx_mode >= 0 else 0)
 
-            # Load items
+            # Load items verbatim (no recalc on open!)
             items = CreditNoteDAO.get_items(cn["id"])
             self._item_rows.clear()
             for it in items:
+                raw_mode = str(it.get("price_factor_mode") or "").strip().upper()
+                if raw_mode in ("RATE", "MRP", "NET_RATE"):
+                    pf_mode = raw_mode
+                else:
+                    pf_mode = "RATE" if float(it.get("price_factor", 1.0) or 0.0) == 0.0 else "MRP"
+                pf_num = 0.0 if pf_mode in ("RATE", "NET_RATE") else 1.0
                 self._item_rows.append(
                     _ReturnItemRow(
                         item_id=it["item_id"],
@@ -1148,12 +1182,26 @@ class _CreditNoteEntryDialog(QDialog):
                         less_amount=float(it.get("less_amount", 0.0)),
                         amount=float(it.get("amount", 0.0)),
                         return_reason=it.get("return_reason", "Sales Return"),
-                        price_factor="RATE" if it.get("price_factor", 1.0) == 0.0 else "MRP",
-                        price_factor_num=float(it.get("price_factor", 1.0)),
+                        price_factor=pf_mode,
+                        price_factor_num=pf_num,
+                        gst_percent=float(it.get("gst_percent") or 0.0),
+                        taxable_amount=float(it.get("taxable_amount") or 0.0),
+                        cgst_amount=float(it.get("cgst_amount") or 0.0),
+                        sgst_amount=float(it.get("sgst_amount") or 0.0),
+                        igst_amount=float(it.get("igst_amount") or 0.0),
                         is_quarantined=int(it.get("is_quarantined", 0) or 0),
                         refund_basis=str(it.get("refund_basis") or ""),
                     )
                 )
+            self._stored_total_amount = float(cn.get("total_amount") or 0.0)
+            self._stored_gst = (
+                float(cn.get("taxable_amount") or 0.0),
+                float(cn.get("cgst_amount") or 0.0),
+                float(cn.get("sgst_amount") or 0.0),
+                float(cn.get("igst_amount") or 0.0),
+                float(cn.get("total_gst_amount") or 0.0),
+            )
+            self._loaded_unmodified = True
             self._refresh_table()
             self._recalc_totals()
         finally:
@@ -1194,9 +1242,11 @@ class _CreditNoteEntryDialog(QDialog):
             unit_price = data["mrp"] / p_factor
 
         gross = round(ret_qty * unit_price, 2)
-        less_pct = data["less_pct"]
-        disc_amt = round(gross * (less_pct / 100.0), 2)
-        amount = round(gross - disc_amt, 2)
+        less_amt = round(max(0.0, float(data.get("less_amount", 0.0) or 0.0)), 2)
+        if less_amt > gross:
+            less_amt = gross
+        disc_amt = less_amt
+        amount = round(max(0.0, gross - disc_amt), 2)
 
         # Inventory check for expired, near-expiry (<= threshold days), or damaged items
         v_date_str = self.date_edit.date().toString("yyyy-MM-dd")
@@ -1224,6 +1274,8 @@ class _CreditNoteEntryDialog(QDialog):
                 "placed in QUARANTINE and will NOT be added back into sellable inventory.",
             )
 
+        selected_factor = "NET_RATE" if is_explicit_no_bill else str(data["price_factor"] or "MRP").strip().upper()
+        selected_factor_num = 0.0 if selected_factor in ("RATE", "NET_RATE") else 1.0
         row = _ReturnItemRow(
             item_id=data["item_id"],
             item_name=data["item_name"],
@@ -1237,12 +1289,13 @@ class _CreditNoteEntryDialog(QDialog):
             less_amount=disc_amt,
             amount=amount,
             return_reason=data["return_reason"],
-            price_factor="NET_RATE" if is_explicit_no_bill else data["price_factor"],
-            price_factor_num=1.0,
+            price_factor=selected_factor,
+            price_factor_num=selected_factor_num,
             is_quarantined=is_quar,
             refund_basis="NET_RATE" if is_explicit_no_bill else "BILL_RATE",
             net_rate=float(data.get("net_rate", 0.0) or 0.0),
         )
+        self._loaded_unmodified = False
         self._item_rows.append(row)
         self._refresh_table()
         self._recalc_totals()
@@ -1298,7 +1351,7 @@ class _CreditNoteEntryDialog(QDialog):
 
                 del_btn = QPushButton("Del")
                 del_btn.setStyleSheet(btn_style)
-                del_btn.setFixedWidth(36)
+                del_btn.setFixedWidth(44)
                 del_btn.clicked.connect(lambda _, idx=i: self._delete_row(idx))
                 self._table.setCellWidget(i, 11, del_btn)
         finally:
@@ -1307,6 +1360,7 @@ class _CreditNoteEntryDialog(QDialog):
 
     def _delete_row(self, idx: int):
         if 0 <= idx < len(self._item_rows):
+            self._loaded_unmodified = False
             self._item_rows.pop(idx)
             self._refresh_table()
             self._recalc_totals()
@@ -1470,7 +1524,22 @@ class _CreditNoteEntryDialog(QDialog):
         self._gst_summary_label.setText(sum_text)
         self._gst_info_row.setVisible(True)
 
+    def _on_header_less_changed(self):
+        if not getattr(self, "_populating", False):
+            self._loaded_unmodified = False
+        self._recalc_totals()
+
     def _recalc_totals(self):
+        if getattr(self, "_loaded_unmodified", False) and self._cn is not None:
+            hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst = getattr(
+                self, "_stored_gst", (0.0, 0.0, 0.0, 0.0, 0.0)
+            )
+            self._update_gst_banner(hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst, [])
+            self.total_items_val.setText(str(len(self._item_rows)))
+            self.total_amount_val.setText(f"{float(getattr(self, '_stored_total_amount', 0.0)):.2f}")
+            self._update_exchange_diff()
+            return
+
         hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst, missing_names = self._recompute_line_gsts()
         self._update_gst_banner(
             hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst, missing_names
@@ -1500,10 +1569,18 @@ class _CreditNoteEntryDialog(QDialog):
             return
 
         self._recalc_totals()
-        hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst, _ = self._recompute_line_gsts()
-        subtotal = sum(r.amount for r in self._item_rows)
-        less_amt, disc_pct = _parse_header_less(self.header_less_edit.text(), subtotal)
-        total_amount = max(0.0, round(subtotal - less_amt, 2))
+        if getattr(self, "_loaded_unmodified", False) and self._cn is not None:
+            hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst = getattr(
+                self, "_stored_gst", (0.0, 0.0, 0.0, 0.0, 0.0)
+            )
+            total_amount = float(getattr(self, "_stored_total_amount", 0.0))
+            disc_pct = float(self._cn.get("discount_pct") or 0.0)
+            less_amt = float(self._cn.get("less_amount") or 0.0)
+        else:
+            hdr_taxable, hdr_cgst, hdr_sgst, hdr_igst, hdr_gst, _ = self._recompute_line_gsts()
+            subtotal = sum(r.amount for r in self._item_rows)
+            less_amt, disc_pct = _parse_header_less(self.header_less_edit.text(), subtotal)
+            total_amount = max(0.0, round(subtotal - less_amt, 2))
         add_to_ledger = self.add_to_ledger_cb.isChecked()
 
         voucher_date = self.date_edit.date().toString("yyyy-MM-dd")
@@ -1513,7 +1590,9 @@ class _CreditNoteEntryDialog(QDialog):
         orig_bill_no = self.orig_bill_no_edit.text().strip() if hasattr(self, "orig_bill_no_edit") else ""
         orig_bill_id = getattr(self, "_orig_bill_id", None) if orig_bill_no else None
         no_bill_reason = self.no_bill_reason_edit.text().strip() if hasattr(self, "no_bill_reason_edit") else ""
-        is_no_bill = 0 if (orig_bill_id or orig_bill_no) else 1
+        no_bill_checked = bool(hasattr(self, "no_bill_cb") and self.no_bill_cb.isChecked())
+        is_explicit_no_bill = (not orig_bill_id and not orig_bill_no) and (no_bill_checked or bool(no_bill_reason))
+        is_no_bill = 1 if is_explicit_no_bill else 0
         ex_sale_amt = max(0.0, _safe_float(self.exchange_sale_amt_edit.text(), 0.0)) if hasattr(self, "exchange_sale_amt_edit") else 0.0
         ex_sale_id = getattr(self, "_exchange_sale_id", None)
         ex_diff_mode = self.exchange_diff_mode_combo.currentText().strip() if hasattr(self, "exchange_diff_mode_combo") else ""
@@ -1544,16 +1623,19 @@ class _CreditNoteEntryDialog(QDialog):
             "sgst_amount": hdr_sgst,
             "igst_amount": hdr_igst,
             "total_gst_amount": hdr_gst,
-            "remarks": "",
-            "original_bill_id": orig_bill_id,
-            "original_bill_no": orig_bill_no,
-            "no_bill_reason": no_bill_reason,
-            "is_no_bill_return": is_no_bill,
+            "remarks": (self._cn.get("remarks", "") if self._cn else ""),
             "exchange_sale_id": ex_sale_id,
             "exchange_sale_amount": ex_sale_amt,
             "exchange_diff_amount": ex_diff_amt,
             "exchange_diff_mode": ex_diff_mode,
         }
+        if orig_bill_id or orig_bill_no or is_explicit_no_bill:
+            header.update({
+                "original_bill_id": orig_bill_id,
+                "original_bill_no": orig_bill_no,
+                "no_bill_reason": no_bill_reason,
+                "is_no_bill_return": is_no_bill,
+            })
         items_data = [r.to_dict() for r in self._item_rows]
 
         try:

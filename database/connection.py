@@ -697,6 +697,7 @@ def init_database():
                 amount          REAL    DEFAULT 0.0,
                 return_reason   TEXT    DEFAULT '',
                 price_factor    REAL    DEFAULT 1.0,
+                price_factor_mode TEXT  DEFAULT 'MRP',
                 is_pack_qty     INTEGER DEFAULT 0,
                 is_quarantined  INTEGER DEFAULT 0,
                 refund_basis    TEXT    DEFAULT ''
@@ -760,6 +761,7 @@ def init_database():
                 amount          REAL    DEFAULT 0.0,
                 return_reason   TEXT    DEFAULT '',
                 price_factor    REAL    DEFAULT 1.0,
+                price_factor_mode TEXT  DEFAULT 'MRP',
                 is_pack_qty     INTEGER DEFAULT 0,
                 is_quarantined  INTEGER DEFAULT 0,
                 refund_basis    TEXT    DEFAULT ''
@@ -1344,6 +1346,7 @@ def init_database():
                 ("quarantine_reason", "TEXT DEFAULT ''"),
             )),
             ("credit_note_items", (
+                ("price_factor_mode", "TEXT DEFAULT 'MRP'"),
                 ("is_pack_qty", "INTEGER DEFAULT 0"),
                 ("is_quarantined", "INTEGER DEFAULT 0"),
                 ("refund_basis", "TEXT DEFAULT ''"),
