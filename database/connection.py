@@ -566,6 +566,10 @@ def init_database():
                 purchase_rate   REAL    DEFAULT 0.0,
                 net_rate        REAL    DEFAULT 0.0,
                 stock_qty       REAL    DEFAULT 0.0,
+                is_recalled     INTEGER DEFAULT 0,
+                recalled_at     TEXT    DEFAULT '',
+                recalled_reason TEXT    DEFAULT '',
+                recalled_by     TEXT    DEFAULT '',
                 UNIQUE(item_id, batch_no)
             )
             """
@@ -1307,6 +1311,12 @@ def init_database():
                 ("sgst_amount", "REAL DEFAULT NULL"),
                 ("igst_amount", "REAL DEFAULT NULL"),
                 ("total_gst_amount", "REAL DEFAULT NULL"),
+            )),
+            ("stock_batches", (
+                ("is_recalled", "INTEGER DEFAULT 0"),
+                ("recalled_at", "TEXT DEFAULT ''"),
+                ("recalled_reason", "TEXT DEFAULT ''"),
+                ("recalled_by", "TEXT DEFAULT ''"),
             )),
         )
         for tbl, cols in _gst_upgrade_specs:

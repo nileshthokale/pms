@@ -93,7 +93,8 @@ _LAZY_EXPORTS = {'DailyProfitCalculationReportPage': 'daily_profit_calculation',
  'AuditLogReportPage': 'audit_log_report',
  'DeleteReasonDialog': 'audit_log_report',
  'MasterMergePage': 'master_merge',
- 'MasterMergeConfirmDialog': 'master_merge'}
+ 'MasterMergeConfirmDialog': 'master_merge',
+ 'RecallReportPage': 'recall_report'}
 
 __all__ = ['CompanyMasterPage',
  'UnitMasterPage',
@@ -182,7 +183,8 @@ __all__ = ['CompanyMasterPage',
  'AuditLogReportPage',
  'DeleteReasonDialog',
  'MasterMergePage',
- 'MasterMergeConfirmDialog']
+ 'MasterMergeConfirmDialog',
+ 'RecallReportPage']
 
 
 def __getattr__(name: str):

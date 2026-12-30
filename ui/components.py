@@ -2092,24 +2092,26 @@ class TableComboBox(SearchableComboBox):
 
             # Populate column value
             if k == "batch_no":
+                is_recalled = bool(r_info.get("is_recalled"))
                 b_name = str(r_info.get("batch_no") or primary_text)
+                disp_name = f"[RECALLED] {b_name}" if is_recalled else b_name
                 if getattr(self, "_include_exp_in_batch_col", False):
                     exp_disp = _format_date_display(r_info.get("expiry"))
                     if exp_disp:
                         if is_exp:
-                            item.setText(f"{b_name}  (Exp: {exp_disp} - Expired)")
+                            item.setText(f"{disp_name}  (Exp: {exp_disp} - Expired)")
                         else:
-                            item.setText(f"{b_name}  (Exp: {exp_disp})")
+                            item.setText(f"{disp_name}  (Exp: {exp_disp})")
                     else:
-                        item.setText(b_name)
+                        item.setText(disp_name)
                 else:
-                    item.setText(b_name)
+                    item.setText(disp_name)
                 item.setData(b_name, Qt.UserRole + 1)
                 item.setData(r_info if r_info else data, Qt.UserRole)
                 font = item.font()
                 font.setBold(True)
                 item.setFont(font)
-                if is_exp:
+                if is_exp or is_recalled:
                     item.setForeground(QColor(danger_color))
             elif k == "expiry":
                 exp_disp = _format_date_display(r_info.get("expiry"))

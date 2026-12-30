@@ -76,6 +76,60 @@ class H1NrxValidationError(ValueError):
         self.schedule_types = list(schedule_types or [])
 
 
+class RecalledBatchError(ValueError):
+    """Raised when attempting to sell a stock batch that has been marked recalled."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        item_name: str = "",
+        batch_no: str = "",
+        batch_id: int | None = None,
+        reason: str = "",
+        recalled_at: str = "",
+        recalled_by: str = "",
+    ):
+        super().__init__(message)
+        self.item_name = item_name
+        self.batch_no = batch_no
+        self.batch_id = batch_id
+        self.reason = reason
+        self.recalled_at = recalled_at
+        self.recalled_by = recalled_by
+
+
+def _raise_if_batch_recalled(batch: sqlite3.Row | dict, fallback_batch_no: str = "") -> None:
+    """Raise :class:`RecalledBatchError` if *batch* is flagged as recalled."""
+    try:
+        is_recalled = int(batch["is_recalled"] or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        is_recalled = 0
+    if not is_recalled:
+        return
+    item_name = str(batch["item_name"] or "").strip() if "item_name" in batch.keys() else ""
+    batch_no = str(batch["batch_no"] or fallback_batch_no or "").strip() if "batch_no" in batch.keys() else str(fallback_batch_no or "").strip()
+    reason = str(batch["recalled_reason"] or "").strip() if "recalled_reason" in batch.keys() else ""
+    recalled_at = str(batch["recalled_at"] or "").strip() if "recalled_at" in batch.keys() else ""
+    recalled_by = str(batch["recalled_by"] or "").strip() if "recalled_by" in batch.keys() else ""
+    batch_id = int(batch["id"]) if "id" in batch.keys() and batch["id"] is not None else None
+    item_label = item_name or "Unknown Item"
+    reason_label = reason or "No reason specified"
+    msg = (
+        f"Cannot sell recalled batch {batch_no} of {item_label}. "
+        f"Reason: {reason_label}."
+    )
+    raise RecalledBatchError(
+        msg,
+        item_name=item_name,
+        batch_no=batch_no,
+        batch_id=batch_id,
+        reason=reason,
+        recalled_at=recalled_at,
+        recalled_by=recalled_by,
+    )
+
+
 def _is_empty_doctor(doctor_id: object) -> bool:
     if doctor_id is None or isinstance(doctor_id, bool):
         return True
@@ -1050,9 +1104,19 @@ class SalesDAO:
                     ),
                 )
 
-                # Verify stock, expiry and deduct
+                # Verify batch exists, not recalled, not expired, has stock, and deduct
                 cur.execute(
-                    "SELECT id, stock_qty, expiry FROM stock_batches WHERE id = ?",
+                    """
+                    SELECT sb.id, sb.stock_qty, sb.expiry, sb.batch_no,
+                           COALESCE(sb.is_recalled, 0) AS is_recalled,
+                           COALESCE(sb.recalled_reason, '') AS recalled_reason,
+                           COALESCE(sb.recalled_at, '') AS recalled_at,
+                           COALESCE(sb.recalled_by, '') AS recalled_by,
+                           COALESCE(i.item_name, '') AS item_name
+                    FROM stock_batches sb
+                    LEFT JOIN items i ON i.id = sb.item_id
+                    WHERE sb.id = ?
+                    """,
                     (item["stock_batch_id"],),
                 )
                 batch = cur.fetchone()
@@ -1060,6 +1124,7 @@ class SalesDAO:
                     raise ValueError(
                         f"Stock batch id {item['stock_batch_id']} not found."
                     )
+                _raise_if_batch_recalled(batch, item.get("batch_no", ""))
                 if SalesDAO.is_expired(batch["expiry"] or ""):
                     raise ValueError(
                         f"Batch {item['batch_no']} expired on "
@@ -1365,7 +1430,17 @@ class SalesDAO:
                     ),
                 )
                 cur.execute(
-                    "SELECT id, stock_qty, expiry FROM stock_batches WHERE id = ?",
+                    """
+                    SELECT sb.id, sb.stock_qty, sb.expiry, sb.batch_no,
+                           COALESCE(sb.is_recalled, 0) AS is_recalled,
+                           COALESCE(sb.recalled_reason, '') AS recalled_reason,
+                           COALESCE(sb.recalled_at, '') AS recalled_at,
+                           COALESCE(sb.recalled_by, '') AS recalled_by,
+                           COALESCE(i.item_name, '') AS item_name
+                    FROM stock_batches sb
+                    LEFT JOIN items i ON i.id = sb.item_id
+                    WHERE sb.id = ?
+                    """,
                     (item["stock_batch_id"],),
                 )
                 batch = cur.fetchone()
@@ -1373,6 +1448,7 @@ class SalesDAO:
                     raise ValueError(
                         f"Stock batch id {item['stock_batch_id']} not found."
                     )
+                _raise_if_batch_recalled(batch, item.get("batch_no", ""))
                 if SalesDAO.is_expired(batch["expiry"] or ""):
                     raise ValueError(
                         f"Batch {item['batch_no']} expired on "

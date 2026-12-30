@@ -667,6 +667,8 @@ class PharmacyMainWindow(QMainWindow):
             )
         elif menu_name == "Reports" and item_name == "Expiry Report":
             page = screens.ExpiryReportPage()
+        elif menu_name == "Reports" and item_name == "Medicine Recall Report":
+            page = screens.RecallReportPage()
         elif menu_name == "Reports" and item_name == "Party Wise Report":
             page = screens.PartyWiseReportPage()
         elif menu_name == "Reports" and item_name == "GST Report":

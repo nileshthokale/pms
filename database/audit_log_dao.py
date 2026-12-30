@@ -17,6 +17,7 @@ VALID_MODULES = (
     "DAY_END",
     "GST_PERIOD",
     "MASTER_MERGE",
+    "STOCK_BATCH",
 )
 VALID_ACTIONS = (
     "EDIT",
@@ -28,6 +29,8 @@ VALID_ACTIONS = (
     "FILE",
     "UNFILE",
     "MERGE",
+    "RECALL",
+    "UNRECALL",
 )
 
 

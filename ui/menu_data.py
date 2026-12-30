@@ -117,6 +117,7 @@ MENUS = {
             "Doctor's Reports": REPORT_DOCTOR_SUBMENU,
         }),
         "Expiry Report",
+        "Medicine Recall Report",
         "Party Wise Report",
         "GST Report",
         "Today's Edits & Deletes",

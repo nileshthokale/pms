@@ -50,6 +50,7 @@ from database.doctor_dao import DoctorDAO
 from database.item_dao import ItemDAO, is_item_tax_empty
 from database.sales_dao import (
     H1NrxValidationError,
+    RecalledBatchError,
     SalesDAO,
     is_walkin_name,
     validate_h1_nrx_sale_requirements,
@@ -3150,14 +3151,19 @@ class _ItemEntryBar(QWidget):
             exp = b.get("expiry", "")
             reserved, available = self._availability(b)
             suffix = f" | Bill: {reserved:.0f}" if reserved else ""
+            is_recalled = bool(b.get("is_recalled"))
+            prefix = "[RECALLED] " if is_recalled else ""
             label = (
-                f"{b['batch_no']} | Exp: {exp} | MRP: {b.get('mrp', 0.0):.2f} "
+                f"{prefix}{b['batch_no']} | Exp: {exp} | MRP: {b.get('mrp', 0.0):.2f} "
                 f"| Avail: {available:.0f}{suffix}"
             )
             b_row = dict(b)
             b_row["available"] = available
             b_row["stock_qty"] = available
             self.batch_combo.addItem(label, b["id"], raw_name=b.get("batch_no", ""), row_data=b_row)
+            if is_recalled:
+                row_idx = self.batch_combo.count() - 1
+                self.batch_combo.setItemData(row_idx, QColor("#dc2626"), Qt.ForegroundRole)
         self.batch_combo.setCurrentIndex(-1)
         line_edit = self.batch_combo.lineEdit()
         if line_edit is not None:
@@ -3224,6 +3230,13 @@ class _ItemEntryBar(QWidget):
                 f"Stored: {batch.get('stock_qty', 0.0):.0f} | "
                 f"In bill: {reserved:.0f} | Available: {available:.0f}"
             )
+            if batch.get("is_recalled"):
+                reason = str(batch.get("recalled_reason") or "").strip() or "No reason specified"
+                self.batch_combo.setToolTip(
+                    f"[RECALLED] Batch {batch.get('batch_no', '')} is blocked from sale. Reason: {reason}"
+                )
+            else:
+                self.batch_combo.setToolTip("Select a batch for the chosen item")
             self.batch_combo.lineEdit().setCursorPosition(0)
 
     def refresh_draft_availability(self):
@@ -3439,6 +3452,8 @@ class _ItemEntryBar(QWidget):
                 for idx in range(self.batch_combo.count()):
                     item_text = self.batch_combo.itemText(idx)
                     b_no = item_text.split(" | ")[0].strip()
+                    if b_no.upper().startswith("[RECALLED] "):
+                        b_no = b_no[len("[RECALLED] "):].strip()
                     if current_text.upper() == b_no.upper() or current_text.upper() == item_text.upper():
                         self.batch_combo.setCurrentIndex(idx)
                         batch_index = idx
@@ -5339,6 +5354,17 @@ class _SalePanel(QWidget):
             )
             return
 
+        if batch.get("is_recalled"):
+            reason = str(batch.get("recalled_reason") or "").strip() or "No reason specified"
+            self._entry_bar.batch_combo.lineEdit().setFocus()
+            QMessageBox.warning(
+                self,
+                "Recalled Batch Blocked",
+                f"Batch {data['batch_no']} of {data['item_name']} is marked RECALLED "
+                f"and cannot be sold.\n\nReason: {reason}",
+            )
+            return
+
         available = self._available_for_batch(
             data["stock_batch_id"], data["batch_stock"]
         )
@@ -6984,6 +7010,9 @@ class _SalePanel(QWidget):
             self._saved = True
             self._provisional_bill_no = False
             self.saved.emit()
+        except RecalledBatchError as e:
+            self._commit_locked = False
+            QMessageBox.warning(self, "Recalled Batch Blocked", str(e))
         except Exception as e:
             self._commit_locked = False
             from database.gst_period_lock import GstPeriodLockedError

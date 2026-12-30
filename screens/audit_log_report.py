@@ -40,6 +40,7 @@ _MODULES = (
     ("Day End", "DAY_END"),
     ("GST Period", "GST_PERIOD"),
     ("Master Merge", "MASTER_MERGE"),
+    ("Stock Batch", "STOCK_BATCH"),
 )
 
 _ACTIONS = (
@@ -53,6 +54,8 @@ _ACTIONS = (
     ("File", "FILE"),
     ("Unfile", "UNFILE"),
     ("Merge", "MERGE"),
+    ("Recall", "RECALL"),
+    ("Recall Clear", "UNRECALL"),
 )
 
 

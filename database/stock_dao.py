@@ -25,6 +25,10 @@ class StockDAO:
             sb.purchase_rate,
             sb.net_rate,
             sb.stock_qty,
+            COALESCE(sb.is_recalled, 0) AS is_recalled,
+            COALESCE(sb.recalled_at, '') AS recalled_at,
+            COALESCE(sb.recalled_reason, '') AS recalled_reason,
+            COALESCE(sb.recalled_by, '') AS recalled_by,
             i.reorder_stock_level
         FROM stock_batches sb
         LEFT JOIN items i ON i.id = sb.item_id
@@ -182,7 +186,11 @@ class StockDAO:
             cur = conn.execute(
                 f"""
                 SELECT id, item_id, batch_no, expiry, pack_size,
-                       mrp, purchase_rate, net_rate, stock_qty
+                       mrp, purchase_rate, net_rate, stock_qty,
+                       COALESCE(is_recalled, 0) AS is_recalled,
+                       COALESCE(recalled_at, '') AS recalled_at,
+                       COALESCE(recalled_reason, '') AS recalled_reason,
+                       COALESCE(recalled_by, '') AS recalled_by
                 FROM stock_batches
                 {where_clause}
                 ORDER BY batch_no
@@ -200,7 +208,11 @@ class StockDAO:
             cur = conn.execute(
                 """
                 SELECT id, item_id, batch_no, expiry, pack_size,
-                       mrp, purchase_rate, net_rate, stock_qty
+                       mrp, purchase_rate, net_rate, stock_qty,
+                       COALESCE(is_recalled, 0) AS is_recalled,
+                       COALESCE(recalled_at, '') AS recalled_at,
+                       COALESCE(recalled_reason, '') AS recalled_reason,
+                       COALESCE(recalled_by, '') AS recalled_by
                 FROM stock_batches
                 WHERE id = ?
                 """,
