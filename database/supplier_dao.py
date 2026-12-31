@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from database.connection import get_connection
 from database.account_roles import resolve_account_group_id
+from database.name_normalize import normalize_master_name
 from database.tax_structures import normalize_gstin
 
 
@@ -39,22 +40,42 @@ class SupplierDAO:
             conn.close()
 
     @staticmethod
-    def name_exists(name: str, exclude_id: int | None = None) -> bool:
+    def _find_duplicate_name_in_conn(
+        conn, name: str, exclude_id: int | None = None
+    ) -> dict | None:
+        target = normalize_master_name(name)
+        if not target:
+            return None
+        if exclude_id is not None:
+            rows = conn.execute(
+                "SELECT id, supplier_name FROM suppliers WHERE id != ? ORDER BY id ASC",
+                (exclude_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, supplier_name FROM suppliers ORDER BY id ASC"
+            ).fetchall()
+        for row in rows:
+            existing_name = row["supplier_name"] if hasattr(row, "keys") else row[1]
+            if normalize_master_name(existing_name) == target:
+                existing_id = row["id"] if hasattr(row, "keys") else row[0]
+                return {"id": existing_id, "supplier_name": existing_name}
+        return None
+
+    @staticmethod
+    def find_duplicate_name(name: str, exclude_id: int | None = None) -> dict | None:
+        """Return an existing supplier matching ``name`` after normalization."""
+        if not normalize_master_name(name):
+            return None
         conn = get_connection()
         try:
-            if exclude_id is not None:
-                row = conn.execute(
-                    "SELECT 1 FROM suppliers WHERE supplier_name = ? AND id != ?",
-                    (name, exclude_id),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT 1 FROM suppliers WHERE supplier_name = ?",
-                    (name,),
-                ).fetchone()
-            return row is not None
+            return SupplierDAO._find_duplicate_name_in_conn(conn, name, exclude_id)
         finally:
             conn.close()
+
+    @staticmethod
+    def name_exists(name: str, exclude_id: int | None = None) -> bool:
+        return SupplierDAO.find_duplicate_name(name, exclude_id) is not None
 
     # ── ledger mapping helpers ──────────────────────────────────────
     @staticmethod
@@ -111,6 +132,12 @@ class SupplierDAO:
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
+
+            dup = SupplierDAO._find_duplicate_name_in_conn(cur, supplier_name)
+            if dup is not None:
+                raise ValueError(
+                    f"Duplicate supplier name: '{dup['supplier_name']}' already exists."
+                )
 
             # 1. Create the supplier
             cur.execute(
@@ -207,6 +234,21 @@ class SupplierDAO:
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
+
+            existing_row = cur.execute(
+                "SELECT supplier_name FROM suppliers WHERE id = ?",
+                (supplier_id,),
+            ).fetchone()
+            if existing_row is not None:
+                current_sup_name = existing_row["supplier_name"]
+                if normalize_master_name(supplier_name) != normalize_master_name(current_sup_name):
+                    dup = SupplierDAO._find_duplicate_name_in_conn(
+                        cur, supplier_name, exclude_id=supplier_id
+                    )
+                    if dup is not None:
+                        raise ValueError(
+                            f"Duplicate supplier name: '{dup['supplier_name']}' already exists."
+                        )
 
             # 1. Update the supplier record
             cur.execute(

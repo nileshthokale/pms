@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from database.connection import get_connection
 from database.account_roles import resolve_account_group_id
+from database.name_normalize import normalize_master_name
 from database.tax_structures import normalize_gstin
 
 
@@ -62,22 +63,42 @@ class CustomerDAO:
             conn.close()
 
     @staticmethod
-    def name_exists(name: str, exclude_id: int | None = None) -> bool:
+    def _find_duplicate_name_in_conn(
+        conn, name: str, exclude_id: int | None = None
+    ) -> dict | None:
+        target = normalize_master_name(name)
+        if not target:
+            return None
+        if exclude_id is not None:
+            rows = conn.execute(
+                "SELECT id, customer_name FROM customers WHERE id != ? ORDER BY id ASC",
+                (exclude_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, customer_name FROM customers ORDER BY id ASC"
+            ).fetchall()
+        for row in rows:
+            existing_name = row["customer_name"] if hasattr(row, "keys") else row[1]
+            if normalize_master_name(existing_name) == target:
+                existing_id = row["id"] if hasattr(row, "keys") else row[0]
+                return {"id": existing_id, "customer_name": existing_name}
+        return None
+
+    @staticmethod
+    def find_duplicate_name(name: str, exclude_id: int | None = None) -> dict | None:
+        """Return an existing customer matching ``name`` after normalization."""
+        if not normalize_master_name(name):
+            return None
         conn = get_connection()
         try:
-            if exclude_id is not None:
-                row = conn.execute(
-                    "SELECT 1 FROM customers WHERE customer_name = ? AND id != ?",
-                    (name, exclude_id),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT 1 FROM customers WHERE customer_name = ?",
-                    (name,),
-                ).fetchone()
-            return row is not None
+            return CustomerDAO._find_duplicate_name_in_conn(conn, name, exclude_id)
         finally:
             conn.close()
+
+    @staticmethod
+    def name_exists(name: str, exclude_id: int | None = None) -> bool:
+        return CustomerDAO.find_duplicate_name(name, exclude_id) is not None
 
     @staticmethod
     def search(name: str, include_inactive: bool = False) -> list[dict]:
@@ -743,6 +764,12 @@ class CustomerDAO:
             cur = conn.cursor()
             cur.execute("BEGIN")
 
+            dup = CustomerDAO._find_duplicate_name_in_conn(cur, customer_name)
+            if dup is not None:
+                raise ValueError(
+                    f"Duplicate customer name: '{dup['customer_name']}' already exists."
+                )
+
             # 1. Create the customer
             cur.execute(
                 """INSERT INTO customers (
@@ -838,6 +865,21 @@ class CustomerDAO:
         try:
             cur = conn.cursor()
             cur.execute("BEGIN")
+
+            existing_row = cur.execute(
+                "SELECT customer_name FROM customers WHERE id = ?",
+                (customer_id,),
+            ).fetchone()
+            if existing_row is not None:
+                current_cust_name = existing_row["customer_name"]
+                if normalize_master_name(customer_name) != normalize_master_name(current_cust_name):
+                    dup = CustomerDAO._find_duplicate_name_in_conn(
+                        cur, customer_name, exclude_id=customer_id
+                    )
+                    if dup is not None:
+                        raise ValueError(
+                            f"Duplicate customer name: '{dup['customer_name']}' already exists."
+                        )
 
             # 1. Update the customer record
             if clean_gstin is not None:

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.customer_dao import CustomerDAO
+from database.name_normalize import normalize_master_name
 from database.tax_structures import (
     GST_STATE_CODES,
     extract_gstin_state_code,
@@ -242,11 +243,20 @@ class _CustomerDialog(QDialog):
             return
 
         exclude_id = self._customer["id"] if self._customer else None
-        if CustomerDAO.name_exists(name, exclude_id):
-            QMessageBox.warning(
-                self, "Validation", "A customer with this name already exists."
-            )
-            return
+        name_changed = (
+            self._customer is None
+            or normalize_master_name(name)
+            != normalize_master_name(self._customer.get("customer_name", ""))
+        )
+        if name_changed:
+            dup = CustomerDAO.find_duplicate_name(name, exclude_id)
+            if dup is not None:
+                QMessageBox.warning(
+                    self,
+                    "Duplicate Customer",
+                    f"Duplicate customer name: '{dup['customer_name']}' already exists.",
+                )
+                return
 
         discount_val = self._safe_float(self._discount_edit.text(), 0.0)
         if discount_val < 0.0 or discount_val > 100.0:
@@ -277,10 +287,14 @@ class _CustomerDialog(QDialog):
             "opening_balance": self._safe_float(self._opening_balance_edit.text()),
         }
 
-        if self._customer:
-            CustomerDAO.update(self._customer["id"], **kwargs)
-        else:
-            CustomerDAO.insert(**kwargs)
+        try:
+            if self._customer:
+                CustomerDAO.update(self._customer["id"], **kwargs)
+            else:
+                CustomerDAO.insert(**kwargs)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Duplicate Customer", str(exc))
+            return
 
         self._saved = True
         self.accept()

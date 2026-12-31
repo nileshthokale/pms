@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from core.doc_formatter import format_document_number
 from database import auth, financial_year
+from ui.db_retry import call_with_db_lock_retry
 from ui.fy_view import confirm_transaction_date, subscribe_active_fy
 from database.connection import get_connection
 from database.document_printing import DocumentPrintError, generate_supplier_payment
@@ -629,10 +630,15 @@ class _SupplierPaymentEntryDialog(QDialog):
                 "remarks": self.remarks_edit.text().strip(),
             }
 
-            if self._payment:
-                SupplierPaymentDAO.update_payment(self._payment["id"], header, allocations=allocations)
-            else:
-                SupplierPaymentDAO.insert_payment(header, allocations=allocations)
+            def _do_save():
+                if self._payment:
+                    SupplierPaymentDAO.update_payment(self._payment["id"], header, allocations=allocations)
+                else:
+                    SupplierPaymentDAO.insert_payment(header, allocations=allocations)
+
+            ok, _ = call_with_db_lock_retry(self, _do_save, action_label="save payment")
+            if not ok:
+                return
 
             self._saved = True
             self.accept()

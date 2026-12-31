@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from database.name_normalize import normalize_master_name
 from database.tax_structures import normalize_gstin, extract_gstin_state_code, GST_STATE_CODES
 from database.supplier_dao import SupplierDAO
 
@@ -259,11 +260,20 @@ class _SupplierDialog(QDialog):
             return
 
         exclude_id = self._supplier["id"] if self._supplier else None
-        if SupplierDAO.name_exists(name, exclude_id):
-            QMessageBox.warning(
-                self, "Validation", "A supplier with this name already exists."
-            )
-            return
+        name_changed = (
+            self._supplier is None
+            or normalize_master_name(name)
+            != normalize_master_name(self._supplier.get("supplier_name", ""))
+        )
+        if name_changed:
+            dup = SupplierDAO.find_duplicate_name(name, exclude_id)
+            if dup is not None:
+                QMessageBox.warning(
+                    self,
+                    "Duplicate Supplier",
+                    f"Duplicate supplier name: '{dup['supplier_name']}' already exists.",
+                )
+                return
 
         discount_val = self._safe_float(self._discount_edit.text(), 0.0)
         if discount_val < 0.0 or discount_val > 100.0:
@@ -297,10 +307,14 @@ class _SupplierDialog(QDialog):
             "opening_balance": self._safe_float(self._opening_balance_edit.text()),
         }
 
-        if self._supplier:
-            SupplierDAO.update(self._supplier["id"], **kwargs)
-        else:
-            SupplierDAO.insert(**kwargs)
+        try:
+            if self._supplier:
+                SupplierDAO.update(self._supplier["id"], **kwargs)
+            else:
+                SupplierDAO.insert(**kwargs)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Duplicate Supplier", str(exc))
+            return
 
         self._saved = True
         self.accept()
