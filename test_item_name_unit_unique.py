@@ -94,8 +94,9 @@ class CompositeUniqueStorageTests(_DBBase):
 
         tablet = self._unit("TABLET")
         ItemDAO.insert(item_name="POWERGESIC", unit_id=tablet)
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaises(ValueError) as ctx:
             ItemDAO.insert(item_name="POWERGESIC", unit_id=tablet)
+        self.assertIn("POWERGESIC", str(ctx.exception))
         self.assertEqual(
             len([r for r in ItemDAO.get_all() if r["item_name"] == "POWERGESIC"]), 1)
 
@@ -164,8 +165,9 @@ class CompositeUniqueEditTests(_DBBase):
         gel = self._unit("GEL")
         ItemDAO.insert(item_name="POWERGESIC", unit_id=tablet)
         other = ItemDAO.insert(item_name="OTHER", unit_id=gel)
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaises(ValueError) as ctx:
             ItemDAO.update(other, "POWERGESIC", unit_id=tablet)
+        self.assertIn("POWERGESIC", str(ctx.exception))
 
     def test_22_update_own_record_allowed(self):
         """Saving an item unchanged (or touching other fields) works."""

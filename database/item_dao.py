@@ -1,4 +1,5 @@
 from database.connection import get_connection
+from database.name_normalize import normalize_master_name
 from database.tax_structures import (
     VALID_TAX_VALUES,
     normalize_hsn_code,
@@ -163,10 +164,52 @@ class ItemDAO:
             conn.close()
 
     @staticmethod
+    def _find_duplicate_name_in_conn(
+        conn, name: str, unit_id: int | None = None, exclude_id: int | None = None
+    ) -> dict | None:
+        target = normalize_master_name(name)
+        if not target:
+            return None
+        if exclude_id is not None:
+            rows = conn.execute(
+                "SELECT id, item_name, unit_id FROM items WHERE unit_id IS ? AND id != ? ORDER BY id ASC",
+                (unit_id, exclude_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, item_name, unit_id FROM items WHERE unit_id IS ? ORDER BY id ASC",
+                (unit_id,),
+            ).fetchall()
+        for row in rows:
+            existing_name = row["item_name"] if hasattr(row, "keys") else row[1]
+            if normalize_master_name(existing_name) == target:
+                existing_id = row["id"] if hasattr(row, "keys") else row[0]
+                existing_unit = row["unit_id"] if hasattr(row, "keys") else row[2]
+                return {
+                    "id": existing_id,
+                    "item_name": existing_name,
+                    "unit_id": existing_unit,
+                }
+        return None
+
+    @staticmethod
+    def find_duplicate_name(
+        name: str, unit_id: int | None = None, exclude_id: int | None = None
+    ) -> dict | None:
+        """Return an existing item matching ``(normalized name, unit_id)``."""
+        if not normalize_master_name(name):
+            return None
+        conn = get_connection()
+        try:
+            return ItemDAO._find_duplicate_name_in_conn(conn, name, unit_id, exclude_id)
+        finally:
+            conn.close()
+
+    @staticmethod
     def name_exists(
         name: str, unit_id: int | None = None, exclude_id: int | None = None
     ) -> bool:
-        """True when the (name, unit) identity is already taken.
+        """True when the (normalized name, unit) identity is already taken.
 
         Item identity is the composite (item_name, unit_id) — the old
         Pharma-WINNER key was UNIQUE(UnitID, ItemName) — so the same name under
@@ -174,22 +217,7 @@ class ItemDAO:
         ``unit_id IS ?`` rather than ``=`` so a NULL unit compares correctly
         instead of never matching.
         """
-        conn = get_connection()
-        try:
-            clean_name = (name or "").strip()
-            if exclude_id is not None:
-                row = conn.execute(
-                    "SELECT 1 FROM items WHERE TRIM(item_name) = ? COLLATE NOCASE AND unit_id IS ? AND id != ?",
-                    (clean_name, unit_id, exclude_id),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT 1 FROM items WHERE TRIM(item_name) = ? COLLATE NOCASE AND unit_id IS ?",
-                    (clean_name, unit_id),
-                ).fetchone()
-            return row is not None
-        finally:
-            conn.close()
+        return ItemDAO.find_duplicate_name(name, unit_id, exclude_id) is not None
 
     @staticmethod
     def parse_name_and_unit(name: str) -> tuple[str, str]:
@@ -482,6 +510,11 @@ class ItemDAO:
         clean_hsn = validate_hsn_code(hsn_code)
         conn = get_connection()
         try:
+            dup = ItemDAO._find_duplicate_name_in_conn(conn, item_name, unit_id)
+            if dup is not None:
+                raise ValueError(
+                    f"Duplicate item name: '{dup['item_name']}' already exists for this unit."
+                )
             ItemDAO._validate_category_assignment(conn, category_id)
             cursor = conn.execute(
                 """INSERT INTO items (
@@ -524,12 +557,24 @@ class ItemDAO:
         conn = get_connection()
         try:
             existing = conn.execute(
-                "SELECT category_id, legacy_tax_id, COALESCE(hsn_code, '') AS hsn_code "
+                "SELECT item_name, unit_id, category_id, legacy_tax_id, COALESCE(hsn_code, '') AS hsn_code "
                 "FROM items WHERE id = ?",
                 (item_id,),
             ).fetchone()
             if not existing:
                 raise ValueError("Item not found.")
+            identity_changed = (
+                normalize_master_name(item_name) != normalize_master_name(existing["item_name"])
+                or unit_id != existing["unit_id"]
+            )
+            if identity_changed:
+                dup = ItemDAO._find_duplicate_name_in_conn(
+                    conn, item_name, unit_id, exclude_id=item_id
+                )
+                if dup is not None:
+                    raise ValueError(
+                        f"Duplicate item name: '{dup['item_name']}' already exists for this unit."
+                    )
             ItemDAO._validate_category_assignment(conn, category_id, existing["category_id"])
             # Provenance survives any edit that does not mention it, so saving
             # an unrelated field cannot destroy an imported item's tax history.

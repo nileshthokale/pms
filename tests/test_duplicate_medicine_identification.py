@@ -349,7 +349,7 @@ class TestDuplicateMedicineIdentification(unittest.TestCase):
         self.assertTrue(ItemDAO.name_exists("POWERGECK", self.unit_gel_id))
         self.assertFalse(ItemDAO.name_exists("POWERGECK", self.unit_syr_id))
 
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaises(ValueError) as ctx:
             ItemDAO.insert(
                 item_name="POWERGECK",
                 unit_id=self.unit_tab_id,
@@ -357,6 +357,7 @@ class TestDuplicateMedicineIdentification(unittest.TestCase):
                 pack_size="10",
                 tax_structure="12",
             )
+        self.assertIn("POWERGECK", str(ctx.exception))
 
         all_pg = ItemDAO.find_all_by_name("POWERGECK")
         self.assertEqual([r["id"] for r in all_pg], [self.item_tab_id, self.item_gel_id])

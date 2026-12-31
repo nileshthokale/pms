@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from database.item_dao import ItemDAO
+from database.name_normalize import normalize_master_name
 from database.unit_dao import UnitDAO
 from database.company_dao import CompanyDAO
 from database.drug_dao import DrugDAO
@@ -961,11 +962,21 @@ class _ItemDialog(QDialog):
 
         exclude_id = self._item["id"] if self._item else None
         unit_id = self._unit_combo.currentData()
-        if ItemDAO.name_exists(name, unit_id, exclude_id):
-            QMessageBox.warning(
-                self, "Validation", "An item with this name and unit already exists."
-            )
-            return
+        identity_changed = (
+            self._item is None
+            or normalize_master_name(name)
+            != normalize_master_name(self._item.get("item_name", ""))
+            or unit_id != self._item.get("unit_id")
+        )
+        if identity_changed:
+            dup = ItemDAO.find_duplicate_name(name, unit_id, exclude_id)
+            if dup is not None:
+                QMessageBox.warning(
+                    self,
+                    "Duplicate Item",
+                    f"Duplicate item name: '{dup['item_name']}' already exists for this unit.",
+                )
+                return
 
         self._company_combo.resolve_text()
         company_id = self._company_combo.currentData()
@@ -1069,6 +1080,11 @@ class _ItemDialog(QDialog):
 
             self._saved = True
             self.accept()
+        except ValueError as exc:
+            self._saved = False
+            self._saved_item_id = None
+            title = "Duplicate Item" if "duplicate" in str(exc).lower() else "Validation"
+            QMessageBox.warning(self, title, str(exc))
         except Exception as exc:
             self._saved = False
             self._saved_item_id = None
