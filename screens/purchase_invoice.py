@@ -1812,8 +1812,8 @@ class _InvoiceDialog(QDialog):
         self._hdr_disc_applied: bool = False
 
         self.setWindowTitle("Edit Purchase Invoice" if invoice else "New Purchase Invoice")
-        self.setMinimumWidth(1200)
-        self.setMinimumHeight(700)
+        self.setMinimumWidth(1024)
+        self.setMinimumHeight(620)
         self.setModal(True)
 
         from PySide6.QtWidgets import QApplication
@@ -1822,7 +1822,7 @@ class _InvoiceDialog(QDialog):
             sg = screen.availableGeometry()
             w = int(sg.width() * 0.90)
             h = int(sg.height() * 0.85)
-            self.resize(max(w, 1200), max(h, 700))
+            self.resize(min(sg.width(), max(w, 1024)), min(sg.height(), max(h, 620)))
             self.move(
                 sg.x() + (sg.width() - self.width()) // 2,
                 sg.y() + (sg.height() - self.height()) // 2,

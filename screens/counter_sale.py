@@ -5768,24 +5768,24 @@ class _SalePanel(QWidget):
             layout.addStretch()
             return
 
-        layout.setContentsMargins(12, 6, 12, 6)
-        layout.setSpacing(16)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(10)
 
         self._add_total_field(layout, "Total Items", "total_items_label",
-                              width=120, emphasised=False)
+                              width=90, emphasised=False)
         self._add_total_field(layout, "Total Amt", "total_amount_label",
-                              width=125, visible=False)
+                              width=110, visible=False)
         self._add_total_field(layout, "Bill Disc", "bill_disc_edit",
-                              width=100, visible=False)
+                              width=90, visible=False)
         self._add_total_field(layout, "Customer Saving", "customer_saving_label",
-                              width=180)
+                              width=135)
         self._add_total_field(layout, "Yours", "yours_label",
-                              width=100)
+                              width=85)
         self._add_total_field(layout, "Round Off", "round_off_label",
-                              width=110)
+                              width=90)
         self._add_total_field(layout, "NET AMT", "net_amt_label",
-                              width=145, emphasised=True)
-        self._add_total_field(layout, "Paid", "paid_edit", width=100, visible=False)
+                              width=115, emphasised=True)
+        self._add_total_field(layout, "Paid", "paid_edit", width=90, visible=False)
 
         # Wire recalc
         self.bill_disc_edit.textChanged.connect(self._recalc_totals)
@@ -5810,14 +5810,16 @@ class _SalePanel(QWidget):
         combined_layout.setSpacing(0)
         self._combined_line1 = QLabel("All Bills (1)")
         self._combined_line1.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self._combined_line1.setFixedWidth(210)
+        self._combined_line1.setMinimumWidth(160)
+        self._combined_line1.setMaximumWidth(230)
         self._combined_line1.setStyleSheet(
             f"color: {_TEXT}; font-size: {TYPE_FORM_LABEL}px; font-weight: bold;"
             f"font-family: {FONT_FAMILY}; background: transparent;"
         )
         self._combined_line2 = QLabel("Qty 0   Amt 0.00   Net 0.00")
         self._combined_line2.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self._combined_line2.setFixedWidth(210)
+        self._combined_line2.setMinimumWidth(160)
+        self._combined_line2.setMaximumWidth(230)
         self._combined_line2.setStyleSheet(
             f"color: {_TEXT}; font-size: {TYPE_VALUE}px; font-weight: bold;"
             f"font-family: {FONT_FAMILY}; background: transparent;"
@@ -7305,8 +7307,8 @@ class _SaleDialog(QDialog):
         super().__init__(parent)
         _keep_alive(self)
         self.setWindowTitle("Counter Sale")
-        self.setMinimumWidth(1200)
-        self.setMinimumHeight(700)
+        self.setMinimumWidth(1024)
+        self.setMinimumHeight(620)
         self.setModal(True)
 
         layout = QVBoxLayout(self)
@@ -9312,13 +9314,14 @@ class CounterSalePage(QWidget):
         )
         self._shortcuts_label = QLabel(shortcuts_text)
         self._shortcuts_label.setObjectName("CounterSaleShortcutsLabel")
+        self._shortcuts_label.setMinimumWidth(0)
+        self._shortcuts_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._shortcuts_label.setToolTip(shortcuts_text)
         self._shortcuts_label.setStyleSheet(
             f"color: {_TEXT}; font-size: 11px; font-weight: normal;"
             f"background: transparent; font-family: {FONT_FAMILY};"
         )
-        layout.addWidget(self._shortcuts_label)
-
-        layout.addStretch(1)
+        layout.addWidget(self._shortcuts_label, 1)
 
         p = palette()
         is_night = p.get("bg") == "#1a2530" or p.get("bg") != "#ffffff"
@@ -9339,6 +9342,8 @@ class CounterSalePage(QWidget):
 
         self._license_badge = QLabel(self._format_license_badge_text())
         self._license_badge.setObjectName("SoftwareLicenseBadge")
+        self._license_badge.setMinimumWidth(0)
+        self._license_badge.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
         self._license_badge.setStyleSheet(badge_style)
         layout.addWidget(self._license_badge)
 

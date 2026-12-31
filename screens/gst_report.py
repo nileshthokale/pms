@@ -186,10 +186,14 @@ class GSTReportPage(QWidget):
         nl.setSpacing(20)
 
         self._legacy_notice_lbl = QLabel("GST not recorded (old bills): 0")
-        nl.addWidget(self._legacy_notice_lbl)
+        self._legacy_notice_lbl.setMinimumWidth(0)
+        self._legacy_notice_lbl.setWordWrap(True)
+        nl.addWidget(self._legacy_notice_lbl, 1)
 
         self._unsplit_notice_lbl = QLabel("")
-        nl.addWidget(self._unsplit_notice_lbl)
+        self._unsplit_notice_lbl.setMinimumWidth(0)
+        self._unsplit_notice_lbl.setWordWrap(True)
+        nl.addWidget(self._unsplit_notice_lbl, 1)
 
         nl.addStretch()
         root.addWidget(self._notice_bar)
@@ -274,9 +278,9 @@ class GSTReportPage(QWidget):
         self.supplier_combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon
         )
-        self.supplier_combo.setMinimumWidth(190)
-        self.supplier_combo.setMaximumWidth(280)
-        row1.addWidget(self.supplier_combo)
+        self.supplier_combo.setMinimumWidth(120)
+        self.supplier_combo.setMaximumWidth(320)
+        row1.addWidget(self.supplier_combo, 1)
 
         self._lbl_customer = QLabel("Customer")
         row1.addWidget(self._lbl_customer)
@@ -291,9 +295,9 @@ class GSTReportPage(QWidget):
         self.customer_combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon
         )
-        self.customer_combo.setMinimumWidth(190)
-        self.customer_combo.setMaximumWidth(280)
-        row1.addWidget(self.customer_combo)
+        self.customer_combo.setMinimumWidth(120)
+        self.customer_combo.setMaximumWidth(320)
+        row1.addWidget(self.customer_combo, 1)
 
         self._lbl_company = QLabel("Company")
         row1.addWidget(self._lbl_company)
@@ -308,9 +312,9 @@ class GSTReportPage(QWidget):
         self.company_combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon
         )
-        self.company_combo.setMinimumWidth(180)
-        self.company_combo.setMaximumWidth(260)
-        row1.addWidget(self.company_combo)
+        self.company_combo.setMinimumWidth(120)
+        self.company_combo.setMaximumWidth(300)
+        row1.addWidget(self.company_combo, 1)
         row1.addStretch()
         fv.addLayout(row1)
 
@@ -331,9 +335,9 @@ class GSTReportPage(QWidget):
         self.item_combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon
         )
-        self.item_combo.setMinimumWidth(240)
-        self.item_combo.setMaximumWidth(360)
-        row2.addWidget(self.item_combo)
+        self.item_combo.setMinimumWidth(150)
+        self.item_combo.setMaximumWidth(420)
+        row2.addWidget(self.item_combo, 1)
 
         self._lbl_gst = QLabel("GST %")
         row2.addWidget(self._lbl_gst)
@@ -588,12 +592,14 @@ class GSTReportPage(QWidget):
 
         # ── Net GST Payable + Purchase Summary footer ────────────
         self._net_payable_bar = QWidget()
-        self._net_payable_bar.setFixedHeight(36)
+        self._net_payable_bar.setMinimumHeight(34)
         npl = QHBoxLayout(self._net_payable_bar)
-        npl.setContentsMargins(16, 0, 16, 0)
-        npl.setSpacing(18)
+        npl.setContentsMargins(12, 4, 12, 4)
+        npl.setSpacing(10)
 
         self._net_payable_title = QLabel("Net GST Payable (Output - Input):")
+        self._net_payable_title.setMinimumWidth(0)
+        self._net_payable_title.setWordWrap(True)
         npl.addWidget(self._net_payable_title)
 
         self._net_labels: dict[str, QLabel] = {}
@@ -606,16 +612,18 @@ class GSTReportPage(QWidget):
             ("total", "Net Payable: 0.00"),
         ):
             lbl = QLabel(text)
+            lbl.setMinimumWidth(0)
+            lbl.setWordWrap(True)
             self._net_labels[key] = lbl
             npl.addWidget(lbl)
         npl.addStretch()
         root.addWidget(self._net_payable_bar)
 
         self._summary_bar = QWidget()
-        self._summary_bar.setFixedHeight(34)
+        self._summary_bar.setMinimumHeight(32)
         sl = QHBoxLayout(self._summary_bar)
-        sl.setContentsMargins(16, 0, 16, 0)
-        sl.setSpacing(18)
+        sl.setContentsMargins(12, 4, 12, 4)
+        sl.setSpacing(10)
 
         self._summary_labels: dict[str, QLabel] = {}
         for key, text in (
@@ -627,6 +635,8 @@ class GSTReportPage(QWidget):
             ("net", "Net: 0.00"),
         ):
             lbl = QLabel(text)
+            lbl.setMinimumWidth(0)
+            lbl.setWordWrap(True)
             self._summary_labels[key] = lbl
             sl.addWidget(lbl)
         sl.addStretch()

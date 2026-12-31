@@ -82,7 +82,8 @@ class ShopSettingsPage(QWidget):
 
         self.shop_phone_edit = ui.style_edit(QLineEdit())
         self.shop_phone_edit.setPlaceholderText("Enter contact number")
-        self.shop_phone_edit.setFixedWidth(220)
+        self.shop_phone_edit.setMinimumWidth(220)
+        self.shop_phone_edit.setMaximumWidth(360)
         form.addRow(ui.style_label(QLabel("Phone / Contact:")), self.shop_phone_edit)
 
         gst_row = QHBoxLayout()
@@ -91,7 +92,8 @@ class ShopSettingsPage(QWidget):
         self.shop_gstin_edit = ui.style_edit(QLineEdit())
         self.shop_gstin_edit.setPlaceholderText("Optional 15-char GSTIN (e.g. 27AABCU9603R1ZM)")
         self.shop_gstin_edit.setMaxLength(25)
-        self.shop_gstin_edit.setFixedWidth(250)
+        self.shop_gstin_edit.setMinimumWidth(250)
+        self.shop_gstin_edit.setMaximumWidth(360)
         self.shop_gstin_edit.textChanged.connect(self._on_gstin_changed)
         gst_row.addWidget(self.shop_gstin_edit)
 
@@ -101,7 +103,8 @@ class ShopSettingsPage(QWidget):
         form.addRow(ui.style_label(QLabel("Shop GSTIN:")), gst_row)
 
         self.shop_state_combo = ui.style_combo(QComboBox())
-        self.shop_state_combo.setFixedWidth(300)
+        self.shop_state_combo.setMinimumWidth(280)
+        self.shop_state_combo.setMaximumWidth(460)
         for code, state_name in self._state_items:
             self.shop_state_combo.addItem(f"{code} - {state_name}", state_name)
         self.shop_state_combo.currentIndexChanged.connect(self._on_state_changed)
@@ -114,7 +117,8 @@ class ShopSettingsPage(QWidget):
 
         self.shop_jurisdiction_edit = ui.style_edit(QLineEdit())
         self.shop_jurisdiction_edit.setPlaceholderText("Jurisdiction city for bills (optional)")
-        self.shop_jurisdiction_edit.setFixedWidth(240)
+        self.shop_jurisdiction_edit.setMinimumWidth(220)
+        self.shop_jurisdiction_edit.setMaximumWidth(380)
         form.addRow(ui.style_label(QLabel("Jurisdiction:")), self.shop_jurisdiction_edit)
 
         self._profile_section.add_row(form)
@@ -162,7 +166,8 @@ class ShopSettingsPage(QWidget):
         rules_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         self.gst_on_free_qty_combo = ui.style_combo(QComboBox())
-        self.gst_on_free_qty_combo.setFixedWidth(360)
+        self.gst_on_free_qty_combo.setMinimumWidth(300)
+        self.gst_on_free_qty_combo.setMaximumWidth(520)
         self.gst_on_free_qty_combo.addItem("No - GST on Paid Qty only (Default)", False)
         self.gst_on_free_qty_combo.addItem("Yes - Charge GST on (Paid + Free Qty)", True)
         rules_form.addRow(

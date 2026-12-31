@@ -282,21 +282,22 @@ class DayEndPage(QWidget):
 
         # ── Summary bar ──────────────────────────────────────────
         summary = QWidget()
-        summary.setFixedHeight(40)
+        summary.setMinimumHeight(40)
         summary.setStyleSheet(
             f"background-color: {_SURFACE}; border-top: 1px solid {_BORDER};"
         )
         sl = QHBoxLayout(summary)
-        sl.setContentsMargins(16, 0, 16, 0)
+        sl.setContentsMargins(16, 6, 16, 6)
         sl.setSpacing(20)
 
         self._summary = QLabel("")
+        self._summary.setWordWrap(True)
+        self._summary.setMinimumWidth(0)
         self._summary.setStyleSheet(
-            f"color: {_TEXT}; font-size: 15px; font-weight: bold;"
+            f"color: {_TEXT}; font-size: 13px; font-weight: bold;"
             f"background: transparent; font-family: 'Segoe UI';"
         )
-        sl.addWidget(self._summary)
-        sl.addStretch()
+        sl.addWidget(self._summary, 1)
         root.addWidget(summary)
 
         self._refresh()

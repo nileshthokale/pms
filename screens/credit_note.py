@@ -615,8 +615,8 @@ class _CreditNoteEntryDialog(QDialog):
 
         title_text = "Edit Credit Note" if cn else "New Credit Note"
         self.setWindowTitle(f"Credit Note - {title_text}")
-        self.setMinimumWidth(1260)
-        self.setMinimumHeight(680)
+        self.setMinimumWidth(1024)
+        self.setMinimumHeight(600)
         self.setModal(True)
 
         p = _get_palette()
