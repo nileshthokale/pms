@@ -265,6 +265,57 @@ def create_backup(destination: str, record_last: bool = True) -> dict:
     return info
 
 
+def get_bill_stats(db_path: str) -> dict:
+    """Read-only bill count and latest sale date for a SQLite pharmacy DB."""
+    stats = {"bill_count": 0, "latest_bill_date": ""}
+    if not db_path or not os.path.isfile(db_path):
+        return stats
+    try:
+        conn = _open_readonly(db_path)
+        try:
+            has_sales = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sales_invoices'"
+            ).fetchone()
+            if not has_sales:
+                return stats
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(NULLIF(TRIM(sale_date), '')), '') FROM sales_invoices"
+            ).fetchone()
+            if row:
+                stats["bill_count"] = int(row[0] or 0)
+                stats["latest_bill_date"] = str(row[1] or "")
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError:
+        pass
+    return stats
+
+
+def compare_backup_with_current(backup_path: str, current_db_path: str | None = None) -> dict:
+    """Compare backup bill stats against the current database for data-loss warnings."""
+    cur_path = current_db_path or get_db_path()
+    cur = get_bill_stats(cur_path)
+    bk = get_bill_stats(backup_path)
+    cur_cnt, bk_cnt = cur["bill_count"], bk["bill_count"]
+    cur_dt, bk_dt = cur["latest_bill_date"], bk["latest_bill_date"]
+    bills_lost = max(0, cur_cnt - bk_cnt)
+    is_older = (cur_cnt > bk_cnt) or (bool(cur_dt) and bool(bk_dt) and cur_dt > bk_dt) or (bool(cur_dt) and not bk_dt)
+    msg = (
+        f"Current data has {cur_cnt} bills till {cur_dt or 'N/A'}, "
+        f"backup has {bk_cnt} bills till {bk_dt or 'N/A'}, "
+        f"{bills_lost} bills will be lost"
+    )
+    return {
+        "current_bills": cur_cnt,
+        "current_latest_date": cur_dt,
+        "backup_bills": bk_cnt,
+        "backup_latest_date": bk_dt,
+        "bills_lost": bills_lost,
+        "is_older": is_older,
+        "warning_message": msg,
+    }
+
+
 def validate_backup(backup_path: str) -> dict:
     """Validate a backup file WITHOUT modifying it.
 
@@ -328,6 +379,7 @@ def validate_backup(backup_path: str) -> dict:
         return result
 
     result["valid"] = True
+    result["comparison"] = compare_backup_with_current(backup_path)
     return result
 
 

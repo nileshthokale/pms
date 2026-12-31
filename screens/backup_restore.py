@@ -25,11 +25,13 @@ from datetime import datetime
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QVBoxLayout,
@@ -38,6 +40,7 @@ from PySide6.QtWidgets import (
 
 from database.backup_restore import (
     BackupError,
+    compare_backup_with_current,
     create_backup,
     get_database_info,
     get_last_backup_info,
@@ -155,6 +158,92 @@ def _format_created(value) -> str:
     except ValueError:
         return text
     return _format_stamp(stamp)
+
+
+class _ConfirmRestoreLossDialog(QDialog):
+    """Explicit confirmation dialog when restoring an older backup would lose bills."""
+
+    def __init__(self, parent, result: dict, comparison: dict):
+        super().__init__(parent)
+        self.setWindowTitle("Confirm Restore — Data Loss Warning")
+        self.setModal(True)
+        self.setMinimumWidth(520)
+
+        p = palette()
+        self.setStyleSheet(f"QDialog {{ background-color: {p['bg']}; }}")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
+        banner = QLabel("⚠ RESTORE WILL LOSE NEWER BILLS")
+        banner.setStyleSheet(
+            f"background-color: {_DANGER}; color: white; font-weight: bold;"
+            "font-size: 13px; padding: 8px 12px; border-radius: 2px;"
+        )
+        layout.addWidget(banner)
+
+        loss_lbl = QLabel(comparison.get("warning_message", ""))
+        loss_lbl.setWordWrap(True)
+        loss_lbl.setStyleSheet(
+            f"color: {p['text']}; font-size: 13px; font-weight: bold; padding: 4px 0;"
+        )
+        layout.addWidget(loss_lbl)
+
+        details = QLabel(
+            f"Backup file: {result.get('path', '')}\n"
+            f"Size: {_format_size(int(result.get('size_bytes') or 0))}\n"
+            f"SHA-256: {result.get('sha256', '')}\n\n"
+            "An automatic safety backup of the current database will be created "
+            "before restoring."
+        )
+        details.setWordWrap(True)
+        details.setStyleSheet(f"color: {p['text_dim']}; font-size: 11px;")
+        layout.addWidget(details)
+
+        prompt_lbl = QLabel("Type RESTORE below to confirm:")
+        prompt_lbl.setStyleSheet(f"color: {p['text']}; font-size: 12px; font-weight: bold;")
+        layout.addWidget(prompt_lbl)
+
+        self.confirm_input = QLineEdit()
+        self.confirm_input.setPlaceholderText("RESTORE")
+        self.confirm_input.setStyleSheet(
+            f"background-color: {p['surface']}; color: {p['text']};"
+            f"border: 1px solid {p['border']}; border-radius: 2px; padding: 6px 8px;"
+            "font-size: 13px;"
+        )
+        layout.addWidget(self.confirm_input)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        self.cancel_btn = QPushButton("Cancel (No)")
+        self.cancel_btn.setDefault(True)
+        self.cancel_btn.setAutoDefault(True)
+        self.cancel_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {p['border']}; color: {p['text']};"
+            "  border: none; border-radius: 2px; padding: 8px 18px; font-weight: bold; }"
+        )
+        self.cancel_btn.clicked.connect(self.reject)
+
+        self.restore_btn = QPushButton("Restore Backup")
+        self.restore_btn.setEnabled(False)
+        self.restore_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {_DANGER}; color: white;"
+            "  border: none; border-radius: 2px; padding: 8px 18px; font-weight: bold; }"
+            "QPushButton:disabled { background-color: #777777; color: #dddddd; }"
+        )
+        self.restore_btn.clicked.connect(self.accept)
+
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.restore_btn)
+        layout.addLayout(btn_row)
+
+        self.confirm_input.textChanged.connect(self._on_text_changed)
+        self.cancel_btn.setFocus()
+
+    def _on_text_changed(self, text: str):
+        self.restore_btn.setEnabled(text.strip() == "RESTORE")
+
 
 
 # ── reusable pieces ───────────────────────────────────────────────────
@@ -706,23 +795,30 @@ class BackupRestorePage(QWidget):
                 )
                 return
 
-            # 2. Strong explicit confirmation
-            answer = QMessageBox.warning(
-                self,
-                "Confirm Restore",
-                "RESTORE WILL REPLACE ALL CURRENT APPLICATION DATA.\n\n"
-                f"Restore from:\n{result['path']}\n\n"
-                f"Created size: {_format_size(result['size_bytes'])}\n"
-                f"SHA-256: {result['sha256']}\n\n"
-                "A safety backup of the current database will be created "
-                "automatically before restoring.\n\n"
-                "Do you want to continue?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if answer != QMessageBox.Yes:
-                self._refresh()
-                return
+            # 2. Strong explicit confirmation (extra data-loss guard when backup is older)
+            comparison = result.get("comparison") or compare_backup_with_current(result["path"])
+            if comparison.get("is_older"):
+                dlg = _ConfirmRestoreLossDialog(self, result, comparison)
+                if dlg.exec() != QDialog.Accepted:
+                    self._refresh()
+                    return
+            else:
+                answer = QMessageBox.warning(
+                    self,
+                    "Confirm Restore",
+                    "RESTORE WILL REPLACE ALL CURRENT APPLICATION DATA.\n\n"
+                    f"Restore from:\n{result['path']}\n\n"
+                    f"Created size: {_format_size(result['size_bytes'])}\n"
+                    f"SHA-256: {result['sha256']}\n\n"
+                    "A safety backup of the current database will be created "
+                    "automatically before restoring.\n\n"
+                    "Do you want to continue?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    self._refresh()
+                    return
 
             # 3. Restore off UI thread (service creates pre-restore safety backup)
             self._set_busy(True, "Restoring…")

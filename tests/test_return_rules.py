@@ -571,6 +571,35 @@ class TestReturnRules(unittest.TestCase):
         self.assertEqual(rec_neg["exchange_diff_amount"], -20.0)
         self.assertEqual(rec_neg["exchange_diff_mode"], "Cash")
 
+        # Second ₹100 bill so Credit/Card exchange checks stay within the per-bill credit note cap
+        sale_id_2 = SalesDAO.insert_invoice(
+            bill_no="2026-2027-002",
+            sale_date=self.today_str,
+            sale_time="10:05",
+            sale_type="Cash",
+            customer_id=self.customer_id,
+            patient_name="MH PATIENT",
+            doctor_id=self.doctor_id,
+            discount=0.0,
+            paid_amount=100.0,
+            total_amount=100.0,
+            round_off=0.0,
+            net_amount=100.0,
+            remarks="",
+            items=[{
+                "item_id": self.item_id,
+                "stock_batch_id": self.batch_healthy,
+                "pack_size": "10",
+                "location": "",
+                "batch_no": "B-HLTH",
+                "expiry": self.healthy_exp,
+                "mrp": 100.0,
+                "sale_qty": 10.0,
+                "discount_amount": 0.0,
+                "amount": 100.0,
+            }],
+        )
+
         # Credit mode
         cn_cr = CreditNoteDAO.insert_credit_note(
             {
@@ -578,7 +607,7 @@ class TestReturnRules(unittest.TestCase):
                 "cn_date": self.today_str,
                 "cn_type": "Customer",
                 "customer_id": self.customer_id,
-                "original_bill_id": self.sale_id,
+                "original_bill_id": sale_id_2,
                 "total_amount": 50.0,
                 "add_to_ledger": True,
                 "exchange_sale_amount": 75.0,
@@ -597,7 +626,7 @@ class TestReturnRules(unittest.TestCase):
                 "cn_date": self.today_str,
                 "cn_type": "Customer",
                 "customer_id": self.customer_id,
-                "original_bill_id": self.sale_id,
+                "original_bill_id": sale_id_2,
                 "total_amount": 50.0,
                 "add_to_ledger": True,
                 "exchange_sale_amount": 50.0,

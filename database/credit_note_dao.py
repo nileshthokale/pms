@@ -221,6 +221,47 @@ def _resolve_item_pack_net_rate(
     return 0.0
 
 
+def _validate_credit_note_bill_cap(
+    cur: sqlite3.Cursor,
+    original_bill_id: int | None,
+    new_amount: float,
+    *,
+    exclude_cn_id: int | None = None,
+) -> None:
+    """Block credit notes linked to an original bill from exceeding its net_amount."""
+    if not original_bill_id:
+        return
+    bill_row = cur.execute(
+        "SELECT bill_no, net_amount FROM sales_invoices WHERE id = ?",
+        (int(original_bill_id),),
+    ).fetchone()
+    if bill_row is None:
+        return
+    bill_no = str(bill_row["bill_no"] or "").strip() or f"ID {original_bill_id}"
+    orig_net = round(float(bill_row["net_amount"] or 0.0), 2)
+    if exclude_cn_id is not None:
+        sum_row = cur.execute(
+            "SELECT COALESCE(SUM(total_amount), 0.0) AS returned "
+            "FROM credit_notes WHERE original_bill_id = ? AND id != ?",
+            (int(original_bill_id), int(exclude_cn_id)),
+        ).fetchone()
+    else:
+        sum_row = cur.execute(
+            "SELECT COALESCE(SUM(total_amount), 0.0) AS returned "
+            "FROM credit_notes WHERE original_bill_id = ?",
+            (int(original_bill_id),),
+        ).fetchone()
+    already = round(float(sum_row["returned"] or 0.0), 2) if sum_row else 0.0
+    remaining = round(max(0.0, orig_net - already), 2)
+    new_amt = round(float(new_amount or 0.0), 2)
+    if round(already + new_amt, 2) > round(orig_net + 0.009, 2):
+        raise ValueError(
+            f"Credit note amount (₹{new_amt:,.2f}) exceeds remaining returnable "
+            f"amount for bill {bill_no}. Bill Amount: ₹{orig_net:,.2f}, "
+            f"Already Returned: ₹{already:,.2f}, Remaining Allowed: ₹{remaining:,.2f}."
+        )
+
+
 def _resolve_return_rule_metadata(
     cur: sqlite3.Cursor,
     header: dict,
@@ -898,6 +939,12 @@ class CreditNoteDAO:
             else:
                 total_amount = round(float(header.get("total_amount", 0.0)), 2)
 
+            _validate_credit_note_bill_cap(
+                cur,
+                rr["original_bill_id"],
+                total_amount,
+            )
+
             ledger_amount = total_amount if add_to_ledger else 0.0
             exchange_diff_amount = (
                 compute_exchange_difference(rr["exchange_sale_amount"], total_amount)
@@ -1151,6 +1198,16 @@ class CreditNoteDAO:
             rr = _resolve_return_rule_metadata(
                 cur, header, actor=actor, existing_cn=old_row
             )
+
+            # Validate credit note cap against original bill BEFORE reversing anything
+            if rr["original_bill_id"]:
+                cand_total = round(float(header.get("total_amount", 0.0)), 2)
+                _validate_credit_note_bill_cap(
+                    cur,
+                    rr["original_bill_id"],
+                    cand_total,
+                    exclude_cn_id=cn_id,
+                )
 
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_CREDIT_NOTE, cn_id, cur=cur)

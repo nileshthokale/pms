@@ -466,6 +466,99 @@ def _draw_bold_text(
         painter.drawText(rect.translated(0.0, ov * 0.5), qt_align, clean_text)
 
 
+def _draw_wrap_or_shrink_name(
+    painter: QPainter,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    text: str,
+    max_pt: float = 8.5,
+    min_pt: float = 4.5,
+    scale: float | None = None,
+    *,
+    regular_prefix: str = "",
+) -> None:
+    """Draw patient name: single-line at ``max_pt`` when it fits (normal names
+    unchanged), otherwise wrap up to 2 lines and shrink cleanly so long or
+    Devanagari/Marathi names are fully visible without mid-word clipping.
+    """
+    clean_text = str(text or "").strip()
+    if not clean_text:
+        return
+
+    has_prefix = bool(regular_prefix and clean_text.startswith(regular_prefix))
+    font = QFont("Arial", -1)
+    font.setWeight(QFont.Weight(900))
+    font_reg = QFont("Arial", -1)
+    font_reg.setWeight(QFont.Weight(400))
+
+    def _apply_pt(pt_val: float) -> None:
+        if scale is not None and scale > 0:
+            px_sz = max(1, int(round(pt_val * scale / MM_TO_PT)))
+            font.setPixelSize(px_sz)
+            font_reg.setPixelSize(px_sz)
+        else:
+            font.setPointSizeF(pt_val)
+            font_reg.setPointSizeF(pt_val)
+
+    # Fast path: fits on one line at max_pt -> identical to legacy output
+    _apply_pt(max_pt)
+    if has_prefix:
+        adv1 = (
+            QFontMetricsF(font_reg).horizontalAdvance(regular_prefix)
+            + QFontMetricsF(font).horizontalAdvance(clean_text[len(regular_prefix):])
+        )
+    else:
+        adv1 = QFontMetricsF(font).horizontalAdvance(clean_text)
+    if adv1 <= w:
+        _draw_bold_text(
+            painter, x, y, w, h, clean_text, max_pt, "left", 900, True,
+            scale=scale, regular_prefix=regular_prefix,
+        )
+        return
+
+    # Wrap mode: draw regular_prefix separately (Regular 400), then wrap & shrink value
+    if has_prefix:
+        prefix = regular_prefix
+        rest = clean_text[len(regular_prefix):]
+        _apply_pt(max_pt)
+        pref_w = QFontMetricsF(font_reg).horizontalAdvance(prefix)
+        # Ensure prefix never starves the wrapped value when measuring on very narrow widths
+        pref_w_clamped = min(pref_w, w * 0.35) if w > 0 else pref_w
+        painter.save()
+        painter.setFont(font_reg)
+        painter.setPen(QColor("#000000"))
+        painter.drawText(QRectF(x, y, max(pref_w, pref_w_clamped), h), Qt.AlignVCenter | Qt.AlignLeft, prefix)
+        painter.restore()
+        val_x = x + pref_w_clamped
+        val_w = max(1.0, w - pref_w_clamped)
+        draw_text = rest
+    else:
+        val_x = x
+        val_w = w
+        draw_text = clean_text
+
+    wrap_h = h * 1.45
+    wrap_rect = QRectF(val_x, y - (h * 0.22), val_w, wrap_h)
+    pt = max_pt
+    flags = int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap)
+    while pt > min_pt:
+        _apply_pt(pt)
+        fm = QFontMetricsF(font)
+        bound = fm.boundingRect(wrap_rect, flags, draw_text)
+        if bound.width() <= val_w + 0.5 and bound.height() <= wrap_h + 0.5:
+            break
+        pt -= 0.25
+    pt = max(min_pt, pt)
+    _apply_pt(pt)
+    painter.save()
+    painter.setFont(font)
+    painter.setPen(QColor("#000000"))
+    painter.drawText(wrap_rect, flags, draw_text)
+    painter.restore()
+
+
 def _draw_shrink_to_fit_bold(
     painter: QPainter,
     x: float,
@@ -761,8 +854,8 @@ def draw_a6_cash_memo_page(painter: QPainter, page: dict[str, Any], scale: float
     meta_y2 = h_y_start + (18.0 if paper_size == "A5" else 13.5)
     meta_h = 5.0 if paper_size == "A5" else 4.0
 
-    # Meta Row 1
-    _draw_shrink_to_fit_bold(painter, x0, ry(meta_y1), left_w, rh(meta_h), name_str, max_pt=fonts["meta"], min_pt=7.0, align="left", scale=scale, regular_prefix="Name : ")
+    # Meta Row 1 (long/Marathi patient names wrap & shrink without mid-word clipping)
+    _draw_wrap_or_shrink_name(painter, x0, ry(meta_y1), left_w, rh(meta_h), name_str, max_pt=fonts["meta"], min_pt=4.5, scale=scale, regular_prefix="Name : ")
     if show_duplicate:
         _draw_shrink_to_fit_bold(painter, right_x, ry(meta_y1), right_w, rh(meta_h), memo_str, max_pt=fonts["meta"], min_pt=5.5, align="right", scale=scale, regular_prefix=f"{memo_label} : ")
     else:
