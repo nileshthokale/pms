@@ -59,6 +59,10 @@ def is_schedule_h1_or_nrx(scheduled_val: object) -> bool:
     return is_schedule_h1(scheduled_val) or is_schedule_nrx(scheduled_val)
 
 
+class ConcurrentEditError(RuntimeError):
+    """Raised when an optimistic version check detects a concurrent edit."""
+
+
 class H1NrxValidationError(ValueError):
     """Raised when a Schedule H1/NRX sale lacks a valid patient name or doctor."""
 
@@ -874,7 +878,9 @@ class SalesDAO:
         try:
             cur = conn.execute(
                 """
-                SELECT sii.*, i.item_name, sb.net_rate, sb.purchase_rate
+                SELECT sii.*, i.item_name,
+                       COALESCE(sii.cost_net_rate, sb.net_rate) AS net_rate,
+                       COALESCE(sii.cost_purchase_rate, sb.purchase_rate) AS purchase_rate
                 FROM sales_invoice_items sii
                 LEFT JOIN items i ON i.id = sii.item_id
                 LEFT JOIN stock_batches sb ON sb.id = sii.stock_batch_id
@@ -1083,37 +1089,12 @@ class SalesDAO:
                 allow_blank=explicit_blank,
             )
 
-            # Insert items and deduct stock
+            # Validate batch, snapshot cost, insert items, and deduct stock
             for item in prepared_items:
                 cur.execute(
                     """
-                    INSERT INTO sales_invoice_items (
-                        sales_invoice_id, item_id, stock_batch_id,
-                        pack_size, location, batch_no, expiry,
-                        mrp, sale_qty, discount_amount, header_discount_share,
-                        amount, hsn_code, gst_percent, taxable_amount, cgst_amount,
-                        sgst_amount, igst_amount
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        invoice_id, item["item_id"], item["stock_batch_id"],
-                        item.get("pack_size", ""), item.get("location", ""),
-                        item["batch_no"], item.get("expiry", ""),
-                        item["mrp"], item["sale_qty"],
-                        item.get("discount_amount", 0.0),
-                        item.get("header_discount_share", 0.0),
-                        item["amount"],
-                        item.get("hsn_code", ""),
-                        item["gst_percent"], item["taxable_amount"],
-                        item["cgst_amount"], item["sgst_amount"],
-                        item["igst_amount"],
-                    ),
-                )
-
-                # Verify batch exists, not recalled, not expired, has stock, and deduct
-                cur.execute(
-                    """
                     SELECT sb.id, sb.stock_qty, sb.expiry, sb.batch_no,
+                           sb.net_rate, sb.purchase_rate,
                            COALESCE(sb.is_recalled, 0) AS is_recalled,
                            COALESCE(sb.recalled_reason, '') AS recalled_reason,
                            COALESCE(sb.recalled_at, '') AS recalled_at,
@@ -1146,6 +1127,34 @@ class SalesDAO:
                         f"Insufficient stock for batch {item['batch_no']}. "
                         f"Available: {batch['stock_qty']}, Requested: {item['sale_qty']}"
                     )
+
+                snap_net = float(batch["net_rate"]) if batch["net_rate"] is not None else None
+                snap_purch = float(batch["purchase_rate"]) if batch["purchase_rate"] is not None else None
+
+                cur.execute(
+                    """
+                    INSERT INTO sales_invoice_items (
+                        sales_invoice_id, item_id, stock_batch_id,
+                        pack_size, location, batch_no, expiry,
+                        mrp, sale_qty, discount_amount, header_discount_share,
+                        amount, hsn_code, gst_percent, taxable_amount, cgst_amount,
+                        sgst_amount, igst_amount, cost_net_rate, cost_purchase_rate
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        invoice_id, item["item_id"], item["stock_batch_id"],
+                        item.get("pack_size", ""), item.get("location", ""),
+                        item["batch_no"], item.get("expiry", ""),
+                        item["mrp"], item["sale_qty"],
+                        item.get("discount_amount", 0.0),
+                        item.get("header_discount_share", 0.0),
+                        item["amount"],
+                        item.get("hsn_code", ""),
+                        item["gst_percent"], item["taxable_amount"],
+                        item["cgst_amount"], item["sgst_amount"],
+                        item["igst_amount"], snap_net, snap_purch,
+                    ),
+                )
                 cur.execute(
                     "UPDATE stock_batches SET stock_qty = stock_qty - ? WHERE id = ?",
                     (item["sale_qty"], item["stock_batch_id"]),
@@ -1207,7 +1216,8 @@ class SalesDAO:
                        actor: dict | None = None,
                        enforce_schedule_rules: bool = True,
                        is_composition: bool | None = None,
-                       allow_future_date: bool = False) -> str:
+                       allow_future_date: bool = False,
+                       expected_version: int | None = None) -> str:
         """Update sale header/items, adjust stock, and repost accounting.
 
         Bill-number transitions:
@@ -1245,10 +1255,15 @@ class SalesDAO:
             cur.execute("BEGIN IMMEDIATE")
 
             old_row = cur.execute(
-                "SELECT bill_no, sale_date, net_amount, COALESCE(is_composition, 0) AS is_composition "
+                "SELECT bill_no, sale_date, net_amount, "
+                "COALESCE(is_composition, 0) AS is_composition, "
+                "COALESCE(version, 1) AS version "
                 "FROM sales_invoices WHERE id = ?",
                 (invoice_id,),
             ).fetchone()
+            if expected_version is not None:
+                if old_row is None or int(old_row["version"]) != int(expected_version):
+                    raise ConcurrentEditError("Bill changed by another user, reopen bill")
             old_bill_no = str(old_row["bill_no"] or "").strip() if old_row else ""
             old_sale_date = str(old_row["sale_date"] or "").strip() if old_row else sale_date
             old_net_amount = float(old_row["net_amount"] or 0.0) if old_row else 0.0
@@ -1342,13 +1357,18 @@ class SalesDAO:
             # Reverse previous accounting posting inside THIS transaction
             posting_engine.reverse(SOURCE_COUNTER_SALE, invoice_id, cur=cur)
 
-            # Reverse previous stock deduction
+            # Capture existing cost snapshots and reverse previous stock deduction
             cur.execute(
-                "SELECT stock_batch_id, sale_qty FROM sales_invoice_items "
-                "WHERE sales_invoice_id = ?",
+                "SELECT stock_batch_id, sale_qty, cost_net_rate, cost_purchase_rate "
+                "FROM sales_invoice_items WHERE sales_invoice_id = ? ORDER BY id",
                 (invoice_id,),
             )
+            existing_snapshots: dict[int, list[tuple[float | None, float | None]]] = {}
             for old in cur.fetchall():
+                bid = int(old["stock_batch_id"])
+                existing_snapshots.setdefault(bid, []).append(
+                    (old["cost_net_rate"], old["cost_purchase_rate"])
+                )
                 cur.execute(
                     "UPDATE stock_batches SET stock_qty = stock_qty + ? "
                     "WHERE id = ?",
@@ -1380,7 +1400,8 @@ class SalesDAO:
                             taxable_amount = ?, cgst_amount = ?, sgst_amount = ?,
                             igst_amount = ?, total_gst_amount = ?,
                             cash_amount = ?, upi_amount = ?,
-                            card_amount = ?, credit_amount = ?
+                            card_amount = ?, credit_amount = ?,
+                            version = COALESCE(version, 1) + 1
                         WHERE id = ?
                         """,
                         (
@@ -1423,31 +1444,8 @@ class SalesDAO:
             for item in prepared_items:
                 cur.execute(
                     """
-                    INSERT INTO sales_invoice_items (
-                        sales_invoice_id, item_id, stock_batch_id,
-                        pack_size, location, batch_no, expiry,
-                        mrp, sale_qty, discount_amount, header_discount_share,
-                        amount, hsn_code, gst_percent, taxable_amount, cgst_amount,
-                        sgst_amount, igst_amount
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        invoice_id, item["item_id"], item["stock_batch_id"],
-                        item.get("pack_size", ""), item.get("location", ""),
-                        item["batch_no"], item.get("expiry", ""),
-                        item["mrp"], item["sale_qty"],
-                        item.get("discount_amount", 0.0),
-                        item.get("header_discount_share", 0.0),
-                        item["amount"],
-                        item.get("hsn_code", ""),
-                        item["gst_percent"], item["taxable_amount"],
-                        item["cgst_amount"], item["sgst_amount"],
-                        item["igst_amount"],
-                    ),
-                )
-                cur.execute(
-                    """
                     SELECT sb.id, sb.stock_qty, sb.expiry, sb.batch_no,
+                           sb.net_rate, sb.purchase_rate,
                            COALESCE(sb.is_recalled, 0) AS is_recalled,
                            COALESCE(sb.recalled_reason, '') AS recalled_reason,
                            COALESCE(sb.recalled_at, '') AS recalled_at,
@@ -1480,6 +1478,52 @@ class SalesDAO:
                         f"Insufficient stock for batch {item['batch_no']}. "
                         f"Available: {batch['stock_qty']}, Requested: {item['sale_qty']}"
                     )
+
+                bid = int(item["stock_batch_id"])
+                old_snaps = existing_snapshots.get(bid)
+                if old_snaps:
+                    prev_net, prev_purch = old_snaps.pop(0)
+                    if item.get("cost_net_rate") is not None:
+                        snap_net = float(item["cost_net_rate"])
+                    elif prev_net is not None:
+                        snap_net = float(prev_net)
+                    else:
+                        snap_net = float(batch["net_rate"]) if batch["net_rate"] is not None else None
+
+                    if item.get("cost_purchase_rate") is not None:
+                        snap_purch = float(item["cost_purchase_rate"])
+                    elif prev_purch is not None:
+                        snap_purch = float(prev_purch)
+                    else:
+                        snap_purch = float(batch["purchase_rate"]) if batch["purchase_rate"] is not None else None
+                else:
+                    snap_net = float(batch["net_rate"]) if batch["net_rate"] is not None else None
+                    snap_purch = float(batch["purchase_rate"]) if batch["purchase_rate"] is not None else None
+
+                cur.execute(
+                    """
+                    INSERT INTO sales_invoice_items (
+                        sales_invoice_id, item_id, stock_batch_id,
+                        pack_size, location, batch_no, expiry,
+                        mrp, sale_qty, discount_amount, header_discount_share,
+                        amount, hsn_code, gst_percent, taxable_amount, cgst_amount,
+                        sgst_amount, igst_amount, cost_net_rate, cost_purchase_rate
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        invoice_id, item["item_id"], item["stock_batch_id"],
+                        item.get("pack_size", ""), item.get("location", ""),
+                        item["batch_no"], item.get("expiry", ""),
+                        item["mrp"], item["sale_qty"],
+                        item.get("discount_amount", 0.0),
+                        item.get("header_discount_share", 0.0),
+                        item["amount"],
+                        item.get("hsn_code", ""),
+                        item["gst_percent"], item["taxable_amount"],
+                        item["cgst_amount"], item["sgst_amount"],
+                        item["igst_amount"], snap_net, snap_purch,
+                    ),
+                )
                 cur.execute(
                     "UPDATE stock_batches SET stock_qty = stock_qty - ? WHERE id = ?",
                     (item["sale_qty"], item["stock_batch_id"]),

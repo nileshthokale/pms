@@ -294,6 +294,49 @@ def _ensure_columns(
             cur.execute(f'ALTER TABLE "{table}" ADD COLUMN {col_name} {col_def}')
 
 
+def backfill_sales_item_cost_snapshots(conn: sqlite3.Connection) -> int:
+    """Backfill NULL cost_net_rate/cost_purchase_rate on sales_invoice_items.
+
+    Copies current ``stock_batches.net_rate`` and ``stock_batches.purchase_rate``
+    by ``stock_batch_id`` only where the snapshot column is still NULL.
+    Returns the number of rows updated and logs the count.
+    """
+    import logging
+
+    cur = conn.execute(
+        """
+        UPDATE sales_invoice_items
+        SET
+            cost_net_rate = COALESCE(
+                cost_net_rate,
+                (SELECT sb.net_rate FROM stock_batches sb
+                 WHERE sb.id = sales_invoice_items.stock_batch_id)
+            ),
+            cost_purchase_rate = COALESCE(
+                cost_purchase_rate,
+                (SELECT sb.purchase_rate FROM stock_batches sb
+                 WHERE sb.id = sales_invoice_items.stock_batch_id)
+            )
+        WHERE (cost_net_rate IS NULL OR cost_purchase_rate IS NULL)
+          AND EXISTS (
+              SELECT 1 FROM stock_batches sb
+              WHERE sb.id = sales_invoice_items.stock_batch_id
+                AND (
+                    (sales_invoice_items.cost_net_rate IS NULL AND sb.net_rate IS NOT NULL)
+                    OR (sales_invoice_items.cost_purchase_rate IS NULL AND sb.purchase_rate IS NOT NULL)
+                )
+          )
+        """
+    )
+    updated = int(cur.rowcount or 0)
+    if updated > 0:
+        logging.getLogger(__name__).info(
+            "Backfilled cost snapshot (cost_net_rate/cost_purchase_rate) on %d sales_invoice_items row(s).",
+            updated,
+        )
+    return updated
+
+
 def init_database():
     conn = get_connection()
     conn._suppress_sync_notify = True
@@ -521,6 +564,7 @@ def init_database():
                 round_off           REAL    DEFAULT 0.0,
                 net_amount          REAL    DEFAULT 0.0,
                 is_composition      INTEGER NOT NULL DEFAULT 0,
+                version             INTEGER NOT NULL DEFAULT 1,
                 remarks             TEXT    DEFAULT ''
             )
             """
@@ -610,6 +654,7 @@ def init_database():
                 credit_amount   REAL    DEFAULT NULL,
                 net_amount      REAL    DEFAULT 0.0,
                 is_composition  INTEGER NOT NULL DEFAULT 0,
+                version         INTEGER NOT NULL DEFAULT 1,
                 print_count     INTEGER DEFAULT 0,
                 last_printed_at TEXT    DEFAULT '',
                 remarks         TEXT    DEFAULT ''
@@ -637,6 +682,8 @@ def init_database():
                 cgst_amount         REAL    DEFAULT NULL,
                 sgst_amount         REAL    DEFAULT NULL,
                 igst_amount         REAL    DEFAULT NULL,
+                cost_net_rate       REAL    DEFAULT NULL,
+                cost_purchase_rate  REAL    DEFAULT NULL,
                 amount              REAL    DEFAULT 0.0
             )
             """
@@ -1310,6 +1357,8 @@ def init_database():
                 ("cgst_amount", "REAL DEFAULT NULL"),
                 ("sgst_amount", "REAL DEFAULT NULL"),
                 ("igst_amount", "REAL DEFAULT NULL"),
+                ("cost_net_rate", "REAL DEFAULT NULL"),
+                ("cost_purchase_rate", "REAL DEFAULT NULL"),
             )),
             ("sales_invoices", (
                 ("taxable_amount", "REAL DEFAULT NULL"),
@@ -1322,6 +1371,7 @@ def init_database():
                 ("card_amount", "REAL DEFAULT NULL"),
                 ("credit_amount", "REAL DEFAULT NULL"),
                 ("is_composition", "INTEGER NOT NULL DEFAULT 0"),
+                ("version", "INTEGER NOT NULL DEFAULT 1"),
                 ("print_count", "INTEGER DEFAULT 0"),
                 ("last_printed_at", "TEXT DEFAULT ''"),
             )),
@@ -1339,6 +1389,7 @@ def init_database():
                 ("sgst_amount", "REAL DEFAULT NULL"),
                 ("igst_amount", "REAL DEFAULT NULL"),
                 ("is_composition", "INTEGER NOT NULL DEFAULT 0"),
+                ("version", "INTEGER NOT NULL DEFAULT 1"),
             )),
             ("stock_batches", (
                 ("is_quarantined", "INTEGER DEFAULT 0"),
@@ -1400,6 +1451,9 @@ def init_database():
             "customer_receipts",
             (("advance_amount", "REAL DEFAULT NULL"),),
         )
+
+        # Backfill cost snapshot columns on historical sales_invoice_items rows once
+        backfill_sales_item_cost_snapshots(conn)
 
         _seed_legacy_shop_settings_if_existing(conn)
 
@@ -1827,7 +1881,7 @@ def _migrate_sales_invoices_blank_bill_no(conn: sqlite3.Connection) -> None:
             "dr_amount", "taxable_amount", "cgst_amount", "sgst_amount",
             "igst_amount", "total_gst_amount", "cash_amount", "upi_amount",
             "card_amount", "credit_amount", "net_amount",
-            "is_composition", "remarks",
+            "is_composition", "version", "print_count", "last_printed_at", "remarks",
         )
         existing = {
             row["name"] for row in conn.execute("PRAGMA table_info(sales_invoices)")
@@ -1868,6 +1922,9 @@ def _migrate_sales_invoices_blank_bill_no(conn: sqlite3.Connection) -> None:
                     credit_amount    REAL    DEFAULT NULL,
                     net_amount       REAL    DEFAULT 0.0,
                     is_composition   INTEGER NOT NULL DEFAULT 0,
+                    version          INTEGER NOT NULL DEFAULT 1,
+                    print_count      INTEGER DEFAULT 0,
+                    last_printed_at  TEXT    DEFAULT '',
                     remarks          TEXT    DEFAULT ''
                 )
                 """

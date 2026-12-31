@@ -152,7 +152,7 @@ class DoctorReportsDAO:
                     COALESCE(NULLIF(sii.pack_size, ''), i.pack_size, '1') AS pack_size,
                     sii.sale_qty,
                     sii.amount,
-                    COALESCE(NULLIF(sb.net_rate, 0), NULLIF(sb.purchase_rate, 0), i.rate, 0.0) AS effective_rate
+                    COALESCE(NULLIF(COALESCE(sii.cost_net_rate, sb.net_rate), 0), NULLIF(COALESCE(sii.cost_purchase_rate, sb.purchase_rate), 0), i.rate, 0.0) AS effective_rate
                 FROM sales_invoice_items sii
                 JOIN sales_invoices si ON si.id = sii.sales_invoice_id
                 JOIN items i ON i.id = sii.item_id

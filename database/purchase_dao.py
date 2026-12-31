@@ -10,6 +10,7 @@ from database.accounting_posting import (
 )
 from database import auth
 from database.discount_distribution import distribute_header_discount_decimal
+from database.sales_dao import ConcurrentEditError
 from database.settings_dao import SettingsDAO
 import sqlite3
 from database.tax_structures import (
@@ -802,7 +803,8 @@ class PurchaseDAO:
                        reason: str = "",
                        actor: dict | None = None,
                        is_composition: bool | None = None,
-                       allow_future_date: bool = False) -> None:
+                       allow_future_date: bool = False,
+                       expected_version: int | None = None) -> None:
         """Update invoice + replace items + adjust stock in a single transaction.
 
         Stock from old items is reversed; stock from new items is applied.
@@ -810,12 +812,18 @@ class PurchaseDAO:
         conn = get_connection()
         try:
             cur = conn.cursor()
-            cur.execute("BEGIN")
+            cur.execute("BEGIN IMMEDIATE")
 
             old_row = cur.execute(
-                "SELECT id, voucher_no, voucher_date, net_amount, COALESCE(is_composition, 0) AS is_composition FROM purchase_invoices WHERE id = ?",
+                "SELECT id, voucher_no, voucher_date, net_amount, "
+                "COALESCE(is_composition, 0) AS is_composition, "
+                "COALESCE(version, 1) AS version "
+                "FROM purchase_invoices WHERE id = ?",
                 (invoice_id,),
             ).fetchone()
+            if expected_version is not None:
+                if old_row is None or int(old_row["version"]) != int(expected_version):
+                    raise ConcurrentEditError("Bill changed by another user, reopen bill")
             old_vno = str(old_row["voucher_no"] or "") if old_row else ""
             old_voucher_date = str(old_row["voucher_date"] or "") if old_row else ""
             old_net_amount = float(old_row["net_amount"] or 0.0) if old_row else 0.0
@@ -936,7 +944,8 @@ class PurchaseDAO:
                     bill_discount = ?, due_date = ?, total_amount = ?,
                     taxable_amount = ?, cgst_amount = ?, sgst_amount = ?, igst_amount = ?,
                     gst_amount = ?, debit_note_amount = ?, other_amount = ?,
-                    paid_amount = ?, round_off = ?, net_amount = ?, is_composition = ?, remarks = ?
+                    paid_amount = ?, round_off = ?, net_amount = ?, is_composition = ?, remarks = ?,
+                    version = COALESCE(version, 1) + 1
                 WHERE id = ?
                 """,
                 (
