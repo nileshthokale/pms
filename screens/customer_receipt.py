@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from core.doc_formatter import format_document_number
 from database import auth, financial_year
+from ui.db_retry import call_with_db_lock_retry
 from ui.fy_view import confirm_transaction_date, subscribe_active_fy
 from database.connection import get_connection
 from database.customer_dao import CustomerDAO
@@ -750,10 +751,15 @@ class _CustomerReceiptEntryDialog(QDialog):
             else:
                 pass_allocs = None
 
-            if self._receipt:
-                CustomerReceiptDAO.update_receipt(self._receipt["id"], header, allocations=pass_allocs)
-            else:
-                CustomerReceiptDAO.insert_receipt(header, allocations=pass_allocs)
+            def _do_save():
+                if self._receipt:
+                    CustomerReceiptDAO.update_receipt(self._receipt["id"], header, allocations=pass_allocs)
+                else:
+                    CustomerReceiptDAO.insert_receipt(header, allocations=pass_allocs)
+
+            ok, _ = call_with_db_lock_retry(self, _do_save, action_label="save receipt")
+            if not ok:
+                return
 
             self._saved = True
             self.accept()

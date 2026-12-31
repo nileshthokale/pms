@@ -43,6 +43,7 @@ from database.tax_structures import (
 from core.doc_formatter import format_document_number
 
 from ui.components import ConstrainedComboBox, SearchableComboBox, TableComboBox
+from ui.db_retry import call_with_db_lock_retry
 from ui.fy_view import confirm_transaction_date, resolve_voucher_no_for_new_date, subscribe_active_fy
 from ui.theme import combo_subcontrols, date_subcontrols, palette
 
@@ -1361,10 +1362,15 @@ class _DebitNoteEntryDialog(QDialog):
         items_data = [r.to_dict() for r in self._item_rows]
 
         try:
-            if self._dn:
-                DebitNoteDAO.update_debit_note(self._dn["id"], header, items_data)
-            else:
-                DebitNoteDAO.insert_debit_note(header, items_data)
+            def _do_save():
+                if self._dn:
+                    DebitNoteDAO.update_debit_note(self._dn["id"], header, items_data)
+                else:
+                    DebitNoteDAO.insert_debit_note(header, items_data)
+
+            ok, _ = call_with_db_lock_retry(self, _do_save, action_label="save debit note")
+            if not ok:
+                return
             self._saved = True
             QMessageBox.information(self, "Success", "Debit Note saved successfully.")
             self.accept()

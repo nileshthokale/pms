@@ -54,6 +54,12 @@ from database.document_printing import DocumentPrintError, generate_purchase_inv
 from screens.item_master import _ItemDialog
 
 from ui.components import ConstrainedComboBox, safe_set_tab_order, SearchableComboBox
+from ui.db_retry import (
+    CONCURRENT_EDIT_MESSAGE,
+    accepts_keyword_arg,
+    call_with_db_lock_retry,
+    is_concurrent_edit_error,
+)
 from ui.fy_view import confirm_transaction_date, resolve_voucher_no_for_new_date, subscribe_active_fy
 from ui.theme import combo_subcontrols, date_subcontrols, palette, _drop_arrow_path
 _p = palette()
@@ -1795,6 +1801,9 @@ class _InvoiceDialog(QDialog):
     def __init__(self, parent: QWidget | None = None, *, invoice: dict | None = None):
         super().__init__(parent)
         self._invoice = invoice
+        self._loaded_version: int | None = (
+            int(invoice.get("version") or 1) if invoice else None
+        )
         self._saved = False
         self._item_rows: list[_InvoiceItemRow] = []
         self._debit_note_settlements: list[dict] = []
@@ -3176,6 +3185,7 @@ class _InvoiceDialog(QDialog):
             self.bill_disc_type_combo.currentTextChanged.connect(self._recalc_totals)
 
     def _populate_invoice(self, inv: dict):
+        self._loaded_version = int(inv.get("version") or 1)
         full = inv.get("voucher_no", "")
         self._full_voucher_no = full
         self.voucher_no_edit.setText(_display_voucher_no(full))
@@ -3369,7 +3379,7 @@ class _InvoiceDialog(QDialog):
 
         try:
             if self._invoice:
-                PurchaseDAO.update_invoice(
+                update_kwargs = dict(
                     invoice_id=self._invoice["id"],
                     voucher_no=voucher_no, voucher_date=voucher_date,
                     voucher_time=voucher_time, purchase_type=purchase_type,
@@ -3386,29 +3396,56 @@ class _InvoiceDialog(QDialog):
                     settlements=self._debit_note_settlements,
                     is_composition=self._is_composition_mode(),
                 )
+                loaded_ver = getattr(self, "_loaded_version", None)
+                passed_expected_ver = (
+                    loaded_ver is not None
+                    and accepts_keyword_arg(PurchaseDAO.update_invoice, "expected_version")
+                )
+                if passed_expected_ver:
+                    update_kwargs["expected_version"] = int(loaded_ver)
+
+                ok, _ = call_with_db_lock_retry(
+                    self,
+                    lambda: PurchaseDAO.update_invoice(**update_kwargs),
+                    action_label="save purchase invoice",
+                )
+                if not ok:
+                    return
+                if passed_expected_ver:
+                    self._loaded_version = int(loaded_ver) + 1
+                    if isinstance(self._invoice, dict):
+                        self._invoice["version"] = self._loaded_version
             else:
                 voucher_no = resolve_voucher_no_for_new_date(voucher_no, voucher_date)
-                PurchaseDAO.insert_invoice(
-                    voucher_no=voucher_no, voucher_date=voucher_date,
-                    voucher_time=voucher_time, purchase_type=purchase_type,
-                    supplier_id=sid, invoice_no=invoice_no,
-                    invoice_date=invoice_date, invoice_net_amount=inv_net_amount,
-                    bill_discount=bill_discount, due_date=due_date,
-                    total_amount=total_amount, gst_amount=gst_amount,
-                    taxable_amount=taxable_amount, cgst_amount=cgst_amount,
-                    sgst_amount=sgst_amount, igst_amount=igst_amount,
-                    debit_note_amount=dn, other_amount=other,
-                    paid_amount=paid, round_off=round_off,
-                    net_amount=net_amount, remarks=remarks,
-                    items=items_data,
-                    settlements=self._debit_note_settlements,
-                    is_composition=self._is_composition_mode(),
+                ok, _ = call_with_db_lock_retry(
+                    self,
+                    lambda: PurchaseDAO.insert_invoice(
+                        voucher_no=voucher_no, voucher_date=voucher_date,
+                        voucher_time=voucher_time, purchase_type=purchase_type,
+                        supplier_id=sid, invoice_no=invoice_no,
+                        invoice_date=invoice_date, invoice_net_amount=inv_net_amount,
+                        bill_discount=bill_discount, due_date=due_date,
+                        total_amount=total_amount, gst_amount=gst_amount,
+                        taxable_amount=taxable_amount, cgst_amount=cgst_amount,
+                        sgst_amount=sgst_amount, igst_amount=igst_amount,
+                        debit_note_amount=dn, other_amount=other,
+                        paid_amount=paid, round_off=round_off,
+                        net_amount=net_amount, remarks=remarks,
+                        items=items_data,
+                        settlements=self._debit_note_settlements,
+                        is_composition=self._is_composition_mode(),
+                    ),
+                    action_label="save purchase invoice",
                 )
+                if not ok:
+                    return
             self._saved = True
             self.accept()
         except Exception as e:
             from database.gst_period_lock import GstPeriodLockedError
-            if isinstance(e, GstPeriodLockedError):
+            if is_concurrent_edit_error(e):
+                QMessageBox.warning(self, "Concurrent Edit", CONCURRENT_EDIT_MESSAGE)
+            elif isinstance(e, GstPeriodLockedError):
                 QMessageBox.warning(self, "GST Period Locked", str(e))
             else:
                 QMessageBox.critical(self, "Error", f"Failed to save invoice:\n{e}")

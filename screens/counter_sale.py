@@ -152,6 +152,12 @@ from screens.item_master import _ItemDialog
 from ui.theme import combo_subcontrols, date_subcontrols, palette
 from ui.theme import indicator_style
 from ui.components import FONT_FAMILY, readable_font, refresh_containers, safe_set_tab_order, TableComboBox
+from ui.db_retry import (
+    CONCURRENT_EDIT_MESSAGE,
+    accepts_keyword_arg,
+    call_with_db_lock_retry,
+    is_concurrent_edit_error,
+)
 from ui.input_rules import attach_uppercase
 from ui import fy_view
 from ui.theme import (
@@ -3821,6 +3827,9 @@ class _SalePanel(QWidget):
         super().__init__(parent)
         _keep_alive(self)
         self._invoice = invoice
+        self._loaded_version: int | None = (
+            int(invoice.get("version") or 1) if invoice else None
+        )
         # Sales Bill popup layout only.  When true the sale header /
         # customer group are folded into one compact top strip so the popup
         # matches the reference arrangement; the inline Counter Sale panel
@@ -3963,6 +3972,7 @@ class _SalePanel(QWidget):
     def reset_for_new(self):
         """Reset the form for a brand-new sale (New Sale / after a save)."""
         self._invoice = None
+        self._loaded_version = None
         self._saved = False
         self._last_saved_invoice_id = None
         self._commit_locked = False
@@ -4007,6 +4017,7 @@ class _SalePanel(QWidget):
         """Load an existing sale into the inline area for editing."""
         self.reset_for_new()
         self._invoice = invoice
+        self._loaded_version = int(invoice.get("version") or 1) if invoice else None
         self._populate_invoice(invoice)
 
     def focus_item_name(self):
@@ -6447,6 +6458,7 @@ class _SalePanel(QWidget):
     # ------------------------------------------------------------------
 
     def _populate_invoice(self, inv: dict):
+        self._loaded_version = int(inv.get("version") or 1)
         full_bno = inv.get("bill_no", "")
         self._full_bill_no = full_bno
         pat = inv.get("patient_name", "")
@@ -6966,7 +6978,7 @@ class _SalePanel(QWidget):
                 # Edit: update in place — stock is adjusted, bill_no transitions
                 # atomically (blank->named assigns next sequence, named->walkin
                 # clears to ""), and accounting is reversed + re-posted atomically.
-                assigned_bno = SalesDAO.update_invoice(
+                update_kwargs = dict(
                     invoice_id=self._invoice["id"],
                     bill_no=bill_no, sale_date=sale_date,
                     sale_time=sale_time, sale_type=sale_type,
@@ -6983,6 +6995,26 @@ class _SalePanel(QWidget):
                     credit_amount=split_amounts["credit_amount"],
                     is_composition=self._is_composition_mode(),
                 )
+                loaded_ver = getattr(self, "_loaded_version", None)
+                passed_expected_ver = (
+                    loaded_ver is not None
+                    and accepts_keyword_arg(SalesDAO.update_invoice, "expected_version")
+                )
+                if passed_expected_ver:
+                    update_kwargs["expected_version"] = int(loaded_ver)
+
+                ok, assigned_bno = call_with_db_lock_retry(
+                    self,
+                    lambda: SalesDAO.update_invoice(**update_kwargs),
+                    action_label="save sale",
+                )
+                if not ok:
+                    self._commit_locked = False
+                    return
+                if passed_expected_ver:
+                    self._loaded_version = int(loaded_ver) + 1
+                    if isinstance(self._invoice, dict):
+                        self._invoice["version"] = self._loaded_version
                 self._last_saved_invoice_id = int(self._invoice["id"])
                 self._full_bill_no = assigned_bno or ""
                 self._invoice["bill_no"] = assigned_bno or ""
@@ -6997,22 +7029,29 @@ class _SalePanel(QWidget):
                     f"Full Bill No: {assigned_bno}" if disp_bno and assigned_bno else ""
                 )
             else:
-                inserted_id = SalesDAO.insert_invoice(
-                    bill_no=bill_no, sale_date=sale_date, sale_time=sale_time,
-                    sale_type=sale_type, customer_id=cid,
-                    patient_name=patient_name, doctor_id=did,
-                    discount=bill_discount, paid_amount=paid,
-                    total_amount=total_amount, round_off=round_off,
-                    net_amount=net_amount, remarks=remarks,
-                    items=items_data,
-                    cn_amount=cn_amount, dr_amount=dr_amount,
-                    settlements=settlements,
-                    cash_amount=split_amounts["cash_amount"],
-                    upi_amount=split_amounts["upi_amount"],
-                    card_amount=split_amounts["card_amount"],
-                    credit_amount=split_amounts["credit_amount"],
-                    is_composition=self._is_composition_mode(),
+                ok, inserted_id = call_with_db_lock_retry(
+                    self,
+                    lambda: SalesDAO.insert_invoice(
+                        bill_no=bill_no, sale_date=sale_date, sale_time=sale_time,
+                        sale_type=sale_type, customer_id=cid,
+                        patient_name=patient_name, doctor_id=did,
+                        discount=bill_discount, paid_amount=paid,
+                        total_amount=total_amount, round_off=round_off,
+                        net_amount=net_amount, remarks=remarks,
+                        items=items_data,
+                        cn_amount=cn_amount, dr_amount=dr_amount,
+                        settlements=settlements,
+                        cash_amount=split_amounts["cash_amount"],
+                        upi_amount=split_amounts["upi_amount"],
+                        card_amount=split_amounts["card_amount"],
+                        credit_amount=split_amounts["credit_amount"],
+                        is_composition=self._is_composition_mode(),
+                    ),
+                    action_label="save sale",
                 )
+                if not ok:
+                    self._commit_locked = False
+                    return
                 self._last_saved_invoice_id = int(inserted_id)
             addr_text = self.address_edit.text().strip() if hasattr(self, "address_edit") else ""
             mobile_digits = self.mobile_edit.get_digits() if hasattr(self, "mobile_edit") else ""
@@ -7035,7 +7074,9 @@ class _SalePanel(QWidget):
         except Exception as e:
             self._commit_locked = False
             from database.gst_period_lock import GstPeriodLockedError
-            if isinstance(e, GstPeriodLockedError):
+            if is_concurrent_edit_error(e):
+                QMessageBox.warning(self, "Concurrent Edit", CONCURRENT_EDIT_MESSAGE)
+            elif isinstance(e, GstPeriodLockedError):
                 QMessageBox.warning(self, "GST Period Locked", str(e))
             else:
                 QMessageBox.critical(self, "Error", f"Failed to save sale:\n{e}")
@@ -7074,6 +7115,7 @@ class _SalePanel(QWidget):
             "dr_amount": getattr(self, "_dr_amount", 0.0),
             "applied_cn_settlements": list(getattr(self, "_applied_cn_settlements", []) or []),
             "invoice": self._invoice,
+            "loaded_version": getattr(self, "_loaded_version", None),
             "original_batch_qty": dict(self._original_batch_qty),
             "rows": [
                 {
@@ -7109,6 +7151,13 @@ class _SalePanel(QWidget):
     def load_draft_state(self, state: dict):
         """Adopt a draft snapshot (used by the review popup to load the bill)."""
         self._invoice = state.get("invoice")
+        _lv = state.get("loaded_version")
+        if _lv is not None:
+            self._loaded_version = int(_lv)
+        elif self._invoice:
+            self._loaded_version = int(self._invoice.get("version") or 1)
+        else:
+            self._loaded_version = None
         # A newly loaded workspace is committable: clear the previous
         # double-submit lock and saved flag so sequential multi-bill
         # saves cannot be swallowed by the prior bill's lock.
